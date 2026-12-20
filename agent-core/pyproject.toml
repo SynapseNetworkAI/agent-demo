@@ -1,0 +1,16 @@
+[project]
+name = "agent-core"
+version = "0.1.0"
+description = "A hands-on Python agent engine lab"
+readme = "readme.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=3.74.1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
