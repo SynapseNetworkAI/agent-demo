@@ -1,0 +1,149 @@
+"""用临时配置和模拟客户端验证模块间的数据传递。"""
+
+import os
+import unittest
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from agent_core.config import DEFAULT_CONFIG, load_settings
+from agent_core.contracts import Answer, Message
+from agent_core.engine import run_from_config
+from agent_core.models.factory import create_model
+from agent_core.models.openai_adapter import OpenAIModel
+from agent_core.session.sqllite import SQLiteSessionStore
+from agent_core.tools.bootstrap import create_default_registry
+
+
+class ApplicationConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.root / "application.toml"
+        self.db = self.root / "data" / "test.sqlite3"
+        self.registry = create_default_registry()
+        self.enterContext(patch.dict(os.environ, {"TEST_MODEL_KEY": "offline"}, clear=True))
+        self.sdk = self.enterContext(patch("agent_core.models.deepseek.OpenAI"))
+        self.write_config()
+
+    def write_config(self, **overrides):
+        # 测试数据库使用临时绝对路径，避免读写真正的会话。
+        values = dict(provider='"deepseek"', steps=2, storage='"sqlite"', save="true",
+                      timeout=10, search="false", database=f'"{self.db.as_posix()}"')
+        values.update(overrides)
+        self.path.write_text("""
+[agent]
+max_steps = {steps}
+timeout = {timeout}
+max_parallel_tools = 1
+[model]
+provider = {provider}
+timeout = 7
+max_retries = 0
+[model.deepseek]
+model = "test-model"
+base_url = "https://test.invalid"
+max_tokens = 128
+temperature = 0.4
+api_key_env = "TEST_MODEL_KEY"
+thinking = false
+web_search = {search}
+[model.openai]
+model = "example"
+base_url = "https://openai.invalid"
+api_key_env = "OPENAI_API_KEY"
+max_tokens = 256
+temperature = 0
+[session]
+storage = {storage}
+database = {database}
+auto_save = {save}
+""".format(**values), encoding="utf-8")
+
+    def test_paths_ignore_working_directory(self):
+        self.write_config(database='"relative/test.sqlite3"')
+        with chdir(self.root):
+            self.assertTrue(DEFAULT_CONFIG.is_file())
+            self.assertEqual(load_settings(self.path).session.database,
+                             DEFAULT_CONFIG.parents[1] / "relative/test.sqlite3")
+
+    def test_openai_is_only_a_stub(self):
+        self.write_config(provider='"openai"')
+        model = create_model(self.registry, load_settings(self.path).model)
+        assert isinstance(model, OpenAIModel)
+        self.assertEqual(model.model_name, "example")
+        self.assertIs(model.registry, self.registry)
+        with self.assertRaisesRegex(NotImplementedError, "OpenAIModel.decide"):
+            run_from_config("测试", config_path=self.path)
+        self.sdk.assert_not_called()
+
+    def test_deepseek_settings_reach_request(self):
+        create = self.sdk.return_value.chat.completions.create
+        choice = create.return_value.choices[0]
+        choice.finish_reason = "stop"
+        choice.message.content = "测试成功"
+        choice.message.model_dump_json.return_value = '{"role":"assistant","content":"测试成功"}'
+        self.assertEqual(run_from_config("测试", config_path=self.path), "测试成功")
+        self.sdk.assert_called_once_with(api_key="offline", base_url="https://test.invalid",
+                                         timeout=7, max_retries=0)
+        request = create.call_args.kwargs
+        self.assertEqual(request["model"], "test-model")
+        self.assertEqual(request["temperature"], 0.4)
+        self.assertEqual(request["max_tokens"], 128)
+        self.assertEqual(request["extra_body"]["thinking"]["type"], "disabled")
+        self.assertEqual(request["extra_body"]["tools"], list(self.registry.schemas()))
+
+    def test_bad_config_does_not_fall_back(self):
+        for case in (dict(provider='"unknown"'), dict(storage='"bad"'), dict(steps=0),
+                     dict(steps="true"), dict(save='"false"'), dict(search="true"),
+                     dict(timeout="nan")):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.write_config(**case)
+                run_from_config("测试", config_path=self.path)
+        self.sdk.assert_not_called()
+        self.assertFalse(self.db.exists())
+
+    @patch("agent_core.models.factory.create_model")
+    def test_resume_and_disable_save(self, factory):
+        decide = factory.return_value.decide
+        decide.return_value = Answer("你好", raw_message='{"role":"assistant","content":"你好"}')
+        run_from_config("第一问", config_path=self.path, session_id="abc")
+        self.write_config(save="false")
+        run_from_config("第二问", config_path=self.path, session_id="abc")
+        history = decide.call_args.args[0]
+        self.assertEqual([m.text for m in history], ["第一问", "你好", "第二问"])
+        self.assertEqual(history[1].raw_message, decide.return_value.raw_message)
+        with SQLiteSessionStore(self.db) as store:
+            saved = store.load("abc")
+            assert saved is not None
+            self.assertEqual(saved.snapshot(), history[:2])
+
+    @patch("agent_core.models.factory.create_model")
+    def test_memory_and_disabled_save_do_not_create_files(self, factory):
+        factory.return_value.decide.return_value = Answer("完成")
+        for case in (dict(storage='"memory"'), dict(save="false")):
+            self.write_config(**case)
+            run_from_config("测试", config_path=self.path, session_id="abc")
+            self.assertFalse(self.db.exists())
+
+    @patch("agent_core.models.factory.create_model")
+    def test_failed_turn_keeps_previous_snapshot(self, factory):
+        factory.return_value.decide.side_effect = [Answer("成功"), RuntimeError("失败")]
+        run_from_config("第一问", config_path=self.path, session_id="abc")
+        with self.assertRaisesRegex(RuntimeError, "失败"):
+            run_from_config("第二问", config_path=self.path, session_id="abc")
+        with SQLiteSessionStore(self.db) as store:
+            saved = store.load("abc")
+            assert saved is not None
+            self.assertEqual(saved.snapshot(), (Message("user", "第一问"), Message("assistant", "成功")))
+
+    @patch("agent_core.models.factory.create_model")
+    def test_engine_limits(self, factory):
+        from agent_core.contracts import Call
+        self.write_config(steps=1)
+        factory.return_value.decide.return_value = Call("c1", "get_disk_space", "{}")
+        with self.assertRaisesRegex(RuntimeError, "最大模型决策次数"):
+            run_from_config("测试", config_path=self.path)
+        with patch("agent_core.engine.monotonic", side_effect=[0, 1, 11]):
+            with self.assertRaises(TimeoutError):
+                run_from_config("测试", config_path=self.path)

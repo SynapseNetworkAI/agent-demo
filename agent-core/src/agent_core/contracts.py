@@ -31,6 +31,8 @@ class Call:
 @dataclass(frozen=True)
 class Answer:
     text: str
+    # 续聊时恢复最终回答携带的供应商扩展字段。
+    raw_message: str | None = None
 
 
 # Protocol 描述需要实现的方法，适配器无需显式继承 Model。

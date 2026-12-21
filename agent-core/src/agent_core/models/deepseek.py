@@ -1,20 +1,30 @@
 import json
+import os
+
+from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
+
+from agent_core.config import ModelConfig, load_settings
 from agent_core.contracts import Model, Message, Answer, Call
 from agent_core.tools.bootstrap import create_default_registry
+from agent_core.tools.registry import ToolRegistry
 
-# 从环境变量读取密钥，避免在源码中保存凭据。
-import os
-from openai import OpenAI
-
-client = OpenAI(
-    api_key=os.environ["DEEPSEEK_API_KEY"],
-    base_url="https://api.deepseek.com",
-    timeout=60.0,
-)
 
 class DeepSeekModel(Model):
-    """支持工具结果回传的适配器，联网搜索由 DeepSeek 服务端执行。"""
+    """负责 DeepSeek 请求和消息转换，工具执行由引擎完成。"""
+
+    def __init__(self, config: ModelConfig | None = None,
+                 registry: ToolRegistry | None = None) -> None:
+        # 直接运行本文件也使用统一配置。由工厂构建时无需再次读文件。
+        self.config = config if config is not None else load_settings().model
+        if self.config.provider != "deepseek":
+            raise ValueError("当前配置未选择 DeepSeek，请通过 engine 启动")
+        self.registry = registry if registry is not None else create_default_registry()
+        api_key = os.getenv(self.config.api_key_env)
+        if not api_key:
+            raise ValueError(f"请先设置环境变量 {self.config.api_key_env}")
+        self.client = OpenAI(api_key=api_key, base_url=self.config.base_url,
+                             timeout=self.config.timeout, max_retries=self.config.max_retries)
 
     def decide(self, history: tuple[Message, ...]) -> Call | Answer:
         if not history:
@@ -40,34 +50,27 @@ class DeepSeekModel(Model):
                 messages.append({"role": "tool", "tool_call_id": msg.call_id,
                                  "content": msg.text})
 
-        registry = create_default_registry()
-
-        # 组装所有提供给大模型的工具
-        tools = [
-            # DeepSeek 内置联网搜索工具
-            {"type": "deepseek_web_search"},
-
-            # 展开本地注册的所有工具描述
-            *registry.schemas()
-        ]
-
-        response = client.chat.completions.create(
-            model="deepseek-flash",
+        # 每轮只读取已注册的工具描述，不重新创建注册表。
+        tools = list(self.registry.schemas())
+        if self.config.web_search:
+            tools.insert(0, {"type": "deepseek_web_search"})
+        print("messages=======")
+        response = self.client.chat.completions.create(
+            model=self.config.model,
             messages=messages,
-            max_tokens=1024,  # 给正文和来源留出空间，避免原来的 32 个 Token 截断回答。
-            temperature=0,
+            max_tokens=self.config.max_tokens,
+            temperature=self.config.temperature,
             stream=False,
             tool_choice="auto",  # 模型自行判断是否搜索，声明工具不保证实际调用。
             extra_body={
                 # 关闭思考仍可联网。通过 SDK 扩展字段传入 DeepSeek 专用工具。
-                "thinking": {"type": "enabled"},
-                "tools": tools,
+                "thinking": {"type": "enabled" if self.config.thinking else "disabled"},
+                **({"tools": tools} if tools else {}),
             },
         )
-
+        print("messages========",messages,response.model_dump_json(indent=2))
         # 保留服务端扩展字段。普通 tool_calls 只表示需要客户端执行的调用。
         choices = response.choices
-        print(response.model_dump_json(indent=2))
         if not choices:
             raise RuntimeError("DeepSeek 未返回候选回答")
         choice = choices[0]
@@ -76,7 +79,7 @@ class DeepSeekModel(Model):
         if choice.finish_reason == "stop":
             if not message.content:
                 raise ValueError("模型返回正文为空")
-            return Answer(message.content)
+            return Answer(message.content, raw_message=message.model_dump_json(exclude_none=True))
 
         # 2. 模型要求执行本地工具
         if choice.finish_reason == "tool_calls":
