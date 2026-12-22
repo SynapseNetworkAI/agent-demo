@@ -3,14 +3,18 @@
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from openai.types.chat import ChatCompletion
 
-from agent_core.config import ModelConfig
+from agent_core.config import DEFAULT_CONFIG, ModelConfig
+from agent_core.context.token_meter import create_token_meter
 from agent_core.contracts import Answer, Call, Message
 from agent_core.engine import run
+from agent_core.models.deepseek import DeepSeekModel
+from agent_core.session.in_memory import InMemorySession
 from agent_core.tools.bootstrap import create_default_registry
 
 
@@ -31,7 +35,6 @@ class DeepSeekLoopTests(unittest.TestCase):
         self.create.side_effect = [self.first, self.final]
         self.enterContext(patch("builtins.print"))
         registry = create_default_registry()
-        from agent_core.models.deepseek import DeepSeekModel
         # 固定回放配置，开发者切换 application.toml 的供应商不影响测试。
         config = ModelConfig(provider="deepseek", model="deepseek-flash",
                              base_url="https://test.invalid", api_key_env="DEEPSEEK_API_KEY",
@@ -61,6 +64,9 @@ class DeepSeekLoopTests(unittest.TestCase):
 
         # 第二轮必须发送完整调用请求，并用同一个 ID 关联工具结果。
         question, request, result = second.kwargs["messages"]
+        # turn_id 仅用于本地分组，模型接口只接收供应商约定的消息字段。
+        for item in (question, request, result):
+            self.assertNotIn("turn_id", item)
         self.assertEqual(question, user)
         self.assertEqual(request, self.first.choices[0].message.model_dump(exclude_none=True))
         self.assertEqual(result["role"], "tool")
@@ -68,6 +74,27 @@ class DeepSeekLoopTests(unittest.TestCase):
         self.assertEqual(json.loads(result["content"]), {
             "total_gib": 1858.19, "used_gib": 707.08, "free_gib": 1151.11,
         })
+
+    @patch("agent_core.models.deepseek.create_token_meter", wraps=create_token_meter)
+    def test_meter_reuses_the_two_requests(self, select_meter):
+        # 两轮请求共用一个计量器，消息和工具都应与实际发送给 SDK 的一致。
+        config = replace(self.model.config,
+                         tokenizer_path=DEFAULT_CONFIG.parent / "tokenizers/deepseek/tokenizer.json")
+        model = DeepSeekModel(config, self.model.registry)
+        session = InMemorySession()
+        meter = model.meter
+        assert meter is not None
+        with patch.object(meter, "count_payload", wraps=meter.count_payload) as measure:
+            run(PROMPT, model, self.tools, max_steps=2, session=session)
+        select_meter.assert_called_once_with(config)
+        self.assertEqual(measure.call_count, 4)
+        for step, request in enumerate(self.create.call_args_list):
+            self.assertIs(measure.call_args_list[2 * step].args[0], request.kwargs["messages"])
+            self.assertIs(measure.call_args_list[2 * step + 1].args[0], request.kwargs["extra_body"]["tools"])
+
+        # 最后一条是最终回答。去掉它就能恢复第二次请求前的会话快照。
+        second = self.create.call_args_list[1].kwargs["messages"]
+        self.assertEqual(meter.count(session.snapshot()[:-1]), meter.count_payload(second))
 
     def test_direct_answer_skips_tool(self):
         self.create.side_effect = [self.final]
@@ -96,15 +123,39 @@ class EngineTests(unittest.TestCase):
         self.call = Call("c1", "add", '{"a":2,"b":3}')
         self.enterContext(patch("builtins.print"))
 
-    def test_arguments_and_history(self):
+    @patch("agent_core.engine.uuid4", return_value="turn-1")
+    def test_arguments_and_history(self, new_id):
         self.model.decide.side_effect = [self.call, Answer("结果是 5")]
         self.assertEqual(run("计算", self.model, self.tools, max_steps=2), "结果是 5")
+        # 模型决策两次，只在进入本轮时生成一次 ID。
+        new_id.assert_called_once_with()
         self.tool.assert_called_once_with(a=2, b=3)
         self.model.decide.assert_called_with((
-            Message("user", "计算"),
-            Message("assistant", self.call.arguments_json, "c1", "add"),
-            Message("tool", "5", "c1", "add"),
+            Message("user", "计算", turn_id="turn-1"),
+            Message("assistant", self.call.arguments_json, "c1", "add", turn_id="turn-1"),
+            Message("tool", "5", "c1", "add", turn_id="turn-1"),
         ))
+
+    def test_repeated_prompt_starts_a_new_turn_in_the_same_session(self):
+        session = InMemorySession("study")
+        system = Message("system", "使用中文回答")
+        session.append(system)
+        self.model.decide.return_value = Answer("你好！")
+        run("你好", self.model, {}, session=session)
+        before = session.snapshot()
+        run("你好", self.model, {}, session=session)
+
+        # 同一个会话对象连续提问，问题和答案即使相同也要分成两轮。
+        messages = session.snapshot()
+        self.assertEqual(messages[:3], before)
+        self.assertIsNone(messages[0].turn_id)
+        first, second = messages[1].turn_id, messages[3].turn_id
+        assert first and second, "两次提问都需要非空的 turn_id"
+        self.assertNotEqual(first, second)
+        self.assertEqual([m.turn_id for m in messages], [None, first, first, second, second])
+        self.assertEqual(session.turn_messages(first), messages[1:3])
+        self.assertEqual(session.turn_messages(second), messages[3:])
+        self.assertEqual(session.turn_messages("missing"), ())
 
     def test_invalid_calls_never_run(self):
         for name, args in [("unknown", "{}"), ("add", "{"), ("add", "[]")]:

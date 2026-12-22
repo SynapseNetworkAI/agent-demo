@@ -1,11 +1,11 @@
-import json
 import os
 
 from openai import OpenAI
-from openai.types.chat import ChatCompletionMessageParam
 
-from agent_core.config import ModelConfig, load_settings
+from agent_core.config import ModelConfig, get_settings
+from agent_core.context.token_meter import create_token_meter
 from agent_core.contracts import Model, Message, Answer, Call
+from agent_core.models.chat_messages import to_chat_messages
 from agent_core.tools.bootstrap import create_default_registry
 from agent_core.tools.registry import ToolRegistry
 
@@ -16,13 +16,15 @@ class DeepSeekModel(Model):
     def __init__(self, config: ModelConfig | None = None,
                  registry: ToolRegistry | None = None) -> None:
         # 直接运行本文件也使用统一配置。由工厂构建时无需再次读文件。
-        self.config = config if config is not None else load_settings().model
+        self.config = config if config is not None else get_settings().model
         if self.config.provider != "deepseek":
             raise ValueError("当前配置未选择 DeepSeek，请通过 engine 启动")
         self.registry = registry if registry is not None else create_default_registry()
         api_key = os.getenv(self.config.api_key_env)
         if not api_key:
             raise ValueError(f"请先设置环境变量 {self.config.api_key_env}")
+        # 每个模型实例只创建一次计量器。兼容没有配置本地分词器的旧 TOML。
+        self.meter = create_token_meter(self.config) if self.config.tokenizer_path is not None else None
         self.client = OpenAI(api_key=api_key, base_url=self.config.base_url,
                              timeout=self.config.timeout, max_retries=self.config.max_retries)
 
@@ -31,30 +33,19 @@ class DeepSeekModel(Model):
             raise ValueError("历史消息不能为空")
 
         # 第二轮必须同时回传助手的工具请求和对应的执行结果。
-        messages: list[ChatCompletionMessageParam] = []
-        for msg in history:
-            if msg.role == "user":
-                messages.append({"role": "user", "content": msg.text})
-            elif msg.role == "system":
-                messages.append({"role": "system", "content": msg.text})
-            elif msg.role == "assistant":
-                if msg.raw_message:
-                    messages.append(json.loads(msg.raw_message))
-                elif msg.call_id:
-                    raise ValueError("缺少原始工具调用消息")
-                else:
-                    messages.append({"role": "assistant", "content": msg.text})
-            else:
-                if not msg.call_id:
-                    raise ValueError("工具结果缺少调用 ID")
-                messages.append({"role": "tool", "tool_call_id": msg.call_id,
-                                 "content": msg.text})
+        messages = to_chat_messages(history)
 
         # 每轮只读取已注册的工具描述，不重新创建注册表。
         tools = list(self.registry.schemas())
         if self.config.web_search:
             tools.insert(0, {"type": "deepseek_web_search"})
-        print("messages=======")
+        # 直接计量本轮将要发给 SDK 的数据，包括配置开启的服务端搜索工具。
+        if self.meter is not None:
+            message_tokens = self.meter.count_payload(messages)
+            tool_tokens = self.meter.count_payload(tools)
+            print(f"输入 Token 估算  消息={message_tokens}  工具={tool_tokens}  "
+                  f"合计={message_tokens + tool_tokens}")
+
         response = self.client.chat.completions.create(
             model=self.config.model,
             messages=messages,
@@ -68,7 +59,14 @@ class DeepSeekModel(Model):
                 **({"tools": tools} if tools else {}),
             },
         )
-        print("messages========",messages,response.model_dump_json(indent=2))
+        # 打印服务端返回的模型信息
+        print("服务端返回模型：", response.model)
+        print("响应 ID：", response.id)
+        print("系统指纹：", response.system_fingerprint)
+        print("结束原因：", response.choices[0].finish_reason)
+
+        if response.usage is not None:
+            print(f"实际输入 Token={response.usage.prompt_tokens}")
         # 保留服务端扩展字段。普通 tool_calls 只表示需要客户端执行的调用。
         choices = response.choices
         if not choices:

@@ -7,6 +7,8 @@ from typing import TypeVar, cast
 
 from .settings import AgentConfig, ModelConfig, SessionConfig, Settings
 
+from functools import cache
+
 # T 把 field() 的参数类型和返回类型关联起来。
 # 例如 field("agent.max_steps", int) 的返回类型会被推断为 int。
 T = TypeVar("T")
@@ -16,7 +18,6 @@ T = TypeVar("T")
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 # 这里只拼接文件路径。导入模块时不会打开配置文件，调用 load_settings() 才读取。
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "application.toml"
-
 
 def load_settings(path: str | Path | None = None) -> Settings:
     """一次读取三个模块的配置。显式指定的配置文件沿用同一格式。"""
@@ -86,6 +87,13 @@ def load_settings(path: str | Path | None = None) -> Settings:
         raise ValueError("model.provider 仅支持 deepseek 或 openai")
     # 例如 provider 为 deepseek 时，prefix + "model" 就是 "model.deepseek.model"。
     prefix = f"model.{provider}."
+    # 旧配置可以省略分词器。只解析路径，创建计量器时再加载文件。
+    tokenizer_path = None
+    section = data["model"].get(provider)
+    if provider == "deepseek" and isinstance(section, dict) and "tokenizer_path" in section:
+        path_value = Path(field(prefix + "tokenizer_path", str)).expanduser()
+        tokenizer_path = (PROJECT_ROOT / path_value).resolve()
+
     # 把公共参数和供应商专用参数放进同一个对象，交给模型工厂。
     model = ModelConfig(
         provider=provider,
@@ -102,6 +110,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         # 因此无需在 [model.openai] 中填写 DeepSeek 专用的这两个开关。
         thinking=provider == "deepseek" and field(prefix + "thinking", bool),
         web_search=provider == "deepseek" and field(prefix + "web_search", bool),
+        tokenizer_path=tokenizer_path,
     )
 
     # 第 5 步：校验数值范围和字段之间的约束，避免启动后才发现配置不兼容。

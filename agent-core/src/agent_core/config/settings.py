@@ -53,6 +53,9 @@ class ModelConfig:
     # 是否向 DeepSeek 声明内置联网搜索工具，实际是否搜索由模型决定。
     web_search: bool = False
 
+    # 本地分词器文件的绝对路径。未配置时仍可正常请求模型。
+    tokenizer_path: Path | None = None
+
 
 @dataclass(frozen=True)
 class SessionConfig:

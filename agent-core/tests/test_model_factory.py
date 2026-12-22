@@ -3,11 +3,15 @@
 import os
 import unittest
 from contextlib import chdir
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent_core.config import DEFAULT_CONFIG, load_settings
+from agent_core.context.token_meter import create_token_meter
+from agent_core.context.token_meter.DeepSeekTokenMeter import DeepSeekTokenMeter
+from agent_core.context.token_meter.OpenAITokenMeter import OpenAITokenMeter
 from agent_core.contracts import Answer, Message
 from agent_core.engine import run_from_config
 from agent_core.models.factory import create_model
@@ -29,7 +33,8 @@ class ApplicationConfigTests(unittest.TestCase):
     def write_config(self, **overrides):
         # 测试数据库使用临时绝对路径，避免读写真正的会话。
         values = dict(provider='"deepseek"', steps=2, storage='"sqlite"', save="true",
-                      timeout=10, search="false", database=f'"{self.db.as_posix()}"')
+                      timeout=10, search="false", database=f'"{self.db.as_posix()}"',
+                      tokenizer="")
         values.update(overrides)
         self.path.write_text("""
 [agent]
@@ -48,6 +53,7 @@ temperature = 0.4
 api_key_env = "TEST_MODEL_KEY"
 thinking = false
 web_search = {search}
+{tokenizer}
 [model.openai]
 model = "example"
 base_url = "https://openai.invalid"
@@ -67,6 +73,63 @@ auto_save = {save}
             self.assertEqual(load_settings(self.path).session.database,
                              DEFAULT_CONFIG.parents[1] / "relative/test.sqlite3")
 
+    def test_local_deepseek_tokenizer(self):
+        # 旧配置不依赖分词器。指定路径后，切换工作目录也能离线分词。
+        self.assertIsNone(load_settings(self.path).model.tokenizer_path)
+        self.write_config(tokenizer='tokenizer_path = "config/tokenizers/deepseek/tokenizer.json"')
+        with chdir(self.root):
+            config = load_settings(self.path).model
+            self.assertEqual(config.tokenizer_path, DEFAULT_CONFIG.parent / "tokenizers/deepseek/tokenizer.json")
+            meter = create_token_meter(config)
+            self.assertIsInstance(meter, DeepSeekTokenMeter)
+            self.assertEqual(meter.text_tokens("磁盘还剩多少"), 3)
+            self.assertEqual(meter.text_tokens("我的电脑磁盘剩余空间是多少？"), 7)
+            self.assertEqual(meter.text_tokens(""), 0)
+            self.assertEqual(meter.count(()), 0)
+            self.assertEqual(meter.count_payload([]), 0)
+        self.sdk.assert_not_called()
+
+    @patch("agent_core.context.token_meter.factory.get_settings")
+    def test_meter_does_not_mix_explicit_and_default_configs(self, defaults):
+        config = load_settings(self.path).model
+        with self.assertRaisesRegex(ValueError, "tokenizer_path"):
+            create_token_meter(config)
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            create_token_meter(replace(config, provider="unknown"))
+        defaults.assert_not_called()
+
+        # 省略参数时才读取缓存的默认配置。
+        self.write_config(provider='"openai"')
+        defaults.return_value = load_settings(self.path)
+        self.assertIsInstance(create_token_meter(), OpenAITokenMeter)
+        defaults.assert_called_once_with()
+
+    @patch("tiktoken.encoding_for_model")
+    def test_openai_meter_loads_encoding_once(self, encoding):
+        # 模拟词表，避免首次加载 tiktoken 时联网下载。
+        self.write_config(provider='"openai"')
+        model = create_model(self.registry, load_settings(self.path).model)
+        assert isinstance(model, OpenAIModel)
+        self.assertIsInstance(model.meter, OpenAITokenMeter)
+        self.assertEqual(model.meter.text_tokens(""), 0)
+        self.assertEqual(model.meter.count(()), 0)
+        encoding.assert_not_called()
+        encoding.return_value.encode_ordinary.return_value = [10, 20]
+        self.assertEqual(model.meter.text_tokens("你好"), 2)
+        self.assertEqual(model.meter.count((Message("user", "你好"),)), 2)
+        encoding.return_value.encode_ordinary.assert_called_with('[{"role":"user","content":"你好"}]')
+        self.assertEqual(model.meter.count_payload([{"role": "user", "content": "你好"}]), 2)
+        encoding.assert_called_once_with("example")
+        encoding.return_value.encode_ordinary.assert_called_with('[{"role":"user","content":"你好"}]')
+        self.sdk.assert_not_called()
+
+    @patch("tiktoken.encoding_for_model", side_effect=KeyError)
+    def test_unknown_openai_model_reports_its_name(self, _encoding):
+        self.write_config(provider='"openai"')
+        meter = create_token_meter(load_settings(self.path).model)
+        with self.assertRaisesRegex(ValueError, "example"):
+            meter.text_tokens("你好")
+
     def test_openai_is_only_a_stub(self):
         self.write_config(provider='"openai"')
         model = create_model(self.registry, load_settings(self.path).model)
@@ -79,6 +142,7 @@ auto_save = {save}
 
     def test_deepseek_settings_reach_request(self):
         create = self.sdk.return_value.chat.completions.create
+        create.return_value.usage = None
         choice = create.return_value.choices[0]
         choice.finish_reason = "stop"
         choice.message.content = "测试成功"
@@ -126,16 +190,22 @@ auto_save = {save}
             run_from_config("测试", config_path=self.path, session_id="abc")
             self.assertFalse(self.db.exists())
 
+    @patch("agent_core.engine.uuid4", side_effect=["t1", "t2"])
     @patch("agent_core.models.factory.create_model")
-    def test_failed_turn_keeps_previous_snapshot(self, factory):
+    def test_failed_turn_keeps_previous_snapshot(self, factory, new_id):
         factory.return_value.decide.side_effect = [Answer("成功"), RuntimeError("失败")]
         run_from_config("第一问", config_path=self.path, session_id="abc")
         with self.assertRaisesRegex(RuntimeError, "失败"):
             run_from_config("第二问", config_path=self.path, session_id="abc")
+        self.assertEqual(new_id.call_count, 2)
         with SQLiteSessionStore(self.db) as store:
             saved = store.load("abc")
             assert saved is not None
-            self.assertEqual(saved.snapshot(), (Message("user", "第一问"), Message("assistant", "成功")))
+            self.assertEqual(saved.snapshot(), (
+                Message("user", "第一问", turn_id="t1"),
+                Message("assistant", "成功", turn_id="t1"),
+            ))
+            self.assertEqual(saved.turn_messages("t2"), ())
 
     @patch("agent_core.models.factory.create_model")
     def test_engine_limits(self, factory):

@@ -1,6 +1,7 @@
 """OpenAI 适配器练习入口。文件名避免与第三方 openai 包重名。"""
 
 from agent_core.config import ModelConfig
+from agent_core.context.token_meter import create_token_meter
 from agent_core.contracts import Answer, Call, Message, Model
 from agent_core.tools.registry import ToolRegistry
 
@@ -11,6 +12,7 @@ class OpenAIModel(Model):
     def __init__(self, config: ModelConfig, registry: ToolRegistry) -> None:
         self.config = config
         self.model_name = config.model
+        self.meter = create_token_meter(config)
         self.registry = registry
 
     def decide(self, history: tuple[Message, ...]) -> Call | Answer:

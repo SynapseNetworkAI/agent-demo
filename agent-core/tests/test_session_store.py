@@ -66,10 +66,34 @@ class SQLiteSessionStoreTests(unittest.TestCase):
             assert restored is not None
             restored.append(Message("user", "继续"))
             restored.append(Message("assistant", "好的"))
+            # 手工快照允许无 turn_id 的消息，仍然只插入原有 1000 条之后的新增行。
             store.save(restored)
             self.assertEqual(store._db.total_changes - baseline, 2)
             store.save(restored)
             self.assertEqual(store._db.total_changes - baseline, 2)
+
+    def test_failed_save_can_retry_the_same_batch(self):
+        with SQLiteSessionStore(":memory:") as store:
+            session = InMemorySession("retry")
+            session.append(Message("user", "旧消息"))
+            store.save(session)
+            session.append(Message("user", "新问题"))
+            session.append(Message("assistant", "新回答"))
+
+            # 在第二条新增消息处模拟临时故障，回滚后直接重试同一个会话对象。
+            store._db.execute("""
+                CREATE TRIGGER fail_once BEFORE INSERT ON messages
+                WHEN NEW.position = 2
+                BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END
+            """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "模拟写入失败"):
+                store.save(session)
+            store._db.execute("DROP TRIGGER fail_once")
+            self.assertEqual(store._db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+            store.save(session)
+            restored = store.load("retry")
+            assert restored is not None
+            self.assertEqual(restored.snapshot(), session.snapshot())
 
     def test_concurrent_writers_cannot_overwrite_newer_history(self):
         with TemporaryDirectory() as directory:
@@ -100,17 +124,35 @@ class SQLiteSessionStoreTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "test.sqlite3"
             session = InMemorySession()
-            session.append(Message("user", "第一条"))
+            session.append(Message("user", "第一问", turn_id="t1"))
+            session.append(Message("assistant", "第一答", turn_id="t1"))
             with SQLiteSessionStore(path) as store:
                 store.save(session)
-            # 原对象交给新连接时没有可复用的进度，需核对数据库中的前缀。
-            session.append(Message("assistant", "第二条"))
+            # 跨连接提交的完整快照先核对历史，再追加第二个完整轮次。
+            session.append(Message("user", "第二问", turn_id="t2"))
+            session.append(Message("assistant", "第二答", turn_id="t2"))
             with SQLiteSessionStore(path) as store:
                 store.save(session)
-                self.assertEqual(store._db.total_changes, 1)
+                self.assertEqual(store._db.total_changes, 2)
                 restored = store.load(session.session_id)
                 assert restored is not None
                 self.assertEqual(restored.snapshot(), session.snapshot())
+
+    def test_identical_text_with_different_turn_id_is_a_conflict(self):
+        # 两个写入者对同一会话提出了相同的问题，不能把不同轮次拼成一轮。
+        with SQLiteSessionStore(":memory:") as store:
+            first = InMemorySession("shared")
+            first.append(Message("user", "你好", turn_id="t1"))
+            first.append(Message("assistant", "你好！", turn_id="t1"))
+            store.save(first)
+            other = InMemorySession("shared")
+            other.append(Message("user", "你好", turn_id="t2"))
+            other.append(Message("assistant", "你好！", turn_id="t2"))
+            with self.assertRaises(SessionConflictError):
+                store.save(other)
+            restored = store.load("shared")
+            assert restored is not None
+            self.assertEqual(restored.snapshot(), first.snapshot())
 
     def test_failed_append_preserves_previous_snapshot(self):
         with SQLiteSessionStore(":memory:") as store:

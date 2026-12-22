@@ -1,5 +1,9 @@
 # 手写 Agent 核心引擎
 
+[仓库首页](../README.md) · [English](#english) · [上下文预算与滑动窗口](docs/context-manager.md)
+
+[动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
+
 [进阶阅读｜DeepSeek Harness 的工具路由与按需加载](docs/deepseek-harness-tool-routing.md)
 
 [进阶阅读｜DeepSeek Harness 如何管理和压缩上下文](docs/deepseek-harness-context.md)
@@ -13,15 +17,17 @@
 项目的运行参数集中在 [config/application.toml](config/application.toml)。在 agent-core 目录运行，建议使用 Python 3.11+ 和 uv。
 
 ```sh
-# 离线测试，不需要真实密钥
-uv run python -m unittest discover -s tests -v
+# 安装锁定版本的依赖，然后离线测试，无需真实密钥
+uv sync --locked
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m agent_core.context.window
 
 # 同一会话连续提问，真实请求将发送问题及相关历史，可能产生费用
 uv run python -m agent_core.engine --session-id study "我的名字叫 Cliff"
 uv run python -m agent_core.engine --session-id study "我叫什么？"
 
 # 可显式指定另一份相同结构的配置
-uv run python -m agent_core.engine --config config/application.toml "你好"
+uv run python -m agent_core.engine --config config/application.toml --session-id study "你好"
 ```
 
 | 配置段 | 使用方式 |
@@ -34,13 +40,104 @@ uv run python -m agent_core.engine --config config/application.toml "你好"
 
 - api_key_env 只填环境变量名，默认读取 DEEPSEEK_API_KEY。仅使用可信配置，base_url 决定密钥和消息会发送到哪里。已有环境变量可直接使用，本地 .env 可用 `uv run --env-file .env python -m agent_core.engine "你好"` 加载。
 - 默认配置与数据库相对路径均按源码项目根目录定位，PyCharm 工作目录变化不会另建数据库。--config 的相对路径按启动目录解析。单独安装 wheel 时请显式提供外部配置及绝对数据库路径。
-- 命令行省略 --session-id 时生成并显示新 ID。复用 ID 会把已有历史发送给当前模型，切换供应商时建议开新会话。SQLite 明文保存消息、工具结果和回传字段，请勿提交数据库。
+- 当前命令行省略 `--session-id` 时会复用固定的示例 ID。要开始新会话，请显式传入一个未使用过的 ID。复用 ID 会把选中的历史发送给当前模型，切换供应商时建议开新会话。SQLite 明文保存消息、工具结果和回传字段，请勿提交数据库。
 - [启动入口](src/agent_core/engine.py) 调用 [load_settings](src/agent_core/config/loader.py) 一次，向[工厂](src/agent_core/models/factory.py)注入模型配置，向 run 传入轮数、超时和会话。直接调用 run 仍可传入 Mock 模型和内存会话。
 
-## 会话增量保存
+## 按配置选择 Token 计量器
 
-[SQLiteSessionStore](src/agent_core/session/sqllite/store.py) 按会话 ID 和消息序号追加。加载 1,000 条历史再完成一次普通问答，保存时只插入新增的 2 条。重复保存同一个快照不改写数据库。读取会话时仍会加载全部历史。
+[计量器工厂](src/agent_core/context/token_meter/factory.py) 与模型共用 `model.provider`。运行下面的示例只做分词，无需 API 密钥。
 
-同一会话只支持追加。若另一进程已写入不同内容，保存会抛出 `SessionConflictError`。请重新加载并核对最新历史，避免自动重放有副作用的工具。保存失败会回滚本批写入，已提交的历史保持不变。
+```python
+from agent_core.context.token_meter import create_token_meter
+
+meter = create_token_meter()  # 使用缓存的默认配置
+print(type(meter).__name__, meter.text_tokens("磁盘还剩多少"))
+```
+
+- `deepseek` 按 `model.deepseek.tokenizer_path` 加载本地分词器。旧配置省略路径时仍可调用模型，跳过本地估算。
+- `openai` 用 [tiktoken](https://github.com/openai/tiktoken) 按 `model.openai.model` 选择编码，首次计量可能需要联网下载词表。模型请求仍留作手写练习。
+- 使用自定义配置时传入 `create_token_meter(settings.model)`。模型实例只创建一次计量器。DeepSeek 在每轮请求前用 `count_payload()` 分别估算已组装的消息和工具，收到响应后显示 `usage.prompt_tokens`。处理会话快照时可直接调用 `meter.count(session.snapshot())`。
+
+## 查看一次请求的上下文
+
+配置了本地分词器时，`run_from_config()` 会为 DeepSeek 创建 [ContextManager](src/agent_core/context/manager.py)。每次调用模型前，`build()` 先计量会话快照。超过预算时，[SlidingWindow](src/agent_core/context/window.py) 从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。
+
+在 `model.decide(request_history)` 前比较 `history.message_count` 和 `len(request_history)`，可以看到裁剪前后的消息条数。当前代码在 `engine.py` 中将消息预算设为 1,024 Token，工具定义单独计量。`model.deepseek.max_tokens` 控制输出长度。若最新一轮自身就超过预算，窗口会返回空元组，DeepSeek 适配器会拒绝空历史。
+
+## 按完整问答增量保存
+
+[SessionManager](src/agent_core/session/manager.py) 负责新建、恢复和保存会话。每次 `run()` 生成一个新的 `turn_id`，本次提问、工具请求、结果和最终回答共用这个 ID。可以通过 [Session](src/agent_core/session/session.py) 的 `turn_messages(turn_id)` 按顺序取回整轮消息。
+
+```python
+from unittest.mock import Mock
+
+from agent_core.contracts import Answer
+from agent_core.engine import run
+from agent_core.session import SessionManager
+
+sessions = SessionManager()  # 读取缓存的默认配置，也可显式传入 settings.session
+model = Mock()
+model.decide.return_value = Answer("记住了。")  # 离线示例，无需 API 密钥
+with sessions.open("study") as session:
+    run("我的名字叫小林", model, {}, session=session)
+    turn_id = session.snapshot()[-1].turn_id
+    assert turn_id is not None
+    print(session.turn_messages(turn_id))  # 本次提问和回答
+```
+
+在 SQLite 模式下，`with` 正常结束且开启 `auto_save` 才会写回。异常退出时跳过保存并关闭连接。内存模式每次打开都创建独立会话。只需要临时会话时，可直接调用 `SessionManager.new()`。
+
+默认使用新库 `data/sessions-v2.sqlite3`。旧库不迁移或回填。自定义配置的 `session.database` 也需要指向新文件或已包含 `turn_id` 列的数据库。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
+
+[跟着 SessionManager 学 Python](docs/python-session-manager.md) 用执行流程图和离线实验解释 `with`、`as`、`yield`、`@contextmanager` 和 `@staticmethod`，以及 `return run(...)` 如何触发会话保存。
+
+[SQLiteSessionStore.save_turn()](src/agent_core/session/sqllite/store.py) 将一次提问、成对的工具消息和最终回答放进同一事务。加载 1,000 条历史再完成一次普通问答，保存时只插入新增的 2 条。每轮只为用户提问建立唯一索引，按 `(session_id, turn_id)` 查重。读取会话时仍会加载全部历史。
+
+同一轮原样重试不会产生新记录。若同 ID 的内容不同，或模型生成回答后发现历史已被其他请求推进，自动保存会抛出 `SessionConflictError`。模型中途失败时保留已提交历史，未完成的消息不会落库，已执行的外部操作也不会被撤销。重试保存应复用原轮次和消息，重新运行 `run()` 会生成新的 ID。
+
+详见[按轮写入、并发冲突、失败恢复和本地性能对比](docs/python-session-manager.md#save-turn)。手工构造的会话快照仍可使用 `store.save(session)`，这个入口会核对历史前缀。
 
 [架构设计](docs/architecture.md) · [手写教程](docs/tutorial.md) · [两轮调用测试](tests/test_agent_loop.py)
+
+---
+
+## English
+
+This package contains a synchronous Python agent loop. Follow [the repository walkthrough](../README.md#english) to replay a tool call, or run the following commands from `agent-core/` with Python 3.11+ and uv.
+
+```sh
+uv sync --locked
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m agent_core.context.window
+```
+
+### Configuration and live requests
+
+[application.toml](config/application.toml) controls three areas.
+
+| Section | What it controls |
+| --- | --- |
+| `agent` | The maximum number of model decisions per question and the overall timeout. The engine runs one tool at a time and checks the deadline between synchronous calls. |
+| `model` | The provider, per-request timeout, and retries. DeepSeek supports local tools and optional server-side web search. The OpenAI adapter's `decide()` is an exercise. |
+| `session` | SQLite or in-memory storage. With SQLite, `auto_save = false` lets you read existing history without writing new turns. |
+
+Set `DEEPSEEK_API_KEY` locally for live requests. Keep the key out of the configuration file. Check `base_url` before running a custom configuration. The provider receives your prompt and selected history, and may charge for the request.
+
+```sh
+uv run --locked python -m agent_core.engine --config config/application.toml --session-id study-en "Remember my name is Lin."
+uv run --locked python -m agent_core.engine --session-id study-en "What is my name?"
+```
+
+Use a fresh ID to start a new conversation. The CLI reuses a fixed demo ID when you omit `--session-id`. Relative database and tokenizer paths resolve from the package root. A relative `--config` path resolves from your working directory.
+
+### Inspect the next request
+
+The [token meter factory](src/agent_core/context/token_meter/factory.py) follows `model.provider`. DeepSeek uses the local tokenizer at `model.deepseek.tokenizer_path`. Omitting the path disables local counting and automatic windowing. The OpenAI meter uses `tiktoken` and may download its encoding on first use.
+
+With a DeepSeek meter, [the engine](src/agent_core/engine.py) sets a 1,024-token message budget. [ContextManager](src/agent_core/context/manager.py) checks each snapshot and [SlidingWindow](src/agent_core/context/window.py) keeps consecutive recent turns that fit. Compare `history.message_count` and `len(request_history)` before `model.decide()`. If the newest turn alone exceeds the budget, the window is empty and the adapter rejects it. Tool definitions are counted separately. The model's `max_tokens` limits output. Compare local estimates with the provider's `usage.prompt_tokens` in the logs.
+
+### Persist a conversation
+
+[SessionManager](src/agent_core/session/manager.py) restores a session on entry and saves completed turns on a successful exit when automatic saving is enabled. In-memory sessions last for one opening. [SQLite](src/agent_core/session/sqllite/store.py) stores messages and tool results in plain text at `data/sessions-v2.sqlite3`. Keep this file private. Older databases without `turn_id` need a separate database file.
+
+Each `run()` creates a new `turn_id`. The store appends that turn in one transaction. Saving the same turn again with identical messages is safe. Conflicting content or a concurrent update raises `SessionConflictError`. If the loop fails, earlier committed turns remain available. External tool actions may already have taken effect.

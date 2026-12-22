@@ -14,6 +14,9 @@ class Message:
     tool_name: str | None = None
     # 工具调用的原始助手消息，用于下一轮恢复模型所需的扩展字段。
     raw_message: str | None = None
+    # 同一次用户提问产生的所有消息共用一个 turn_id。独立的系统提示等可不属于任何轮次。
+    # 这是本地会话元数据，不加入模型请求，也不替代配对工具请求和结果的 call_id。
+    turn_id: str | None = None
 
 
 # 模型提出调用请求，实际执行由引擎负责。

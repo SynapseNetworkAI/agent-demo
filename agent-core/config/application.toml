@@ -11,6 +11,8 @@ max_retries = 3        # SDK 对可重试请求的额外尝试次数
 
 [model.deepseek]
 model = "deepseek-flash"
+# 本地分词器文件，相对路径以 agent-core 项目根目录为基准。
+tokenizer_path = "config/tokenizers/deepseek/tokenizer.json"
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 max_tokens = 1024      # 单次生成上限，沿用现有设置
@@ -27,5 +29,5 @@ temperature = 0
 
 [session]
 storage = "sqlite"                # memory 只使用本次运行的内存会话
-database = "data/sessions.sqlite3" # 相对路径以项目根目录为基准
+database = "data/sessions-v2.sqlite3" # 含 turn_id 的新库，保留旧库 sessions.sqlite3
 auto_save = true                  # 成功得到最终回答后保存会话快照
