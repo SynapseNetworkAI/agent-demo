@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 # frozen=True 禁止在配置对象创建后重新给字段赋值。
@@ -56,6 +57,11 @@ class ModelConfig:
     # 本地分词器文件的绝对路径。未配置时仍可正常请求模型。
     tokenizer_path: Path | None = None
 
+    @property
+    def identity(self) -> str:
+        """为摘要等派生数据提供稳定标识，避免不同供应商的同名模型共用记录。"""
+        return f"{self.provider}:{self.model}"
+
 
 @dataclass(frozen=True)
 class SessionConfig:
@@ -72,9 +78,31 @@ class SessionConfig:
 
 
 @dataclass(frozen=True)
+class ContextConfig:
+    """上下文策略的配置。旧配置文件省略 [context] 时保持原有窗口和预算。"""
+
+    strategy: Literal["sliding_window", "summary"] = "sliding_window"
+    token_budget: int = 1024
+    summary_cap: int = 192
+    summary_input_budget: int = 4096
+
+    def __post_init__(self) -> None:
+        # Literal 只供类型检查器使用，读取 TOML 时还要验证实际值。
+        if self.strategy not in ("sliding_window", "summary"):
+            raise ValueError("context.strategy 仅支持 sliding_window 或 summary")
+        for name in ("token_budget", "summary_cap", "summary_input_budget"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"context.{name} 必须是正整数")
+        if self.strategy == "summary" and self.summary_cap >= self.token_budget:
+            raise ValueError("context.summary_cap 必须小于 context.token_budget，给当前问题留出空间")
+
+
+@dataclass(frozen=True)
 class Settings:
     """load_settings() 返回的统一配置入口，启动时按模块传递配置。"""
 
     agent: AgentConfig      # 引擎使用，例如 settings.agent.max_steps
     model: ModelConfig      # 模型工厂和适配器使用，例如 settings.model.provider
     session: SessionConfig  # 会话存储使用，例如 settings.session.database
+    context: ContextConfig = ContextConfig()  # 上下文管理器使用

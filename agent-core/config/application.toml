@@ -4,6 +4,13 @@ max_steps = 8          # 每个用户问题最多请求模型的轮数
 timeout = 300          # 整个任务的秒数预算，在同步调用边界检查
 max_parallel_tools = 1 # 当前只支持串行工具调用
 
+[context]
+# sliding_window 按完整问答裁剪。summary 使用增量摘要，需先完成摘要练习。
+strategy = "sliding_window"
+token_budget = 1024         # 对话请求中的消息总预算，包含摘要
+summary_cap = 192           # summary 模式为摘要消息预留的上限
+summary_input_budget = 4096 # 独立摘要请求的输入上限
+
 [model]
 provider = "deepseek"  # 可切换为 openai，后者保留手写入口
 timeout = 60           # 单次 SDK 请求超时（秒）

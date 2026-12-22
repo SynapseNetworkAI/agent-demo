@@ -5,9 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import TypeVar, cast
 
-from .settings import AgentConfig, ModelConfig, SessionConfig, Settings
-
-from functools import cache
+from .settings import AgentConfig, ContextConfig, ModelConfig, SessionConfig, Settings
 
 # T 把 field() 的参数类型和返回类型关联起来。
 # 例如 field("agent.max_steps", int) 的返回类型会被推断为 int。
@@ -20,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "application.toml"
 
 def load_settings(path: str | Path | None = None) -> Settings:
-    """一次读取三个模块的配置。显式指定的配置文件沿用同一格式。"""
+    """一次读取引擎、模型、会话和上下文配置。自定义文件沿用同一格式。"""
     # 第 1 步：确定这次要读取的配置文件。
     # 不传 path 时使用项目根目录下的 config/application.toml。
     # 显式路径支持用 ~ 表示用户主目录；相对路径从启动程序时的工作目录解析。
@@ -136,6 +134,12 @@ def load_settings(path: str | Path | None = None) -> Settings:
     session = SessionConfig(storage, (PROJECT_ROOT / database).resolve(),
                             field("session.auto_save", bool))
 
-    # 第 7 步：返回统一的 Settings 对象。调用方分别取 .agent、.model、.session，
-    # 把每个模块需要的配置传给它，无需再次解析 TOML。
-    return Settings(agent, model, session)
+    # 第 7 步：上下文配置可省略。只用本次文件和 ContextConfig 的默认值。
+    options = data.get("context", {})
+    if not isinstance(options, dict):
+        raise ValueError("context 必须是 TOML 配置表")
+    try:
+        context = ContextConfig(**options)
+    except TypeError as exc:
+        raise ValueError(f"无法识别 [context] 中的配置项：{exc}") from exc
+    return Settings(agent, model, session, context)

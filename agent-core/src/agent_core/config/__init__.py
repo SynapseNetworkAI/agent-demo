@@ -2,9 +2,12 @@
 from functools import cache
 
 from .loader import DEFAULT_CONFIG, load_settings
-from .settings import AgentConfig, ModelConfig, SessionConfig, Settings
+from .settings import AgentConfig, ContextConfig, ModelConfig, SessionConfig, Settings
 
-__all__ = ["DEFAULT_CONFIG", "load_settings", "AgentConfig", "ModelConfig", "SessionConfig", "Settings"]
+__all__ = [
+    "DEFAULT_CONFIG", "load_settings", "get_settings", "AgentConfig",
+    "ContextConfig", "ModelConfig", "SessionConfig", "Settings",
+]
 
 
 @cache

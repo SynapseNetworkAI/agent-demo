@@ -1,5 +1,7 @@
 # DeepSeek Harness 如何管理和压缩上下文
 
+[动手练习｜从 Harness 的可见历史替换到 Python 增量摘要](context-compressor.md#harness)
+
 [动手练习｜手写 TokenMeter，理解用量校准与压缩阈值](token-meter.md)
 
 [进阶阅读｜DeepSeek Harness 的工具路由与按需加载](deepseek-harness-tool-routing.md)
@@ -283,7 +285,6 @@ for limit in (600, 150, 65):
 src/agent_core/
 ├── contracts.py             # Message、Call、Answer、Model、Tool
 ├── engine.py                # run 负责循环与停止条件
-├── demo.py                  # 离线模型和示例加法
 ├── models/
 │   └── deepseek.py          # DeepSeekModel 负责请求与响应转换
 ├── tools/
@@ -291,8 +292,8 @@ src/agent_core/
 │   └── calculator.py        # Calculator 加法工具
 ├── context/
 │   ├── manager.py           # ContextManager 构建本轮消息
-│   ├── token_meter.py       # TokenMeter 估算消息开销
-│   ├── compressor.py        # ContextCompressor 摘要
+│   ├── token_meter/         # 计量协议、工厂及分词器适配器
+│   ├── summary/             # 摘要策略、协议及 DeepSeek 适配器
 │   ├── pruner.py            # ToolResultPruner 修剪
 │   └── window.py            # SlidingWindow 选择近期消息
 ├── session/
@@ -312,10 +313,10 @@ src/agent_core/
 | [Session](../src/agent_core/session/session.py) | append、snapshot、tool_result | 保留原始消息，按会话内唯一调用 ID 找回原始工具结果 |
 | [SessionStore](../src/agent_core/session/store.py) | save、load | 跨进程恢复同一会话，找不到时由调用方决定是否创建 |
 | [ContextManager](../src/agent_core/context/manager.py) | build | 接受会话、可用消息预算和可选记忆，返回 Model.decide 所需的元组 |
-| [TokenMeter](../src/agent_core/context/token_meter/token_meter.py) | count | 在修剪与摘要前后计量，外部工具定义和输出预留由调用方先扣除 |
+| [TokenMeter](../src/agent_core/context/token_meter/base.py) | count | 在修剪与摘要前后计量，外部工具定义和输出预留由调用方先扣除 |
 | [ToolResultPruner](../src/agent_core/context/pruner.py) | prune | 返回消息副本与被修剪的调用 ID，供引擎判断是否需要补读 |
 | [SlidingWindow](../src/agent_core/context/window.py) | split | 返回早期和近期两组消息，保持工具调用配对 |
-| [ContextCompressor](../src/agent_core/context/compressor.py) | summarize | 只对早期范围生成一条摘要，与近期原文重新组合 |
+| [ContextCompressor](../src/agent_core/context/summary/compressor.py) | summarize | 只对早期范围生成一条摘要，与近期原文重新组合 |
 | [Memory](../src/agent_core/memory/memory.py) | remember、forget | 按作用域管理可长期保留的知识，记录来源会话 |
 | [MemoryRetriever](../src/agent_core/memory/retriever.py) | retrieve | 取回相关文本，交给 build 并计入本轮预算 |
 

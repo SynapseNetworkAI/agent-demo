@@ -1,6 +1,10 @@
 """引擎与外部适配器之间的同步接口。"""
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+if TYPE_CHECKING:
+    # 上下文模块也要导入 Message。仅在类型检查时导入计量器协议，避免循环导入。
+    from .context.token_meter import TokenMeter
 
 
 # 冻结消息字段，避免后续轮次意外改写已有历史。
@@ -17,6 +21,11 @@ class Message:
     # 同一次用户提问产生的所有消息共用一个 turn_id。独立的系统提示等可不属于任何轮次。
     # 这是本地会话元数据，不加入模型请求，也不替代配对工具请求和结果的 call_id。
     turn_id: str | None = None
+
+
+# History 是消息元组的类型别名。摘要模块和会话模块都使用它表示按时间排列的快照。
+# 元组中可以有任意条 Message。具体范围由调用方说明，例如完整历史或新移出的问答。
+History = tuple[Message, ...]
 
 
 # 模型提出调用请求，实际执行由引擎负责。
@@ -40,8 +49,20 @@ class Answer:
 
 # Protocol 描述需要实现的方法，适配器无需显式继承 Model。
 class Model(Protocol):
+    """引擎和上下文管理器共同使用的模型接口，具体适配器由模型工厂选择。"""
+
+    # 同一模型实例复用同一个计量器。没有本地计量能力时显式返回 None。
+    meter: "TokenMeter | None"
+
     # 每轮读取一份历史快照，只返回一次工具请求或最终答案。
-    def decide(self, history: tuple[Message, ...]) -> Call | Answer: ...
+    def decide(self, history: History) -> Call | Answer: ...
+
+    def generate_text(self, messages: History, *, max_tokens: int) -> str:
+        """发起一次纯文本请求，禁用本地工具和服务端工具，不进入 Agent 循环。
+
+        调用方指定本次输出上限。适配器负责检查结束原因，拒绝截断、工具请求和空正文。
+        """
+        ...
 
 
 class Tool(Protocol):

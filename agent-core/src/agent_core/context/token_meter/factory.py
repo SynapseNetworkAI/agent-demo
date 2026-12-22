@@ -2,7 +2,7 @@
 
 from agent_core.config import ModelConfig, get_settings
 
-from .token_meter import TokenMeter
+from .base import TokenMeter
 
 
 def create_token_meter(config: ModelConfig | None = None) -> TokenMeter:
@@ -14,12 +14,12 @@ def create_token_meter(config: ModelConfig | None = None) -> TokenMeter:
     if config.provider == "deepseek":
         if config.tokenizer_path is None:
             raise ValueError("请配置 model.deepseek.tokenizer_path")
-        from .DeepSeekTokenMeter import DeepSeekTokenMeter
+        from .deepseek_meter import DeepSeekTokenMeter
 
         return DeepSeekTokenMeter(config.tokenizer_path)
 
     if config.provider == "openai":
-        from .OpenAITokenMeter import OpenAITokenMeter
+        from .openai_meter import OpenAITokenMeter
 
         return OpenAITokenMeter(config.model)
 

@@ -9,13 +9,16 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent_core.config import DEFAULT_CONFIG, load_settings
+from agent_core.context import ContextManager
+from agent_core.context.summary import ContextCompressor, SummaryStrategy
 from agent_core.context.token_meter import create_token_meter
-from agent_core.context.token_meter.DeepSeekTokenMeter import DeepSeekTokenMeter
-from agent_core.context.token_meter.OpenAITokenMeter import OpenAITokenMeter
+from agent_core.context.token_meter.deepseek_meter import DeepSeekTokenMeter
+from agent_core.context.token_meter.openai_meter import OpenAITokenMeter
 from agent_core.contracts import Answer, Message
 from agent_core.engine import run_from_config
 from agent_core.models.factory import create_model
 from agent_core.models.openai_adapter import OpenAIModel
+from agent_core.session import SessionManager
 from agent_core.session.sqllite import SQLiteSessionStore
 from agent_core.tools.bootstrap import create_default_registry
 
@@ -130,7 +133,10 @@ auto_save = {save}
         with self.assertRaisesRegex(ValueError, "example"):
             meter.text_tokens("你好")
 
-    def test_openai_is_only_a_stub(self):
+    @patch("tiktoken.encoding_for_model")
+    def test_openai_counts_context_before_calling_decide_stub(self, encoding):
+        # 即使模型请求还未实现，进入 decide 前也应该按同一套流程检查预算。
+        encoding.return_value.encode_ordinary.return_value = [1, 2]
         self.write_config(provider='"openai"')
         model = create_model(self.registry, load_settings(self.path).model)
         assert isinstance(model, OpenAIModel)
@@ -138,7 +144,51 @@ auto_save = {save}
         self.assertIs(model.registry, self.registry)
         with self.assertRaisesRegex(NotImplementedError, "OpenAIModel.decide"):
             run_from_config("测试", config_path=self.path)
+        encoding.assert_called_once_with("example")
         self.sdk.assert_not_called()
+
+    def test_providers_share_one_compressor_class_and_reuse_their_own_meter(self):
+        session = SessionManager.new("test")
+        session.append(Message("user", "旧问题", turn_id="t1"))
+        session.append(Message("assistant", "旧回答", turn_id="t1"))
+        session.append(Message("user", "新问题", turn_id="t2"))
+        original = session.snapshot()
+        for provider in ("deepseek", "openai"):
+            with self.subTest(provider=provider):
+                self.write_config(provider=f'"{provider}"', storage='"memory"',
+                                  tokenizer='tokenizer_path = "config/tokenizers/deepseek/tokenizer.json"')
+                settings = load_settings(self.path)
+                model = create_model(self.registry, settings.model)
+                # 让两个模型都按每条消息 1 Token 计量，不下载词表。
+                with patch.object(model.meter, "count", side_effect=len), \
+                     ContextManager.open(model, settings) as manager:
+                    self.assertEqual(manager.build(session, token_budget=2), original[-1:])
+
+                # 切换策略后继续使用同一模型。只模拟尚待手写的存储和摘要算法。
+                settings = replace(settings, context=replace(
+                    settings.context, strategy="summary", summary_input_budget=700
+                ))
+                with patch("agent_core.session.summary_store.SummaryStore") as store, \
+                     patch.object(SummaryStrategy, "build", autospec=True, return_value=original) as build, \
+                     ContextManager.open(model, settings) as manager:
+                    self.assertEqual(manager.build(session, token_budget=500), original)
+                strategy = build.call_args.args[0]
+                self.assertIs(strategy.meter, model.meter)
+                self.assertIs(type(strategy.compressor), ContextCompressor)
+                self.assertIs(strategy.compressor.model, model)
+                self.assertIs(strategy.compressor.meter, model.meter)
+                self.assertEqual(strategy.compressor.input_budget, 700)
+                self.assertEqual(store.call_args.args[1], f"{provider}:{settings.model.model}:summary-v1")
+                # 两个供应商只需提供相同的纯文本接口，摘要器无需识别 SDK。
+                with patch.object(model.meter, "count", return_value=700), \
+                     patch.object(model, "generate_text", return_value="旧摘要") as generate:
+                    result = strategy.compressor.summarize(original[:2], max_tokens=80)
+                self.assertEqual(result, Message("user", "旧摘要"))
+                generate.assert_called_once()
+                self.assertEqual(generate.call_args.kwargs["max_tokens"], 80)
+        self.sdk.assert_called_once()
+        self.sdk.return_value.chat.completions.create.assert_not_called()
+        self.assertEqual(session.snapshot(), original)
 
     def test_deepseek_settings_reach_request(self):
         create = self.sdk.return_value.chat.completions.create
@@ -169,6 +219,7 @@ auto_save = {save}
 
     @patch("agent_core.models.factory.create_model")
     def test_resume_and_disable_save(self, factory):
+        factory.return_value.meter = None
         decide = factory.return_value.decide
         decide.return_value = Answer("你好", raw_message='{"role":"assistant","content":"你好"}')
         run_from_config("第一问", config_path=self.path, session_id="abc")
@@ -184,6 +235,7 @@ auto_save = {save}
 
     @patch("agent_core.models.factory.create_model")
     def test_memory_and_disabled_save_do_not_create_files(self, factory):
+        factory.return_value.meter = None
         factory.return_value.decide.return_value = Answer("完成")
         for case in (dict(storage='"memory"'), dict(save="false")):
             self.write_config(**case)
@@ -193,6 +245,7 @@ auto_save = {save}
     @patch("agent_core.engine.uuid4", side_effect=["t1", "t2"])
     @patch("agent_core.models.factory.create_model")
     def test_failed_turn_keeps_previous_snapshot(self, factory, new_id):
+        factory.return_value.meter = None
         factory.return_value.decide.side_effect = [Answer("成功"), RuntimeError("失败")]
         run_from_config("第一问", config_path=self.path, session_id="abc")
         with self.assertRaisesRegex(RuntimeError, "失败"):
@@ -210,6 +263,7 @@ auto_save = {save}
     @patch("agent_core.models.factory.create_model")
     def test_engine_limits(self, factory):
         from agent_core.contracts import Call
+        factory.return_value.meter = None
         self.write_config(steps=1)
         factory.return_value.decide.return_value = Call("c1", "get_disk_space", "{}")
         with self.assertRaisesRegex(RuntimeError, "最大模型决策次数"):

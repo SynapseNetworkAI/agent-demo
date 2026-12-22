@@ -3,7 +3,7 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 from agent_core.config import get_settings
-from agent_core.context.token_meter.token_meter import ChatTokenMeter
+from agent_core.context.token_meter.base import ChatTokenMeter
 
 
 class DeepSeekTokenMeter(ChatTokenMeter):

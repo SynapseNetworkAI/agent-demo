@@ -1,10 +1,11 @@
 import os
 
-from openai import OpenAI
+from openai import OpenAI, omit
+from openai.types.chat.chat_completion import Choice
 
 from agent_core.config import ModelConfig, get_settings
 from agent_core.context.token_meter import create_token_meter
-from agent_core.contracts import Model, Message, Answer, Call
+from agent_core.contracts import Answer, Call, History, Message, Model
 from agent_core.models.chat_messages import to_chat_messages
 from agent_core.tools.bootstrap import create_default_registry
 from agent_core.tools.registry import ToolRegistry
@@ -28,19 +29,23 @@ class DeepSeekModel(Model):
         self.client = OpenAI(api_key=api_key, base_url=self.config.base_url,
                              timeout=self.config.timeout, max_retries=self.config.max_retries)
 
-    def decide(self, history: tuple[Message, ...]) -> Call | Answer:
+    def _request(self, history: History, *, max_tokens: int, text_only: bool) -> Choice:
+        """对话和纯文本生成共用同一个客户端。调用方分别处理返回的候选消息。"""
         if not history:
             raise ValueError("历史消息不能为空")
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise ValueError("max_tokens 必须是正整数")
 
-        # 第二轮必须同时回传助手的工具请求和对应的执行结果。
         messages = to_chat_messages(history)
 
-        # 每轮只读取已注册的工具描述，不重新创建注册表。
-        tools = list(self.registry.schemas())
-        if self.config.web_search:
+        # 纯文本请求忽略对话中的工具、联网和思考开关，不修改共享配置或工具注册表。
+        tools = [] if text_only else list(self.registry.schemas())
+        if not text_only and self.config.web_search:
             tools.insert(0, {"type": "deepseek_web_search"})
-        # 直接计量本轮将要发给 SDK 的数据，包括配置开启的服务端搜索工具。
-        if self.meter is not None:
+        thinking = not text_only and self.config.thinking
+
+        # 摘要器已检查过自己的完整输入预算。这里只额外统计普通对话的消息和工具。
+        if not text_only and self.meter is not None:
             message_tokens = self.meter.count_payload(messages)
             tool_tokens = self.meter.count_payload(tools)
             print(f"输入 Token 估算  消息={message_tokens}  工具={tool_tokens}  "
@@ -49,30 +54,46 @@ class DeepSeekModel(Model):
         response = self.client.chat.completions.create(
             model=self.config.model,
             messages=messages,
-            max_tokens=self.config.max_tokens,
+            max_tokens=max_tokens,
             temperature=self.config.temperature,
             stream=False,
-            tool_choice="auto",  # 模型自行判断是否搜索，声明工具不保证实际调用。
+            tool_choice="auto" if tools else omit,  # omit 让 SDK 从请求体中省略这个字段。
             extra_body={
-                # 关闭思考仍可联网。通过 SDK 扩展字段传入 DeepSeek 专用工具。
-                "thinking": {"type": "enabled" if self.config.thinking else "disabled"},
+                "thinking": {"type": "enabled" if thinking else "disabled"},
                 **({"tools": tools} if tools else {}),
             },
         )
+        if not response.choices:
+            raise RuntimeError("DeepSeek 未返回候选回答")
+        choice = response.choices[0]
+
         # 打印服务端返回的模型信息
         print("服务端返回模型：", response.model)
         print("响应 ID：", response.id)
         print("系统指纹：", response.system_fingerprint)
-        print("结束原因：", response.choices[0].finish_reason)
+        print("结束原因：", choice.finish_reason)
 
         if response.usage is not None:
             print(f"实际输入 Token={response.usage.prompt_tokens}")
-        # 保留服务端扩展字段。普通 tool_calls 只表示需要客户端执行的调用。
-        choices = response.choices
-        if not choices:
-            raise RuntimeError("DeepSeek 未返回候选回答")
-        choice = choices[0]
-        message=choice.message
+        return choice
+
+    def generate_text(self, messages: History, *, max_tokens: int) -> str:
+        """只接受完整的纯文本。截断或出现工具调用时，由上层保留旧摘要。"""
+        choice = self._request(messages, max_tokens=max_tokens, text_only=True)
+        if choice.finish_reason != "stop":
+            raise ValueError(f"纯文本生成未正常结束：{choice.finish_reason}")
+        message = choice.message
+        if message.tool_calls or message.function_call or getattr(message, "server_tool_calls", None):
+            raise ValueError("纯文本请求意外返回工具调用")
+        text = (message.content or "").strip()
+        if not text:
+            raise ValueError("模型返回正文为空")
+        return text
+
+    def decide(self, history: History) -> Call | Answer:
+        """普通对话保留原始响应，方便下一次请求还原工具调用和扩展字段。"""
+        choice = self._request(history, max_tokens=self.config.max_tokens, text_only=False)
+        message = choice.message
         # 1. 模型直接回答
         if choice.finish_reason == "stop":
             if not message.content:

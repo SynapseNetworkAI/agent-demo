@@ -35,7 +35,8 @@ uv run python -m agent_core.engine --config config/application.toml --session-id
 | agent | max_steps 限制每个问题的模型决策次数。timeout 按秒计，进入和离开同步调用时检查，不能强制中断阻塞中的函数。max_parallel_tools 当前只支持 1 |
 | model | provider 选择供应商。timeout 是单次 SDK 超时，max_retries 控制请求重试 |
 | model.deepseek | [DeepSeekModel](src/agent_core/models/deepseek.py) 使用 model、base_url、max_tokens、temperature、thinking、web_search。混合使用联网搜索和本地工具时保持 thinking 开启 |
-| model.openai | [OpenAIModel](src/agent_core/models/openai_adapter.py) 接收配置，decide 留作手写练习，调用会抛出 NotImplementedError |
+| model.openai | [OpenAIModel](src/agent_core/models/openai_adapter.py) 接收配置，`decide()` 和 `generate_text()` 留作手写练习，调用会抛出 NotImplementedError |
+| context | `strategy` 默认使用 `sliding_window`。完成[摘要练习](docs/context-compressor.md)后可改为 `summary`，两个策略使用相同的 `ContextManager.build()` 入口 |
 | session | storage 可选 sqlite 或 memory。默认 SQLite 按会话 ID 在任务成功后保存。auto_save=false 允许读取历史但不保存本轮。memory 只保留单次运行的历史 |
 
 - api_key_env 只填环境变量名，默认读取 DEEPSEEK_API_KEY。仅使用可信配置，base_url 决定密钥和消息会发送到哪里。已有环境变量可直接使用，本地 .env 可用 `uv run --env-file .env python -m agent_core.engine "你好"` 加载。
@@ -60,9 +61,11 @@ print(type(meter).__name__, meter.text_tokens("磁盘还剩多少"))
 
 ## 查看一次请求的上下文
 
-配置了本地分词器时，`run_from_config()` 会为 DeepSeek 创建 [ContextManager](src/agent_core/context/manager.py)。每次调用模型前，`build()` 先计量会话快照。超过预算时，[SlidingWindow](src/agent_core/context/window.py) 从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。
+`model.provider` 决定采用哪个模型适配器，`context.strategy` 决定如何选取历史。两者通过 [Model 协议](src/agent_core/contracts.py) 协作。[ContextManager](src/agent_core/context/manager.py) 仅在摘要模式下创建 [ContextCompressor](src/agent_core/context/summary/compressor.py)，复用 `model.meter` 和 `model.generate_text()` 计量并生成纯文本摘要。引擎每次都先调用 `build()`，再调用同一模型的 `decide()`。摘要存储和增量选择仍需完成[手写练习](docs/context-compressor.md#practice)。详见[配置和调用流程图](docs/context-manager.md#wire)。
 
-在 `model.decide(request_history)` 前比较 `history.message_count` 和 `len(request_history)`，可以看到裁剪前后的消息条数。当前代码在 `engine.py` 中将消息预算设为 1,024 Token，工具定义单独计量。`model.deepseek.max_tokens` 控制输出长度。若最新一轮自身就超过预算，窗口会返回空元组，DeepSeek 适配器会拒绝空历史。
+默认的 [SlidingWindow](src/agent_core/context/window.py) 使用计量器检查会话快照。超过预算时，它从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。模型没有计量器时，窗口返回完整快照，摘要模式会报错。
+
+在 `model.decide(request_history)` 前比较 `history.message_count` 和 `len(request_history)`，可以看到裁剪前后的消息条数。`context.token_budget` 默认将消息预算设为 1,024 Token，工具定义单独计量。`model.deepseek.max_tokens` 控制输出长度。若最新一轮自身就超过预算，窗口会返回空元组，DeepSeek 适配器会拒绝空历史。
 
 ## 按完整问答增量保存
 
@@ -113,12 +116,13 @@ uv run --locked python -m agent_core.context.window
 
 ### Configuration and live requests
 
-[application.toml](config/application.toml) controls three areas.
+[application.toml](config/application.toml) controls four areas.
 
 | Section | What it controls |
 | --- | --- |
 | `agent` | The maximum number of model decisions per question and the overall timeout. The engine runs one tool at a time and checks the deadline between synchronous calls. |
-| `model` | The provider, per-request timeout, and retries. DeepSeek supports local tools and optional server-side web search. The OpenAI adapter's `decide()` is an exercise. |
+| `model` | The provider, per-request timeout, and retries. DeepSeek supports local tools and optional server-side web search. The OpenAI adapter's `decide()` and `generate_text()` are exercises. |
+| `context` | `strategy` defaults to `sliding_window`. Switch to `summary` after completing the [summary exercise](docs/context-compressor.md). Both strategies use the same `ContextManager.build()` entry point. |
 | `session` | SQLite or in-memory storage. With SQLite, `auto_save = false` lets you read existing history without writing new turns. |
 
 Set `DEEPSEEK_API_KEY` locally for live requests. Keep the key out of the configuration file. Check `base_url` before running a custom configuration. The provider receives your prompt and selected history, and may charge for the request.
@@ -134,7 +138,9 @@ Use a fresh ID to start a new conversation. The CLI reuses a fixed demo ID when 
 
 The [token meter factory](src/agent_core/context/token_meter/factory.py) follows `model.provider`. DeepSeek uses the local tokenizer at `model.deepseek.tokenizer_path`. Omitting the path disables local counting and automatic windowing. The OpenAI meter uses `tiktoken` and may download its encoding on first use.
 
-With a DeepSeek meter, [the engine](src/agent_core/engine.py) sets a 1,024-token message budget. [ContextManager](src/agent_core/context/manager.py) checks each snapshot and [SlidingWindow](src/agent_core/context/window.py) keeps consecutive recent turns that fit. Compare `history.message_count` and `len(request_history)` before `model.decide()`. If the newest turn alone exceeds the budget, the window is empty and the adapter rejects it. Tool definitions are counted separately. The model's `max_tokens` limits output. Compare local estimates with the provider's `usage.prompt_tokens` in the logs.
+Both adapters follow the [Model protocol](src/agent_core/contracts.py). In summary mode, [ContextManager](src/agent_core/context/manager.py) creates a shared [ContextCompressor](src/agent_core/context/summary/compressor.py) that reuses the model's meter and calls `model.generate_text()` with tools disabled. Summary storage and incremental history selection are exercises. On each step, [the engine](src/agent_core/engine.py) calls `build()` and passes the selected history to `model.decide()`.
+
+The message budget in `context.token_budget` defaults to 1,024 tokens. With a meter, [SlidingWindow](src/agent_core/context/window.py) keeps consecutive recent turns that fit. Without a meter it returns the full snapshot, while summary mode raises an error. Compare `history.message_count` and `len(request_history)` before `model.decide()`. If the newest turn alone exceeds the budget, the window is empty and the DeepSeek adapter rejects it. Tool definitions are counted separately. The model's `max_tokens` limits output. Compare local estimates with the provider's `usage.prompt_tokens` in the logs.
 
 ### Persist a conversation
 

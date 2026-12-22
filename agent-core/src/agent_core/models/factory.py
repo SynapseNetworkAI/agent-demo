@@ -6,7 +6,10 @@ from agent_core.tools.registry import ToolRegistry
 
 
 def create_model(registry: ToolRegistry, config: ModelConfig) -> Model:
-    """仅导入被选中的供应商。"""
+    """按配置创建一个遵守 Model 协议的实例，供对话、计量和摘要共同使用。
+
+    只导入选中的适配器。引擎和上下文策略拿到实例后，无需再判断供应商。
+    """
     if config.provider == "deepseek":
         from .deepseek import DeepSeekModel
 

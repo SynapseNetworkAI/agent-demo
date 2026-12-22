@@ -4,7 +4,7 @@
 
 你问了一次“磁盘还剩多少”，引擎调用了两次模型。**想知道每次请求实际用了多少，先看每个响应的 `usage`。想在发送前判断历史是否过长，再写 `TokenMeter` 做估算。** 两个数可以对照，但分别解决不同的问题。
 
-这份教程沿用项目里的 [TokenMeter 协议](../src/agent_core/context/token_meter/token_meter.py)、[Message](../src/agent_core/contracts.py) 和 [DeepSeekModel](../src/agent_core/models/deepseek.py)。先写一个纯 Python 估算器，接到适配器，再用现有 mock 数据测试。第 6 节用一个纯函数复现 Harness 的校准公式。所有代码都在本文中，文件路径是你手写时的目标位置。
+这份教程沿用项目里的 [TokenMeter 协议](../src/agent_core/context/token_meter/base.py)、[Message](../src/agent_core/contracts.py) 和 [DeepSeekModel](../src/agent_core/models/deepseek.py)。先写一个纯 Python 估算器，接到适配器，再用现有 mock 数据测试。第 6 节用一个纯函数复现 Harness 的校准公式。所有代码都在本文中，文件路径是你手写时的目标位置。
 
 ## 1. 先看两轮请求，用数据分清三个问题
 
@@ -127,7 +127,7 @@ Harness 的 [DeepSeek Messages 适配器](https://github.com/deepseek-ai/deepsee
 
 ## 3. 第一步，手写消息估算器
 
-先保留 [context/token_meter.py](../src/agent_core/context/token_meter/token_meter.py) 中的 `TokenMeter(Protocol)`。它只约定 `count(messages) -> int`。我们在同目录新建 `heuristic.py` 写具体逻辑。Python 允许实现类不继承协议，只要它提供签名匹配的 `count`，就能用在要求 `TokenMeter` 的位置。
+先保留 [context/token_meter/base.py](../src/agent_core/context/token_meter/base.py) 中的 `TokenMeter(Protocol)`。它约定 `count`、`count_payload` 和 `text_tokens`。我们在同目录新建 `heuristic.py` 写具体逻辑。Python 允许实现类不继承协议，只要它提供签名匹配的 `count`，就能用在要求 `TokenMeter` 的位置。
 
 按下面三段顺序写进 **`src/agent_core/context/heuristic.py`**。这一文件只依赖 Python 标准库和项目已有的 `Message`。
 
@@ -309,7 +309,7 @@ def read_usage(usage: CompletionUsage | None) -> RequestUsage | None:
     )
 ```
 
-### 4.1 接到现有 DeepSeekModel.decide
+### 4.1 接到 DeepSeekModel._request
 
 只需在 [models/deepseek.py](../src/agent_core/models/deepseek.py) 找到两处打印。先在文件顶部增加导入。
 
@@ -318,7 +318,7 @@ from agent_core.context.heuristic import HeuristicTokenMeter, count_tools
 from agent_core.models.deepseek_usage import read_usage
 ```
 
-在 `decide` 内，等 `tools.insert(...)` 所在的条件分支结束，替换原有第一条 `print("messages=======")`。下面的代码要和 `response = ...` 同一级缩进，开关联网搜索都要执行。
+对话和摘要共用 `_request()`。在 `tools.insert(...)` 所在的条件分支结束后做实验，下面的代码和 `response = ...` 同一级缩进。可以用 `text_only` 区分两种请求，摘要请求的工具列表为空。练习估算器用于比较误差，实际摘要预算仍由 `ContextCompressor` 检查。
 
 ```python
         # history 是这一轮实际要发送的消息快照。工具列表也已经组装完成。
@@ -326,10 +326,10 @@ from agent_core.models.deepseek_usage import read_usage
         tool_estimate = count_tools(tools)
         estimate = message_estimate + tool_estimate
         print(f"请求前 消息估算={message_estimate} 工具估算={tool_estimate} "
-              f"输入估算={estimate} 输出预留={self.config.max_tokens}")
+              f"输入估算={estimate} 输出预留={max_tokens}")
 ```
 
-保留原有的 `create(...)` 调用。把之后输出完整 `messages` 和响应体的那条 `print` 换成下面的代码，放在 `choices = response.choices` 之前。
+保留原有的 `create(...)` 调用，在 `if not response.choices` 之前插入下面的代码。可以去掉原有的实际输入数量打印，避免重复。
 
 ```python
         # 先记用量，再按 finish_reason 返回 Call、Answer 或处理异常。
@@ -570,7 +570,7 @@ flowchart TD
     F --> K["记录响应 usage，下一轮重新计量"]
 ```
 
-这是下一阶段的设计，本文代码只观测用量。现在的 `engine.run` 仍把 `history.snapshot()` 整份交给模型。后续接入上下文管理时，应让预算计算和适配器复用同一份工具列表，避免估算时漏掉搜索工具。保留 SQLite 中的完整记录，在为模型构造的副本上做裁剪。[滑动窗口](../src/agent_core/context/window.py) 切分时必须保留工具调用及对应结果，避免产生孤立的 `tool` 消息。
+当前 [ContextManager](context-manager.md#wire) 根据配置选择策略，默认按完整问答裁剪。进一步做动态预算时，应让预算计算和适配器复用同一份工具列表，避免估算时漏掉搜索工具。保留 SQLite 中的完整记录，在为模型构造的副本上做裁剪。[滑动窗口](../src/agent_core/context/window.py) 切分时必须保留工具调用及对应结果，避免产生孤立的 `tool` 消息。
 
 **自测题**　如果下轮把 1,000 个 Token 的旧工具输出替换为 80 个 Token 的摘要，任务累计会减少吗？
 

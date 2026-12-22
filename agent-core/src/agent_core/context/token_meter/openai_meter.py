@@ -2,7 +2,7 @@ from functools import cached_property
 
 import tiktoken
 
-from agent_core.context.token_meter.token_meter import ChatTokenMeter
+from agent_core.context.token_meter.base import ChatTokenMeter
 
 
 class OpenAITokenMeter(ChatTokenMeter):

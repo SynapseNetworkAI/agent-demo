@@ -1,0 +1,739 @@
+# 手写 ContextCompressor · 只总结新移出窗口的完整问答
+
+[上一课 · 滑动窗口](context-manager.md) · [手算一遍](#trace) · [DeepSeek Harness 源码](#harness) · [分步手写](#practice) · [离线测试](#tests) · [接入引擎](#wire)
+
+你用 [SlidingWindow.split()](../src/agent_core/context/window.py) 已经拿到了 `older, recent`。现在要解决两个问题。
+
+1. 同一次提问里，刚执行完工具又要调用 `build()`。还能用上一次摘要吗？
+2. 关闭程序再打开同一个 SQLite 会话，新一轮又挤掉一些历史。怎样让模型只读旧摘要和这次新增的部分？
+
+**保存一份摘要和它覆盖到的位置。每次只对还没被覆盖的历史做窗口选择。** 一旦放得下，直接复用。确实需要继续压缩时，让摘要模型把旧摘要和新移出的完整轮次合成一份新摘要。
+
+先记住这三个对象各自回答的问题。
+
+| 对象 | 它要回答的问题 |
+| --- | --- |
+| `SummaryStore` | 上次总结到了哪里，内容是什么？ |
+| `ContextManager` 和 `SlidingWindow` | 这次还放得下吗？如果放不下，新移出的完整问答有哪些？ |
+| `ContextCompressor` | 如何把旧摘要和这批问答合成一份更短的文本？ |
+
+[统一摘要器](../src/agent_core/context/summary/compressor.py) 已经实现，可以直接用第 5 节的模拟模型验证。第 3、4 节的 [SummaryStore](../src/agent_core/session/summary_store.py) 和 [SummaryStrategy](../src/agent_core/context/summary/strategy.py) 保留为手写练习。引擎仍通过 `ContextManager` 选择策略。
+
+<a id="trace"></a>
+
+## 1. 用一组消息看懂增量
+
+### 1.1 为什么只保存一段摘要还不够？
+
+假如第一次 `older` 包含 t1、t2，下次对完整历史切分又得到 t1、t2、t3、t4。把第二份 `older` 直接和旧摘要拼起来，t1、t2 就出现了两遍。只比较最后一条消息的文本也不可靠，用户完全可能连续问两次“查磁盘”。
+
+我们用 SQLite 里已有的 `position` 和 Python 切片对齐。下标从 0 开始，`stop` 指向**第一条还没有摘要的原始消息**，右端不包含在摘要内。`turn_id` 用于确定切分边界，UUID 的字典序不代表问答顺序。
+
+```text
+原始位置        0      1  2     3  4  5  6     7  8      9
+历史          system   t1          t2           t3       t4 正在提问
+                       └────── [1, 7) ──────┘
+                              摘要 S1                   ↑
+                                                       当前轮起点
+```
+
+- 位置 0 的系统指令始终单独保留。t2 的四条消息依次是用户、助手工具请求、工具结果、最终回答。
+- 第一次压缩后，保存 `stop=7`、`text=S1`。下一次请求组装成 `system + S1 + history[7:]`，原始 `history` 保持不变。
+- t4 查询工具并完成后占位置 9～12。t5 从 13 开始。如果 t3、t4 都需要移出，第二次摘要输入就是 `S1 + history[7:13]`，新位置为 `7 + 6 = 13`。
+- 每次只有一份生效摘要。新摘要 S2 已经吸收了 S1 的有效事实，请求里只放 S2。摘要不会写进 `session.append()`，因此也不会改变原始下标。
+
+### 1.2 跟踪五次 build()
+
+为了能手算，第 6 节让每条消息固定占 10 个练习单位。总预算 90，给摘要消息预留 20，超过预算后把目标降到 90 的 80% 即 72。正常请求最多可用 90，压缩时多留一点空间，下一条工具结果更容易放下。真实运行时使用真实计量器并对组合后的消息重新计量。
+
+| 请求前的状态 | 计量对象 | 操作 | 返回给对话模型 | 摘要调用累计 |
+| --- | --- | --- | --- | --- |
+| t4 刚提问 | 全量 100 | 可保留旧原文约 72 − 20 − 20 = 32。保留 t3，压缩 t1、t2 | system、S1、t3、t4，共 50 | 1 |
+| 重复构建或重启后重试 | 当前可见 50 | 复用 S1 | 同上 | 1 |
+| t4 追加工具请求与结果 | 当前可见 70 | 复用 S1 | system、S1、t3、t4 的三条消息 | 1 |
+| t4 已完成，t5 刚提问 | 当前可见 90 | 刚好装下 | system、S1、t3、t4、t5 | 1 |
+| t5 追加工具请求与结果 | 当前可见 110 | 可保留旧原文约 72 − 40 − 20 = 12。合并 S1、t3、t4 | system、S2、t5 的三条消息，共 50 | 2 |
+
+这五次调用里，`build()` 负责选择上下文，`summarize()` 只运行两次。正常回答和摘要是两种模型请求，应该分别记录次数和用量。
+
+```mermaid
+flowchart TD
+    A["build 读取 session.snapshot() 和摘要记录"] --> B["分出 system、已完成问答、当前轮"]
+    B --> C["检查 stop 边界和已覆盖原文"]
+    C --> D["候选输入 = system + 旧摘要 + history 从 stop 到末尾"]
+    D --> E{"候选输入在消息预算内？"}
+    E -->|是| F["直接返回，不请求摘要模型"]
+    E -->|否| G{"系统与当前轮能放下？"}
+    G -->|否| H["明确报错，保留旧摘要和原文"]
+    G -->|是| I["仅对 stop 到当前轮起点之间的问答调用 split"]
+    I --> J{"有新移出的完整问答？"}
+    J -->|否| H
+    J -->|是| K["一次辅助请求合并旧摘要和新增 older"]
+    K --> L{"结果完整、变短且最终请求装得下？"}
+    L -->|否| H
+    L -->|是| M["核对来源和版本，原子保存新摘要与 stop"]
+    M -->|并发冲突| N["重新打开会话，读取胜出版本"]
+    M -->|成功| O["返回 system + 新摘要 + recent + 当前轮"]
+```
+
+<a id="harness"></a>
+
+## 2. DeepSeek Harness 到底怎么做？
+
+本节按官方仓库 [deepseek-ai/deepseek-harness 的提交 9e7a095](https://github.com/deepseek-ai/deepseek-harness/commit/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b) 核对。先读 [compaction-basic 中文说明](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/README.zh.md#L110-L137)。这里讨论该插件的自动压缩路径，参数和启用的插件会影响实际行为。
+
+### 2.1 先理解 surface
+
+把会话日志理解为“发生过哪些事”，把 `session.surface.nodes` 理解为“按日志回放后，当前哪些节点对模型可见”。压缩操作也会留下事件。回放时，一条摘要替代选中的旧范围。后续计量和选区都在更新后的可见节点上进行。
+
+```text
+可见历史 0     system | t1 t2 | t3 t4
+第一次替换     system |   S1  | t3 t4
+追加问答后     system |   S1    t3 t4 | t5
+第二次替换     system |       S2      | t5
+```
+
+这里的 t1～t5 用整轮画图方便对照。Harness 实际选择连续的可见节点，检查工具调用和结果的边界。上次摘要如果落在新选区内，它就是新一轮摘要输入的一部分。这一点也写进了 [摘要提示词的合并规则](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/summarizer.ts#L35-L53)。本教程用一行 SQLite 记录和一个位置模拟“只替换历史前缀”的常见情况，Harness 还支持对指定中间范围做替换。
+
+### 2.2 顺着源码逐步跟踪
+
+| 步骤 | 可以打断点的位置 | 观察什么 |
+| --- | --- | --- |
+| 1. 判断是否需要处理 | [index.ts · agent/pre-step](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/index.ts#L191-L228) · [compactPressure](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/index.ts#L346-L400) | 先测量。低于阈值直接返回。达到阈值后，可选的工具结果修剪器先运行，再计量，有机会省掉摘要请求。 |
+| 2. 选择范围 | [region.ts · selectCompactableRange](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L118-L155) · [边界校验](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L338-L363) | 保护开头系统节点。从尾部累计近期内容，到达保留目标后再移动切点，避免拆散工具调用及结果。保留量可以因配对而增加。 |
+| 3. 准备摘要输入 | [region.ts · buildSummarizationInput](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L539-L570) | 从当前选区派生消息，带上系统头和最近请求的工具定义，尽可能让服务端复用请求前缀。旧原文被替换后不会自动重新展开。 |
+| 4. 独立调用摘要模型 | [summarizer.ts · summarizeWithLlm](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/summarizer.ts#L103-L158) · [输出处理](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/summarizer.ts#L161-L197) | 末尾加入压缩指令，用 `purpose: 'compaction'` 标识辅助请求。只取可用的文本，拒绝截断和空摘要。推理和工具调用不会作为摘要正文。 |
+| 5. 验证与写入 | [region.ts · 缩减检查](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L393-L448) · [写入替换事件](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L476-L528) | 比较包装后的摘要与被替代内容的 Token，重新检查选区稳定性。摘要事件记录来源，带 `surfaceOp: replace` 的 user 消息改变可见范围。 |
+| 6. 再测量与恢复 | [事务起止](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/region.ts#L174-L254) · [请求溢出处理](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/index.ts#L240-L283) | 已完成替换会在后续请求中复用。常规压缩后仍有压力可有限重试。服务端确认溢出时另走恢复分支，替换代数前进才有重试依据。 |
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant P as compaction-basic
+    participant S as 会话日志与可见历史
+    participant L as 摘要模型
+    A->>P: agent/pre-step
+    P->>S: 按当前可见节点测量
+    alt 低于阈值或修剪后已足够
+        P-->>A: 继续本次决策
+    else 仍需摘要且有安全选区
+        P->>S: compaction/start
+        P->>L: 系统头、选区消息、工具定义和压缩指令
+        L-->>P: 辅助请求的输出
+        alt 有效、足够短且历史稳定
+            P->>S: compaction/summary
+            P->>S: user/message 携带 replace 操作
+        else 摘要失败或选区变化
+            P-->>P: 放弃本次摘要替换
+        end
+        P->>S: 尝试记录 compaction/end
+        P-->>A: 按触发路径复测或处理错误
+    end
+```
+
+### 2.3 三个容易混淆的预算
+
+按 [config.ts 的计算逻辑](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/config.ts#L145-L210)，令 W 为上下文窗口、O 为预留输出、B 为额外余量。该版本 [默认配置](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/README.zh.md#L64-L80) 下，压力阈值是 `floor(min(W × 0.8, W − O − B))`，B 默认 65,536。近期原文保留目标是 `floor((W − O) × 0.16)`，摘要模型另有输出上限。保留目标与压缩触发条件是两个独立的判断。
+
+[配置文件](../config/application.toml) 默认用 1,024 作为练习用的**消息预算**。直接套用上面的 B 会得到无效值。本文用 `token_budget` 限制最终消息，`summary_cap` 限制包装后的摘要，用 `80%` 作为本地压缩后的软目标。这里的 80% 用在压缩之后，Harness 的默认 80% 用在触发之前。工具定义、对话输出预留和估算误差应由上游从模型容量中另行扣除。
+
+**摘要复用和前缀缓存是两个机制。** 摘要复用让后续请求少带原文，压力较低时也无需发起辅助调用。服务端前缀缓存只能帮助复用相同的输入前缀，无法代替持久化摘要，也无法保证缓存命中。
+
+
+<a id="practice"></a>
+
+## 3. 第一步，记录摘要覆盖到哪里
+
+可以直接在下面的文件中手写。先看注释，按 A～E 的顺序补齐方法体。具体类里的 `NotImplementedError` 标记待完成的位置，协议里的 `...` 保留即可。现有引擎继续使用原来的 `ContextManager`。
+
+| 步骤 | 练习内容 | 项目文件 |
+| --- | --- | --- |
+| A | 认识 `History` 和 `Message` | [contracts.py](../src/agent_core/contracts.py) |
+| A、B | `Checkpoint`、`SummaryConflict`、`fingerprint` 与 `SummaryStore` | [session/summary_store.py](../src/agent_core/session/summary_store.py) |
+| A、C | `background`、`boundaries` 与 `SummaryStrategy` | [context/summary/strategy.py](../src/agent_core/context/summary/strategy.py) |
+| D | 用同一份摘要逻辑调用模型的 `generate_text()` | [ContextCompressor](../src/agent_core/context/summary/compressor.py) · [Model 协议](../src/agent_core/contracts.py) |
+| E | `DemoMeter`、`RecordingCompressor`、`tool_pair`、`check_lab` 和 `check_adapter` | [tests/context_compressor_lab.py](../tests/context_compressor_lab.py) |
+
+文中 A～E 也可以依次写进独立的 `agent-core/compressor_lab.py` 做单文件实验。第 6 节的命令按单文件实验编写。第 7 节使用项目中的包。使用项目骨架时，从上表对应模块导入各个类，补齐 E 部分的运行入口后执行 `uv run --locked python tests/context_compressor_lab.py`。两种练习方式任选其一。
+
+调用 `summarize(older, max_tokens=...)` 时，策略把上一份摘要作为第一条背景消息，随后只放刚移出的原文。摘要器无需查询数据库或判断当前是第几轮。
+
+### A · 定义位置、摘要和消息边界
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from itertools import groupby
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
+
+from agent_core.context.summary.compressor import ContextCompressor
+from agent_core.context.window import SlidingWindow
+from agent_core.context.token_meter import TokenMeter
+from agent_core.contracts import Message, Model
+from agent_core.session import Session, SessionManager
+from agent_core.session.sqllite.store import SQLiteSessionStore
+from agent_core.session.store import validate_turn
+
+History = tuple[Message, ...]
+
+
+class SummaryConflict(RuntimeError):
+    """摘要对应的原文或版本有变化，需要重新读取会话。"""
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    # stop 是原始会话中的绝对位置，下一次从 history[stop:] 开始。
+    stop: int
+    text: str
+    # 用原文指纹识别同一 ID 下的截断、重建或修改。
+    digest: str
+    # 每次成功替换时加一，用来发现并发覆盖。
+    version: int
+
+
+def fingerprint(messages: History) -> str:
+    # 对完整字段做稳定序列化，避免仅比较长度或最后一条用户问题。
+    payload = json.dumps([asdict(m) for m in messages], ensure_ascii=False,
+                         sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def background(text: str) -> Message:
+    # 摘要是可能有误的历史资料，不把模型生成的内容提升为系统指令。
+    # 只在组装请求时包装，数据库中的 text 始终存纯摘要。
+    return Message("user", "【历史摘要，仅作背景，以当前指令为准】\n" + text)
+
+
+def boundaries(history: History) -> tuple[int, int]:
+    """返回系统前缀结束位置和当前轮的起点。调用点在 model.decide 之前。"""
+    first = 0
+    while first < len(history) and history[first].role == "system":
+        first += 1
+    if first == len(history):
+        raise ValueError("缺少本轮用户提问")
+
+    # 按连续相同的 turn_id 分组，并保留切片所需的原始下标。
+    groups = []
+    seen = set()
+    offset = first
+    for tid, items in groupby(history[first:], key=lambda m: m.turn_id):
+        group = tuple(items)
+        if not tid or tid in seen or any(m.role == "system" for m in group):
+            raise ValueError("轮次缺少 ID、不连续，或系统消息不在开头")
+        seen.add(tid)
+        groups.append((offset, tid, group))
+        offset += len(group)
+
+    # 复用当前仓库串行引擎的校验规则。历史轮必须以最终回答收尾。
+    for _, tid, group in groups[:-1]:
+        validate_turn(tid, group)
+
+    # 当前轮可能只有 user，也可能已追加若干组 assistant 调用和 tool 结果。
+    # 用一个临时结束标记复用完整轮校验。它只存在于校验用的元组里。
+    current_start, tid, current = groups[-1]
+    validate_turn(tid, current + (Message("assistant", "", turn_id=tid),))
+    return first, current_start
+```
+
+**自检。** 对于第 1 节中 t4 刚开始时的历史，`boundaries(history)` 应返回 `(1, 9)`。如果 t4 刚写入工具请求还没收到结果，校验会失败。引擎本来就应该在追加完整工具对之后才再次请求模型。这里约定 `build()` 总是在用户问题已追加、最终回答尚未生成时调用。单独查看已完成的历史请用 `session.snapshot()`。
+
+### B · 用 SQLite 保存一份可恢复的摘要
+
+按 `(session_id, policy)` 隔离记录。`policy` 是你定义的策略版本，例如 `deepseek-flash:summary-v1`。更换不兼容的提示词、数据范围、摘要格式或模型时使用新版本。若有多个用户或工作区，还需把其身份纳入隔离范围。
+
+```python
+class SummaryStore:
+    def __init__(self, db: sqlite3.Connection, policy: str, *,
+                 check_saved: bool = True):
+        # 使用专用连接，调用方负责关闭。持久模式连接到会话所在的 SQLite 文件。
+        self.db = db
+        self.policy = policy
+        self.check_saved = check_saved
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS context_summaries (
+                    session_id TEXT NOT NULL,
+                    policy TEXT NOT NULL,
+                    stop INTEGER NOT NULL CHECK (stop > 0),
+                    summary TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    PRIMARY KEY (session_id, policy)
+                )
+            """)
+
+    def load(self, sid: str) -> Checkpoint | None:
+        row = self.db.execute("""
+            SELECT stop, summary, digest, version FROM context_summaries
+            WHERE session_id = ? AND policy = ?
+        """, (sid, self.policy)).fetchone()
+        return Checkpoint(*row) if row else None
+
+    def save(self, sid: str, old: Checkpoint | None,
+             prefix: History, text: str) -> Checkpoint:
+        # prefix = history[:new_stop]，包含系统头用于识别来源。
+        # 系统头始终单独发给模型，不作为已经摘要的正文。
+        start = old.stop if old else 0
+        if len(prefix) <= start or not text.strip():
+            raise ValueError("摘要为空或覆盖位置没有前进")
+        new = Checkpoint(len(prefix), text, fingerprint(prefix),
+                         old.version + 1 if old else 1)
+
+        # 摘要模型已经在外面调用完毕。这里只处理版本比对和数据库写入。
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.load(sid) != old:
+                raise SummaryConflict("另一请求已更新摘要，请重新读取")
+
+            if self.check_saved:
+                # 核对本次新增覆盖范围。旧范围依赖追加写入约定及 build 的指纹检查。
+                # 不允许将尚未提交的用户问题或工具结果写入持久摘要。
+                rows = self.db.execute("""
+                    SELECT position, role, text, call_id, tool_name, raw_message, turn_id
+                    FROM messages WHERE session_id = ? AND position >= ? AND position < ?
+                    ORDER BY position
+                """, (sid, start, new.stop)).fetchall()
+                if len(rows) != new.stop - start:
+                    raise SummaryConflict("本次摘要包含尚未保存的原文")
+                for expected, row in enumerate(rows, start=start):
+                    if row[0] != expected or Message(*row[1:]) != prefix[expected]:
+                        raise SummaryConflict("SQLite 原文与会话快照不一致")
+
+            # 检查、更新摘要文本、移动 stop 都在同一写事务中完成。
+            self.db.execute("""
+                INSERT INTO context_summaries
+                    (session_id, policy, stop, summary, digest, version)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, policy) DO UPDATE SET
+                    stop = excluded.stop, summary = excluded.summary,
+                    digest = excluded.digest, version = excluded.version
+            """, (sid, self.policy, new.stop, new.text, new.digest, new.version))
+        return new
+```
+
+**为什么能在本轮 `run()` 返回之前保存摘要？** 这个项目的 [SessionManager.open()](../src/agent_core/session/manager.py) 在正常退出时才保存本轮。上面的持久摘要只允许覆盖以前已经成功保存的完整轮次。就算当前请求最后失败，摘要指向的旧原文仍然有效。若一个 `with` 内连续执行多次 `run()`，前一次还没有落库，持久检查可能拒绝新摘要。练习中沿用现有入口，一次 `open()` 执行一次 `run()`。
+
+这张表保存可以从原文重建的派生数据。删除会话时应同时清理各个策略版本的摘要。摘要与原文具有相同的隐私要求。指纹只能发现内容变化，无法验证摘要语义，也不会加密明文。
+
+## 4. 第二步，在 build() 中只选择新增材料
+
+### C · 处理缓存命中、增量合并和失败
+
+先写下面三行关系，再看实现。`stop` 和 `current_start` 都属于原始快照，`delta` 是对局部切片执行 `split()` 后返回的 `older`。
+
+```text
+pending  = history[stop:current_start]
+delta, recent = window.split(pending, retain_tokens=可用于旧原文的预算)
+new_stop = stop + len(delta)
+```
+
+```python
+class SummaryStrategy:
+    def __init__(self, meter: TokenMeter, compressor: ContextCompressor,
+                 store: SummaryStore, *, summary_cap: int):
+        self.meter = meter
+        self.window = SlidingWindow(meter)  # 组合复用窗口切分
+        if summary_cap <= 0:
+            raise ValueError("摘要预算必须大于零")
+        self.compressor = compressor
+        self.store = store
+        self.summary_cap = summary_cap
+
+    def build(self, session: Session, *, token_budget: int,
+              memories: tuple[str, ...] = ()) -> History:
+        if token_budget <= 0:
+            raise ValueError("消息预算必须大于零")
+        if memories:
+            raise NotImplementedError("本练习暂未给长期记忆分配预算")
+
+        # 1. 快照只读一次，所有位置都以它为准。
+        h = session.snapshot()
+        first, current_start = boundaries(h)
+        system = h[:first]
+        current = h[current_start:]
+        sid = session.session_id
+        old = self.store.load(sid)
+
+        # 2. 没有摘要时从系统头之后开始。已有摘要必须停在完整问答边界。
+        stop = old.stop if old else first
+        if old:
+            if not (first < stop <= current_start) or h[stop].role != "user":
+                raise SummaryConflict("摘要位置失效，请检查会话和策略版本")
+            if old.digest != fingerprint(h[:stop]):
+                raise SummaryConflict("已摘要原文发生变化，请从原文重建")
+        previous = (background(old.text),) if old else ()
+        pending = h[stop:current_start]
+
+        # 3. 最重要的快速路径。即使 SQLite 中有很多旧记录，
+        #    这里只计算实际可见的消息。刚好等于预算时直接返回。
+        visible = system + previous + pending + current
+        if self.meter.count(visible) <= token_budget:
+            return visible
+
+        # 4. 当前轮包括用户问题和本轮所有工具对，永远不交给摘要模型。
+        required = self.meter.count(system + current)
+        if required > token_budget:
+            raise ValueError("系统消息和当前轮已超预算，请处理长输入或工具结果")
+        if not pending:
+            raise ValueError("没有更多已完成轮次可以压缩，请调整预算")
+
+        # 5. 按软目标为近期原文分配空间。各段计量只能用于规划。
+        #    分开计算再相加可能和整组分词不同，第 7 步会重新核对。
+        target = token_budget * 4 // 5
+        keep = max(0, target - required - self.summary_cap)
+        delta, recent = self.window.split(pending, retain_tokens=keep)
+        if not delta:
+            raise ValueError("没有新移出的完整问答，请降低保留量")
+        new_stop = stop + len(delta)
+
+        # 6. 这一行是唯一触发摘要模型的位置。旧摘要最多出现一次。
+        material = previous + delta
+        reply = self.compressor.summarize(material, max_tokens=self.summary_cap)
+        text = reply.text.strip()
+        if not text or reply.call_id is not None:
+            raise ValueError("摘要必须是非空纯文本")
+        summary = (background(text),)
+        size = self.meter.count(summary)
+        if size > self.summary_cap or size >= self.meter.count(material):
+            raise ValueError("摘要含包装后超限，或没有缩短输入")
+
+        # 7. 把最新摘要、近期原文和当前轮一起计量。通过所有检查才保存。
+        result = system + summary + recent + current
+        if self.meter.count(result) > token_budget:
+            raise ValueError("合并后仍超预算，请调小摘要或近期原文预算")
+        self.store.save(sid, old, h[:new_stop], text)
+        return result
+```
+
+**自检。** 在 `material = previous + delta` 处设置断点。第二次真正压缩时，第一条应是 S1，之后只有 t3、t4。检查 `new_stop == current_start - len(recent)`，再看 `session.message_count`，整个选择过程不会追加任何摘要消息。
+
+为什么还要检查 `size >= meter.count(material)`？如果两个简短问题原本只占 50 Token，模型写了 150 Token 的总结，即使没超摘要上限，这次“压缩”也会让输入变长。这里采用失败就停止的教学策略。真实服务可以在不移动 `stop` 的前提下改用更短的指令有限重试，或显式退回普通窗口并提示丢失了部分背景。
+
+
+## 5. 第三步，单独发起一次摘要请求
+
+### D · 复用同一个 ContextCompressor
+
+[ContextCompressor](../src/agent_core/context/summary/compressor.py) 接收由工厂创建的 `model` 实例。对话和摘要共用这一个实例和计量器。对话走 `decide()`，摘要走 [Model.generate_text()](../src/agent_core/contracts.py)。两个入口有各自的工具权限和输出预算。
+
+```mermaid
+sequenceDiagram
+    participant S as SummaryStrategy
+    participant C as ContextCompressor
+    participant T as model.meter
+    participant M as Model 适配器
+    S->>C: summarize(旧摘要 + 新移出的完整问答, max_tokens)
+    C->>C: 构造 system 指令和 user 数据
+    C->>T: count(完整摘要请求)
+    alt 超过 input_budget
+        C-->>S: 报错，保留原检查点
+    else 预算充足
+        C->>M: generate_text(messages, max_tokens)
+        M-->>C: 完整正文或异常
+        C-->>S: 返回临时 Message 或抛出异常
+        S->>S: 成功后复测总预算，再保存检查点
+    end
+```
+
+读代码时关注三个细节。
+
+1. **组织材料。** 保留顺序、角色、正文、轮次、工具名和调用 ID，省略 `raw_message`。所有记录作为一份 JSON 数据交给模型，历史工具结果不会被回放成新工具调用。真实应用还要按业务要求过滤敏感内容。
+2. **限制输入。** 计量的是实际交给 `generate_text()` 的两条消息，包含提示词和 JSON 格式开销。预算刚好相等时允许调用。超出时保留全部原文，交给策略决定如何分批。
+3. **检查输出。** `max_tokens` 限制这一份正文。适配器检查结束原因、工具调用和空正文。压缩器只返回一条临时背景消息。策略给它加上背景标签后，再检查摘要是否变短、整体是否仍在对话预算内。
+
+下面的函数只使用项目中的统一摘要器和模拟模型。按 A～E 拼接练习文件时，E 块末尾会调用它。也可以直接在 `agent-core` 下运行 `uv run --locked python -m unittest tests.test_context_compressor -v`，无需完成存储与窗口练习。
+
+```python
+def check_adapter() -> None:
+    # 只替换模型边界，压缩器、消息拼装和预算判断都运行真实代码。
+    model = Mock(spec=Model)
+    model.meter = Mock(spec=TokenMeter)
+    model.meter.count.return_value = 200
+    model.generate_text.return_value = "旧问题已解决。"
+    compressor = ContextCompressor(model, input_budget=200)
+    material = (
+        background("S1"),
+        Message("user", "查磁盘", turn_id="t2"),
+        *tool_pair("t2"),
+        Message("assistant", "剩余 10 GB", turn_id="t2"),
+    )
+    result = compressor.summarize(material, max_tokens=100)
+    assert result == Message("user", "旧问题已解决。")
+    sent = model.generate_text.call_args.args[0]
+    model.meter.count.assert_called_once_with(sent)
+    assert [m.role for m in sent] == ["system", "user"]
+    assert "raw_message" not in sent[1].text
+    assert model.generate_text.call_args.kwargs == {"max_tokens": 100}
+    model.decide.assert_not_called()
+
+    # 第二次超出 1 Token，请求总数应仍为 1。
+    model.meter.count.return_value = 201
+    try:
+        compressor.summarize(material, max_tokens=100)
+    except ValueError as exc:
+        assert "201" in str(exc)
+    else:
+        raise AssertionError("超预算时应停止生成")
+    model.generate_text.assert_called_once()
+    print("统一摘要器的请求构造与预算检查通过")
+```
+
+[适配器回放测试](../tests/test_agent_loop.py) 还会检查 DeepSeek 的真实请求参数。即使对话开启了本地工具和联网搜索，摘要请求仍省略全部工具。若收到 `length` 或异常工具调用，适配器会抛出异常，策略应保留旧检查点。
+
+示例摘要可以写成“用户希望自己手写 Python Agent。已完成 SQLite 按轮保存。t2 查询得到 10 GB 可用空间，属于当时的观测。下一步验证摘要跨进程复用。”如果以后用户问的是**现在**还有多少空间，应重新调用工具。精确日志、原文和较大的工具输出留在原会话，必要时用 `session.turn_messages(turn_id)` 或 `session.tool_result(call_id)` 取回。
+
+<a id="tests"></a>
+
+## 6. 第四步，证明同一段历史没有反复送给摘要模型
+
+### E · 临时 SQLite、固定计量器和假模型
+
+这里用真实的 `SlidingWindow` 和 `SQLiteSessionStore`。测试替换两处不确定性。每条消息收 10 个单位，假摘要器只返回 S1、S2。单独用 `Mock` 验证 D 块的请求构造。测试不会创建真实客户端，也不会访问默认会话数据库。
+
+```python
+class DemoMeter:
+    def count(self, messages):
+        return 10 * len(messages)
+
+    def count_payload(self, payload):
+        return len(json.dumps(payload, ensure_ascii=False))
+
+    def text_tokens(self, text):
+        return len(text)
+
+
+class RecordingCompressor:
+    def __init__(self):
+        self.calls = []
+
+    def summarize(self, older, *, max_tokens):
+        self.calls.append(older)
+        return Message("user", f"S{len(self.calls)}")
+
+
+def tool_pair(tid: str) -> History:
+    # 模拟串行引擎中的 assistant 请求和 tool 结果，保留可回传的原始请求。
+    call_id = "call-" + tid
+    raw = json.dumps({
+        "role": "assistant",
+        "tool_calls": [{"id": call_id, "type": "function",
+                        "function": {"name": "disk", "arguments": "{}"}}],
+    })
+    return (
+        Message("assistant", "{}", call_id, "disk", raw, turn_id=tid),
+        Message("tool", "10 GB", call_id, "disk", turn_id=tid),
+    )
+
+
+def check_lab(path: Path) -> None:
+    sid = "lab"
+    meter = DemoMeter()
+    writer = RecordingCompressor()
+    source = SessionManager.new(sid)
+    source.append(Message("system", "保留系统约束"))
+    for tid in ("t1", "t2", "t3"):
+        source.append(Message("user", "问题 " + tid, turn_id=tid))
+        if tid == "t2":
+            for item in tool_pair(tid):
+                source.append(item)
+        source.append(Message("assistant", "回答 " + tid, turn_id=tid))
+
+    # 完成过的三轮已经落库。当前提问尚未落库，和 engine.run 一样。
+    with SQLiteSessionStore(path) as messages:
+        messages.save(source)
+    source.append(Message("user", "问题 t4", turn_id="t4"))
+    original = source.snapshot()
+
+    with closing(sqlite3.connect(path)) as db:
+        cache = SummaryStore(db, "lab-v1")
+        manager = SummaryStrategy(meter, writer, cache, summary_cap=20)
+        assert manager.build(source, token_budget=100) == original
+        assert not writer.calls   # 没超预算时，连第一次摘要也不需要
+        first = manager.build(source, token_budget=90)
+        assert writer.calls == [original[1:7]]
+        assert first == original[:1] + (background("S1"),) + original[7:]
+        assert source.snapshot() == original
+        assert manager.build(source, token_budget=90) == first
+        old = cache.load(sid)
+        assert old and old.stop == 7 and old.version == 1
+        assert len(writer.calls) == 1
+        print("第一次压缩与重复构建通过，stop=7，调用次数=1")
+
+    # 关闭后重开两个连接，模拟进程重启。原来的 t4 尚未提交，重新追加问题。
+    with SQLiteSessionStore(path) as messages:
+        session = messages.load(sid)
+        assert session and session.message_count == 9
+        session.append(original[-1])
+
+    with closing(sqlite3.connect(path)) as db:
+        cache = SummaryStore(db, "lab-v1")
+        manager = SummaryStrategy(meter, writer, cache, summary_cap=20)
+        assert manager.build(session, token_budget=90) == first
+        for item in tool_pair("t4"):
+            session.append(item)
+        assert manager.build(session, token_budget=90)[-2:] == tool_pair("t4")
+        assert len(writer.calls) == 1
+        print("恢复会话与 t4 工具回传通过，调用次数=1")
+
+        # 完成并保存 t4，模拟退出上一个 sessions.open()。
+        session.append(Message("assistant", "回答 t4", turn_id="t4"))
+        with SQLiteSessionStore(path) as messages:
+            messages.save_turn(sid, "t4", session.turn_messages("t4"),
+                               expected_position=9)
+        session.append(Message("user", "问题 t5", turn_id="t5"))
+        assert meter.count(manager.build(session, token_budget=90)) == 90
+        assert len(writer.calls) == 1
+        for item in tool_pair("t5"):
+            session.append(item)
+
+        # 第二次压缩先模拟失败。失败的调用不应该修改摘要记录。
+        bad = Mock()
+        bad.summarize.side_effect = TimeoutError("模拟摘要超时")
+        broken = SummaryStrategy(meter, bad, cache, summary_cap=20)
+        try:
+            broken.build(session, token_budget=90)
+        except TimeoutError:
+            assert cache.load(sid) == old
+        else:
+            raise AssertionError("应向上报告超时")
+
+        # 再用正常摘要器。第二次只收到 S1、t3、t4。
+        result = manager.build(session, token_budget=90)
+        h = session.snapshot()
+        assert writer.calls[1] == (background("S1"),) + h[7:13]
+        assert result == h[:1] + (background("S2"),) + h[13:]
+        assert meter.count(result) == 50 and len(writer.calls) == 2
+        latest = cache.load(sid)
+        assert latest and latest.stop == 13 and latest.version == 2
+        assert cache.load("another-session") is None
+        assert SummaryStore(db, "lab-v2").load(sid) is None
+        print("增量压缩与失败恢复通过，stop=13，成功调用次数=2")
+
+        # 模拟另一个工作进程持有旧版本。迟到的结果不能覆盖已经生效的 S2。
+        try:
+            cache.save(sid, old, h[:13], "迟到的摘要")
+        except SummaryConflict:
+            assert cache.load(sid) == latest
+        else:
+            raise AssertionError("应拦截旧版本覆盖")
+
+        # 当前轮和系统共四条，至少需要 40。再压缩旧历史也救不了它。
+        try:
+            manager.build(session, token_budget=39)
+        except ValueError as exc:
+            assert "当前轮" in str(exc) and len(writer.calls) == 2
+        else:
+            raise AssertionError("不能丢弃当前轮")
+        print("过期写入、会话隔离、当前轮超限检查通过")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as tmp:
+        check_lab(Path(tmp) / "lab.sqlite3")
+    check_adapter()
+```
+
+从仓库根目录运行下面的命令。第一次同步依赖可能需要下载，测试本身无需密钥。不要加 `-O`，它会关闭示例中的 `assert`。
+
+```sh
+cd agent-core
+uv run --locked python compressor_lab.py
+uv run --locked python -m agent_core.context.window
+uv run --locked python -m unittest discover -s tests -v
+```
+
+练习文件的预期输出如下。表中的两次统计对应成功的主流程，故意注入的超时由单独的 `bad` 对象记录。线上监控应把失败的请求也统计进去。
+
+```text
+第一次压缩与重复构建通过，stop=7，调用次数=1
+恢复会话与 t4 工具回传通过，调用次数=1
+增量压缩与失败恢复通过，stop=13，成功调用次数=2
+过期写入、会话隔离、当前轮超限检查通过
+统一摘要器的请求构造与预算检查通过
+```
+
+
+<a id="wire"></a>
+
+## 7. 第五步，接到 run_from_config()
+
+### F · 使用已接好的策略选择入口
+
+[引擎](../src/agent_core/engine.py) 只依赖 [ContextManager](../src/agent_core/context/manager.py)。请在项目的 [SummaryStrategy](../src/agent_core/context/summary/strategy.py) 中保留现有构造方法和 `open()`。把 A～C 中的练习方法分别补到第 3 节列出的模块，再切换配置。独立的 `compressor_lab.py` 仅用于离线练习，引擎不会导入它。
+
+```toml
+[context]
+strategy = "summary"
+token_budget = 1024
+summary_cap = 192
+summary_input_budget = 4096
+```
+
+把 [application.toml](../config/application.toml) 中现有的 `strategy` 改为 `"summary"` 即可，无需再定义第二个配置表。切回 `"sliding_window"` 就能继续运行现有窗口。摘要存储和增量选取逻辑目前保留为练习占位，未完成时选择摘要会收到明确异常。
+
+启动时，[模型工厂](../src/agent_core/models/factory.py) 按 `model.provider` 选择适配器。[ContextManager.open()](../src/agent_core/context/manager.py) 仅在摘要模式下创建 `ContextCompressor(model, input_budget=settings.context.summary_input_budget)`。创建对象时不会发出请求。
+
+[DeepSeekModel](../src/agent_core/models/deepseek.py) 的 `decide()` 和 `generate_text()` 复用 `_request()`。前者依照配置声明工具，后者只返回完整文本。[OpenAIModel](../src/agent_core/models/openai_adapter.py) 已提供同样的接口，实际 SDK 请求留作手写练习。
+
+`SummaryStrategy.open(compressor, settings)` 按会话配置创建摘要存储。模型标识与策略版本共同区分检查点。仅当 SQLite 开启自动保存时使用同一个数据库文件，其余情况使用临时内存连接。无论任务正常返回还是抛出异常，退出后都会关闭摘要连接。
+
+每次普通模型请求之前，`ContextManager.build()` 将本次输入交给选中的策略。摘要策略复用 `SlidingWindow.split()` 切分已完成问答。实际接入摘要模型会产生额外请求，`max_steps` 只统计正常的模型决策。请单独考虑摘要调用的时间和费用，先运行离线测试。
+
+### 接入后如何观察
+
+先看下列四个值，避免直接打印用户原文、工具结果或密钥。可以在 C 块的对应位置设置断点，不依赖某次模型恰好生成相同的句子。
+
+| 断点 | 看哪个值 | 第 1 节最后一次请求的预期 |
+| --- | --- | --- |
+| 读取检查点后 | `old.stop` 和 `old.version` | 7 和 1 |
+| 切分完成后 | `[m.turn_id for m in delta]` | t3 两条、t4 四条 |
+| 保存前 | `new_stop` 和 `self.meter.count(result)` | 13 和 50，使用练习计量器 |
+| `model.decide` 前 | `len(request_history)` 和 `history.message_count` | 请求 5 条，原会话 16 条 |
+
+要核实持久化进度，可以在**练习数据库**执行以下只读查询。`length(summary)` 返回文本字符数，Token 仍要用计量器测。临时实验库会在 E 块结束时自动删除，想查它可以在退出 `TemporaryDirectory` 前打断点。
+
+```sql
+SELECT s.session_id, s.policy, s.version, s.stop, length(s.summary) AS chars,
+       (SELECT count(*) FROM messages m WHERE m.session_id = s.session_id) AS saved
+FROM context_summaries s
+ORDER BY s.session_id, s.policy;
+```
+
+## 8. 写完之后，怎样判断设计够不够用？
+
+### 哪些开销真正减少了？
+
+| 工作 | 这版做法 | 还能怎样优化 |
+| --- | --- | --- |
+| 反复向模型发送全部旧原文 | 主请求只用一份有效摘要和未覆盖的消息 | 对实际的 `usage.prompt_tokens` 做前后对照，另统计摘要输入和输出成本 |
+| 摘要模型调用次数 | 可见上下文能放下时零次。只有确需压缩时才调用 | 增大压缩后留给未来消息的余量，观察每十次决策触发了几次摘要 |
+| 扫描原始历史 | 本版仍读完整快照，检查轮次并计算前缀指纹，耗时随历史增长 | 在追加写的数据库中维护不可变会话版本或分段校验值，再用 `snapshot(stop)` 取尾部。先明确系统头和当前轮位置 |
+| 可见窗口分词 | 正常路径计量一次，超限后 `SlidingWindow.split()` 会反复计量不同长度的后缀 | 先按轮缓存近似成本来找候选切点，再对最终请求计量。单轮估值直接相加可能有误差 |
+| 两个进程同时压缩 | 短事务阻止过期写入，保留胜出的版本 | 两个辅助请求仍可能都产生费用。需要限制重复调用时，可按会话和策略串行调度，或使用有过期时间的任务租约 |
+
+### 五个常见故障
+
+1. **每次都在压缩相同的数据。** 先检查 `session_id` 和 `policy` 是否稳定，再确认计量对象是 `visible`。如果每次先计量完整历史，已被覆盖的原文会持续触发压力。
+2. **模型突然忘了关键信息。** 摘要是有损的。保留原始记录和事实来源，只将确实需要的轮次取回并计入当前预算。摘要里把用户要求、工具观测和助手猜测分开。对高价值字段单独做事实回归测试。
+3. **最新工具结果本身超过预算。** 保持调用请求与结果配对。先在请求副本中缩短超大的结果并提供按需读取原文的途径，或换更大的窗口。不要通过重新执行有副作用的工具来找回同一份结果。
+4. **一次要补做几百轮摘要，辅助请求也放不下。** D 块会在发送前拒绝。后续练习可把 `delta` 按完整轮次分成若干批，逐批验证“旧摘要 + 这一批 + 指令”能放下。每批成功后只提交该批的新位置，失败时从最后一个已提交位置继续。同一轮本身就超长时要另行处理，切忌无限重试。
+5. **出现 SummaryConflict。** 先结束过期操作，再重载会话和摘要。若仅是另一请求先完成，用胜出的版本重新构建。如果原文被编辑、清空或回滚，确认有效来源后废弃旧版本并重建。不要直接重跑整个 `run()`，工具可能已经执行。
+
+### 最后一个练习
+
+把 t4 的工具结果从短文本改成长文本，换成 [create_token_meter()](../src/agent_core/context/token_meter/factory.py) 重新测量。第 1 节的固定数值此时不再适用。分别记录压缩前后主请求的本地估计、辅助请求的实际用量和摘要调用次数。检查以下四条约束。
+
+- 每次成功返回的请求都满足 `meter.count(request_history) <= token_budget`。
+- 系统消息和当前轮完整，历史工具请求与结果成对，旧摘要始终最多一份。
+- 同一前缀在相同策略下重复构建时，摘要位置保持不变，辅助模型调用次数不增加。
+- 增量摘要失败时，原始消息、上次有效摘要和位置都保留。真实摘要的事实准确性要另外核对，离线结构测试无法替代这一项。
+
+继续阅读 [DeepSeek Harness 上下文管理](deepseek-harness-context.md)、[Token 计量](token-meter.md) 和 [SQLite 会话按轮保存](python-session-manager.md#save-turn)。

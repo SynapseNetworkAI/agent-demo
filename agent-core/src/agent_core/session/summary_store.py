@@ -1,0 +1,113 @@
+"""增量摘要的存储练习，对应 docs/context-compressor.md 的 A、B 两部分。
+
+原始消息由 SessionStore 保存。摘要及其覆盖范围是可以从原文重新生成的派生数据。
+fingerprint 已实现。SummaryStore 的建表和读写逻辑留作练习。
+"""
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
+
+from ..contracts import History
+
+
+class SummaryConflict(RuntimeError):
+    """摘要依据的历史或记录版本已改变，当前结果不能安全写入。
+
+    调用方应重新核对会话和最新摘要。若工具已经执行，重试摘要保存时要避免
+    重复执行原来的工具。原始会话追加冲突仍由会话存储层单独处理。
+    """
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """一次成功摘要留下的不可变记录，位置、正文和校验信息属于同一版本。"""
+
+    # 原始会话中第一条尚未被摘要覆盖的消息位置，按从零开始的下标计数。
+    # 例如系统头在位置 0，摘要覆盖位置 1～6 时，stop 为 7。
+    # 这个位置必须落在整轮边界上，不能落在工具请求与结果之间。
+    stop: int
+
+    # 已合并的摘要正文。请求中用于标明背景的提示文字不写入这个字段。
+    text: str
+
+    # 原始快照中 stop 之前所有消息的内容指纹，包含保留在请求中的系统头。
+    # 即使消息数相同，也应能识别原文被替换的情况。
+    digest: str
+
+    # 同一会话、同一策略下的写入版本，用来防止迟到的旧结果覆盖新记录。
+    version: int
+
+
+def fingerprint(messages: History) -> str:
+    """为一段有序的原始消息生成稳定的内容指纹。
+
+    保存和恢复时要使用相同的字段、消息顺序与编码约定，确保跨进程可比较。
+    指纹用于确认摘要的来源是否仍然一致，不能判断摘要是否准确，也不能代替加密。
+    """
+    # 1. JSON 默认无法直接序列化 Message。asdict 会保留所有字段，包括值为 None 的字段。
+    #    列表推导式按原顺序转换消息，保留工具调用与工具结果的先后关系。
+    records = [asdict(message) for message in messages]
+
+    # 2. 固定 JSON 格式，确保保存和恢复时，同一段历史得到完全相同的字符串。
+    payload = json.dumps(
+        records,
+        ensure_ascii=False,       # 直接保留中文和表情
+        sort_keys=True,           # 只排序字典的键，消息顺序保持不变
+        separators=(",", ":"),   # 去掉分隔符后的多余空格
+    )
+
+    # 3. 哈希函数接收字节。统一用 UTF-8 将 Python 字符串 str 转换成 bytes。
+    data = payload.encode("utf-8")
+
+    # 4. 计算整段原文的 SHA-256 指纹。无论原文多长，二进制摘要都是 32 字节。
+    hasher = hashlib.sha256(data)
+
+    # 5. 每个字节用两个十六进制字符表示，共 64 个字符，便于存入 SQLite 的 TEXT 列。
+    return hasher.hexdigest()
+
+
+class SummaryStore:
+    """按会话 ID 和摘要策略版本隔离检查点，每组只保留一份生效记录。
+
+    持久模式使用原始消息所在的 SQLite 文件。内存模式和关闭自动保存的场景，
+    可以使用独立的临时连接，避免把本次练习产生的摘要写入长期存储。
+    """
+
+    db: sqlite3.Connection
+    policy: str
+    check_saved: bool
+
+    def __init__(self, db: sqlite3.Connection, policy: str, *,
+                 check_saved: bool = True) -> None:
+        """声明存储依赖与初始化约定。
+
+        db 是调用方提供和关闭的专用连接。练习 B 中的表名为 context_summaries。
+        policy 标识摘要策略，模型或提示词格式有不兼容变化时可使用新版本。
+        check_saved 控制是否核对原始消息已经落库，持久会话默认开启。
+        """
+        raise NotImplementedError("练习 B：初始化摘要存储")
+
+    def load(self, sid: str) -> Checkpoint | None:
+        """读取 sid 在当前策略下的最新摘要，首次使用时返回 None。
+
+        sid 对应 Session.session_id。同一个会话在不同策略下的记录互不影响。
+        读取失败应报告异常，避免将数据库错误当成首次压缩。
+        """
+        raise NotImplementedError("练习 B：读取摘要检查点")
+
+    def save(self, sid: str, old: Checkpoint | None,
+             prefix: History, text: str) -> Checkpoint:
+        """保存成功生成的新摘要，返回提交后的检查点。
+
+        old 是摘要请求发出前读到的版本。首次写入时为 None。
+        prefix 是从原始会话开头到本次新边界之前的全部原文，包含系统头。
+        它与摘要模型收到的增量材料不同，不能含合成摘要或尚未结束的当前轮。
+        text 是经过调用方验证的完整摘要正文。
+
+        保存需要保证覆盖位置前进、原文可核对、版本仍有效。并发覆盖或来源变化
+        应报告 SummaryConflict。位置、正文、指纹和版本必须一起提交或一起回滚。
+        等待摘要模型时不应持有数据库写锁。
+        """
+        raise NotImplementedError("练习 B：按版本原子保存摘要检查点")

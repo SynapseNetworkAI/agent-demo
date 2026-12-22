@@ -5,9 +5,8 @@ from time import monotonic
 from uuid import uuid4
 
 from agent_core.config import load_settings
-from agent_core.context.manager import ContextManager
+from agent_core.context import ContextManager
 from agent_core.contracts import Model, Tool, Message, Answer, Call
-from agent_core.models.deepseek import DeepSeekModel
 from agent_core.session import Session, SessionManager
 
 
@@ -204,27 +203,17 @@ def run_from_config(prompt: str, *, config_path: str | Path | None = None,
     registry = create_default_registry()
     model = create_model(registry, settings.model)
 
-    # 默认不启用上下文裁剪
-    manager = None
-    budget = None
-
-    # 当前先接入 DeepSeek
-    if isinstance(model, DeepSeekModel) and model.meter is not None:
-        # 复用模型已经初始化好的分词器
-        manager = ContextManager(model.meter)
-
-        # 暂时使用固定的消息输入预算，方便测试
-        budget = 1024
-
-    # 会话的创建、恢复、成功后保存和连接释放都交给会话模块。
+    # 会话模块负责恢复和保存原文，上下文模块在进入循环前选好策略。
     sessions = SessionManager(settings.session)
-    with sessions.open(session_id) as session:
-        return run(prompt, model, registry.tools(), max_steps=steps,
-                   timeout=settings.agent.timeout, session=session,
-        # 注入上下文管理器
-        context_manager=manager,
-        # 注入消息 Token 预算
-        token_budget=budget,)
+    with sessions.open(session_id) as session, ContextManager.open(model, settings) as manager:
+        return run(
+            prompt, model, registry.tools(),
+            max_steps=steps,
+            timeout=settings.agent.timeout,
+            session=session,
+            context_manager=manager,
+            token_budget=settings.context.token_budget,
+        )
 
 
 if __name__ == "__main__":

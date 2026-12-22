@@ -1,23 +1,32 @@
-from typing import Protocol
+"""滑动窗口策略，同时为摘要练习提供按完整问答切分的 split 方法。"""
 
 from agent_core.context.token_meter import TokenMeter
-from agent_core.contracts import Message
+from agent_core.contracts import History, Message
+from agent_core.session import Session
 
 
 class SlidingWindow:
-    """为可压缩的历史选取近期原文，固定指令由上下文管理器单独保留。"""
+    """优先保留最近的完整问答，裁剪只影响本次发给模型的消息。"""
 
     def __init__(self, meter: TokenMeter):
         # 保存 Token 计量器
         self.meter = meter
 
-    def split(self, history: tuple[Message, ...], *,
-              retain_tokens: int) -> tuple[tuple[Message, ...], tuple[Message, ...]]:
+    def build(self, session: Session, *, token_budget: int,
+              memories: tuple[str, ...] = ()) -> History:
+        """完整历史在预算内时直接使用，超出后只保留窗口中的近期消息。"""
+        history = session.snapshot()
+        if self.meter.count(history) <= token_budget:
+            return history
+        _, recent = self.split(history, retain_tokens=token_budget)
+        return recent
+
+    def split(self, history: History, *, retain_tokens: int) -> tuple[History, History]:
         """按完整的 turn_id 将历史分为早期消息和预算内的近期消息。
 
         参数
-            history   按时间从早到晚排列的已完成问答，每轮有独立的 turn_id。
-                      系统指令和正在执行的当前轮由 ContextManager 单独保留。
+            history   按时间从早到晚排列的消息，每轮有独立的 turn_id。
+                      摘要策略复用此方法时，只传入尚未摘要的已完成问答。
             retain_tokens   留给这些历史问答的 Token 预算，通过关键字传入。
 
         返回 (older, recent)
@@ -35,7 +44,8 @@ class SlidingWindow:
         older: tuple[Message, ...] = ()
         recent: tuple[Message, ...] = history
         turn_id = None
-        turn_starts: list[int] = [];turn_ends: list[int] = []
+        turn_starts: list[int] = []
+        turn_ends: list[int] = []
 
         turn_index: int = 0
         for start in reversed(range(len(history))):
@@ -53,14 +63,8 @@ class SlidingWindow:
                 turn_ends.append(start)
                 turn_starts.append(start)
                 turn_index += 1
-        # 倒序计算token
+        # 起点已经按从新到旧排列。每次重算完整候选窗口，避免逐轮相加产生误差。
         for i, turn_start in enumerate(turn_starts):
-            # 获取当前轮的结束索引
-            turn_end = turn_ends[i]
-            # 获取当前轮的所有消息
-            turn_messages = history[turn_start:turn_end + 1]
-            # 计算当前轮的 Token 数量
-            # 计算从当前轮到最新轮的完整候选窗口
             turn_tokens = self.meter.count(history[turn_start:])
             if turn_tokens > retain_tokens:
                 # 当前轮加入后超过预算，整轮移出
@@ -69,6 +73,7 @@ class SlidingWindow:
                 recent = history[turn_ends[i] + 1:]
                 return older, recent
         return older, recent
+
 
 if __name__ == "__main__":
     from agent_core.context.token_meter import create_token_meter

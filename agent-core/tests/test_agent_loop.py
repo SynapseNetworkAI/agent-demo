@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from openai import omit
 from openai.types.chat import ChatCompletion
 
 from agent_core.config import DEFAULT_CONFIG, ModelConfig
@@ -101,6 +102,43 @@ class DeepSeekLoopTests(unittest.TestCase):
         self.assertEqual(run(PROMPT, self.model, self.tools, max_steps=1),
                          self.final.choices[0].message.content)
         self.create.assert_called_once()
+        self.disk.assert_not_called()
+
+    def test_text_generation_keeps_tools_out_of_summary_only(self):
+        # 同一个实例先生成摘要，再做普通决策。两次请求使用各自的工具和输出配置。
+        self.create.side_effect = [self.final, self.first]
+        messages = (Message("user", "资料"),)
+        text = self.model.generate_text(messages, max_tokens=150)
+        self.assertEqual(text, self.final.choices[0].message.content.strip())
+        self.assertIsInstance(self.model.decide(messages), Call)
+        summary, chat = (call.kwargs for call in self.create.call_args_list)
+        self.assertEqual(summary["model"], chat["model"])
+        self.assertEqual(summary["max_tokens"], 150)
+        self.assertNotIn("tools", summary)
+        self.assertIs(summary["tool_choice"], omit)
+        self.assertEqual(summary["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertEqual(chat["max_tokens"], self.model.config.max_tokens)
+        self.assertEqual(chat["extra_body"]["tools"][0]["type"], "deepseek_web_search")
+        self.assertEqual(chat["extra_body"]["thinking"]["type"], "enabled")
+        self.disk.assert_not_called()
+
+    def test_text_generation_rejects_unusable_responses(self):
+        for reason, content, tools in (("length", "半条摘要", None), ("stop", " ", None),
+                                       ("tool_calls", "", self.first.choices[0].message.tool_calls),
+                                       ("stop", "意外工具", self.first.choices[0].message.tool_calls)):
+            with self.subTest(reason=reason, content=content):
+                response = self.final.model_copy(deep=True)
+                choice = response.choices[0]
+                choice.finish_reason = reason
+                choice.message.content = content
+                choice.message.tool_calls = tools
+                self.create.side_effect = [response]
+                with self.assertRaises(ValueError):
+                    self.model.generate_text((Message("user", "资料"),), max_tokens=80)
+        self.final.choices = []
+        self.create.side_effect = [self.final]
+        with self.assertRaisesRegex(RuntimeError, "候选"):
+            self.model.generate_text((Message("user", "资料"),), max_tokens=80)
         self.disk.assert_not_called()
 
     def test_last_step_does_not_execute_tool(self):

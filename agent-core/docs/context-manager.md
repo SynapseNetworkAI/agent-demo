@@ -4,7 +4,9 @@
 
 **每次调用模型前，从完整会话中选出一份预算内的消息列表。** 举例说，问“查磁盘”时全量历史只有 64 Token。工具执行后，同一次提问的下一次模型请求变成了 113 Token。假设可用于消息的预算为 100，这时要把最早的一整轮移出本次请求，保留当前工具请求与结果。第 5 节可以用本地 DeepSeek 词表重现这个过程。
 
-这是一份手写教程。第一版只写预算检查和连续滑动窗口。先在第 4 节完成三个代码块，跑通第 5 节，再考虑将第 6 节接到启动入口。摘要、长期记忆、工具内容截断留到后续练习。已有 [SessionManager](python-session-manager.md#turn-id) 仍负责按完整轮次保存历史。
+这是一份手写教程。第一版只写预算检查和连续滑动窗口。第 4、5 节是独立手写实验。第 6 节介绍项目已经接好的统一入口。已有 [SessionManager](python-session-manager.md#turn-id) 仍负责按完整轮次保存历史。
+
+完成窗口切分后，继续[手写 ContextCompressor，增量摘要新移出的完整问答](context-compressor.md)。下一课会用临时 SQLite 数据库验证重复构建、重启复用和摘要失败恢复。
 
 <a id="loop"></a>
 
@@ -49,9 +51,9 @@ sequenceDiagram
 | 对象 | 你要追踪的值 |
 | --- | --- |
 | [Session](../src/agent_core/session/session.py) | `session.snapshot()` 给出会话原文。已有的 `turn_messages(tid)` 适合查看某轮 |
-| [TokenMeter](../src/agent_core/context/token_meter/token_meter.py) | `meter.count(history)` 计量 Message 元组，`meter.count_payload(tools)` 计量工具描述 |
-| [ContextManager 接口](../src/agent_core/context/manager.py) | `build()` 选出一份可发送的 `tuple[Message, ...]`，不调用模型、不保存会话 |
-| [模型适配器](../src/agent_core/models/deepseek.py) | `decide()` 发送选中的内容，拿到实际 `usage`，返回 `Call` 或 `Answer` |
+| [TokenMeter](../src/agent_core/context/token_meter/base.py) | `meter.count(history)` 计量 Message 元组，`meter.count_payload(tools)` 计量工具描述 |
+| [ContextManager](../src/agent_core/context/manager.py) | `build()` 把选择工作交给当前策略，返回一份 `tuple[Message, ...]`，保留会话原文 |
+| [Model 协议](../src/agent_core/contracts.py) | `meter` 提供本地计量，`generate_text()` 生成纯文本，`decide()` 返回 `Call` 或 `Answer` |
 
 **一轮提问可以包含多次模型请求。** `session_id` 在整个对话中不变，`turn_id` 在同一次提问中不变，`call_id` 把单次本地工具请求和结果配成一对。SQLite 的 `position` 用于恢复全局顺序，裁剪时不用为消息重新编号。
 
@@ -140,32 +142,19 @@ flowchart TD
 
 ## 4. 手写 ContextManager.build()
 
-### 4.1 先区分两个同名类
+### 4.1 对外保留一个 ContextManager，内部组合不同策略
 
-| 文件 | 你要写的内容 |
+[引擎](../src/agent_core/engine.py) 只导入 `from agent_core.context import ContextManager`。一次任务调用一次 `ContextManager.open(model, settings)`，在每次模型决策前调用同一个对象的 `build()`。
+
+| 文件 | 负责的工作 |
 | --- | --- |
-| [context/manager.py](../src/agent_core/context/manager.py) | `ContextManager(Protocol)` 只描述接口。引擎用它做类型标注 |
-| [context/contextManager/ContextManager.py](../src/agent_core/context/contextManager/ContextManager.py) | 具体类。按顺序写入第 4.2、4.3、4.4 节三个代码块，替换原来的占位实现 |
-| [context/contextManager/__init__.py](../src/agent_core/context/contextManager/__init__.py) | 已导出具体类，沿用现有导入路径即可 |
+| [context/manager.py](../src/agent_core/context/manager.py) | 统一入口 `ContextManager` 根据配置装配策略。`ContextStrategy` 协议约定策略的 `build()` |
+| [context/window.py](../src/agent_core/context/window.py) | `SlidingWindow.build()` 选择近期问答。`split()` 也能被摘要策略复用 |
+| [context/summary/strategy.py](../src/agent_core/context/summary/strategy.py) | `SummaryStrategy` 持有窗口、摘要器和存储，摘要部分留作练习 |
+| [context/summary/compressor.py](../src/agent_core/context/summary/compressor.py) | `ContextCompressor` 约定一批输入怎样生成一份摘要 |
+| [context/token_meter/base.py](../src/agent_core/context/token_meter/base.py) | `TokenMeter` 约定消息、请求体和纯文本的计量方式 |
 
-如果你在协议里试写了 `budget = TokenMeter.count(history)`，先把协议恢复成下面这样。这里的 `...` 保留方法签名，实际逻辑写在具体类。不要在具体类里再导入同名协议覆盖它。
-
-<!-- protocol -->
-```python
-from typing import Protocol
-
-from ..contracts import Message
-from ..session import Session
-
-
-class ContextManager(Protocol):
-    """约定引擎需要的方法，具体算法由实现类提供。"""
-
-    def build(self, session: Session, *, token_budget: int,
-              memories: tuple[str, ...] = ()) -> tuple[Message, ...]:
-        """在消息预算内构造本次模型输入，保持原始会话不变。"""
-        ...
-```
+下面是独立练习。你可以在 `src/agent_core/context/window_lab.py` 依次写入 4.2～4.4 的三个代码块，练习固定系统头、校验工具配对和保护当前轮。练习类叫 `WindowExercise`，不覆盖项目中的统一入口。第 5、7 节会从该文件导入练习类。
 
 `TokenMeter` 也是协议。`count(self, messages)` 是实例方法。直接写 `TokenMeter.count(history)` 会把 `history` 传给 `self`，缺少 `messages` 参数。在具体类的构造方法里保存 `self.meter = meter` 后，调用 `self.meter.count(history)` 即可。建议把算出的用量叫 `total`，把可用上限叫 `token_budget`。
 
@@ -288,7 +277,7 @@ def check_request(history: History, starts: list[int]) -> None:
 
 <!-- build -->
 ```python
-class ContextManager:
+class WindowExercise:
     """先保证当前问题和工具记录完整，再保留连续的近期历史。"""
 
     def __init__(self, meter: TokenMeter) -> None:
@@ -354,14 +343,13 @@ class ContextManager:
 <!-- demo -->
 
 ```python
-from agent_core.context.contextManager import ContextManager
-from agent_core.context.contextManager.ContextManager import ContextBudgetError
-from agent_core.context.token_meter.DeepSeekTokenMeter import DeepSeekTokenMeter
+from agent_core.context.window_lab import WindowExercise, ContextBudgetError
+from agent_core.context.token_meter.deepseek_meter import DeepSeekTokenMeter
 from agent_core.contracts import Message
 from agent_core.session import SessionManager
 
 meter = DeepSeekTokenMeter()  # 读取 model.deepseek.tokenizer_path
-manager = ContextManager(meter)
+manager = WindowExercise(meter)
 session = SessionManager.new("study")
 
 for msg in (
@@ -397,7 +385,7 @@ show(72)  # 必要输入也放不下
 print("原会话消息数", session.message_count)
 ```
 
-前三行的数字依次为“本次消息预算、完整历史估值、选中窗口估值”。使用当前项目的 [DeepSeekTokenMeter](../src/agent_core/context/token_meter/DeepSeekTokenMeter.py) 和本地词表，输出如下。
+前三行的数字依次为“本次消息预算、完整历史估值、选中窗口估值”。使用当前项目的 [DeepSeekTokenMeter](../src/agent_core/context/token_meter/deepseek_meter.py) 和本地词表，输出如下。
 
 ```text
 100 64 64 ['system', 't1', 't1', 't2', 't2', 't3']
@@ -427,9 +415,9 @@ else:
 decision = model.decide(request_history)
 ```
 
-`run()` 要求 `context_manager` 和 `token_budget` 一起传入。只完成第 4 节时，显式传这两个参数就能使用窗口。运行命令行时，还需要完成下面的装配。`run_from_config()` 当前只传入 `session`、步数和超时，默认仍发全量快照。
+`run()` 要求 `context_manager` 和 `token_budget` 一起传入。命令行入口已完成装配。直接调用 `run()` 时，省略这两个参数仍会使用完整快照。
 
-### 6.2 工具定义只维护一份
+### 6.2 可选练习，工具定义只维护一份
 
 在 [DeepSeekModel](../src/agent_core/models/deepseek.py) 的 `__init__` 和 `decide` 之间加一个方法。保留类内缩进。
 
@@ -443,55 +431,79 @@ decision = model.decide(request_history)
         return tools
 ```
 
-然后在 `decide()` 里把从 `tools = list(self.registry.schemas())` 到插入搜索工具的三行替换为下面这一行。保留后面的计量、发送和响应解析。
+然后在 `_request()` 里把构造工具列表和插入搜索工具的三行替换为下面这一行。保留纯文本模式的判断，防止摘要时启用工具。
 
 ```python
-        tools = self.request_tools()
+        tools = [] if text_only else self.request_tools()
 ```
 
 这样计算预算和实际发送时都遵循同一套工具构造规则。下面假设同一次 `run` 的工具列表固定，所以定义开销可以提前算一次。如果以后每次模型决策都会动态路由工具，需要把这部分预算也放回循环，按实际准备发送的列表更新。
 
-### 6.3 让启动入口创建管理器
+### 6.3 切换模型和上下文策略
 
-在 [run_from_config()](../src/agent_core/engine.py) 保留 `model = create_model(registry, settings.model)` 以及之前的代码。从这行之后到本函数末尾，改成下面这段。这里把具体类起别名 `WindowManager`，避免和文件顶部的同名协议混淆。
+在 [config/application.toml](../config/application.toml) 中，`model.provider` 决定调用哪个适配器，`context.strategy` 决定如何选取历史。修改已有字段即可，保留各模型的其他配置。默认使用滑动窗口，消息预算为 1,024。先完成[增量摘要练习](context-compressor.md#practice)，再把 `strategy` 改为 `"summary"`。
 
-<!-- wire -->
-```python
-    # 放在 run_from_config 内，紧接 model = create_model(registry, settings.model)。
-    from agent_core.context.contextManager import ContextManager as WindowManager
-    from agent_core.context.contextManager.ContextManager import message_budget
-    from agent_core.models.deepseek import DeepSeekModel
+```toml
+[model]
+provider = "deepseek"  # 也可以选择 openai，实际请求留作手写练习
 
-    manager = None
-    budget = None
-    if isinstance(model, DeepSeekModel) and model.meter is not None:
-        # 这两个数字是本地练习策略。模型和工具集合在本次 run 中固定。
-        meter = model.meter
-        manager = WindowManager(meter)
-        budget = message_budget(
-            window=8192,
-            output=settings.model.max_tokens,
-            safety=2048,
-            tools=meter.count_payload(model.request_tools()),
-        )
-
-    sessions = SessionManager(settings.session)
-    with sessions.open(session_id) as session:
-        return run(
-            prompt, model, registry.tools(),
-            max_steps=steps,
-            timeout=settings.agent.timeout,
-            session=session,
-            context_manager=manager,
-            token_budget=budget,
-        )
+[context]
+strategy = "sliding_window"
+token_budget = 1024
+summary_cap = 192
+summary_input_budget = 4096
 ```
 
-这段代码沿用现有的模型工厂和配置，复用模型已经加载的 `meter`。当前只为配置了本地词表的 DeepSeek 实例接入窗口。其他适配器或没有计量器时，两个参数同时为 `None`，继续走原来的全量路径，**没有预算保护**。若应用要求请求必须受预算限制，应在无法获取计量器时明确抛错。练习中的两个常量没有对应的 TOML 配置项，后续再把它们连同配置校验移入配置层。
+```mermaid
+flowchart TD
+    A["model.provider"] --> M["create_model 返回一个 Model 实例"]
+    M --> B["ContextManager.open 读取 model.meter"]
+    B --> C{"context.strategy"}
+    C -->|sliding_window| D["创建 SlidingWindow"]
+    C -->|summary| E["ContextCompressor 复用 model"]
+    E --> F["SummaryStrategy.open 打开摘要存储"]
+    D --> G["ContextManager.build 取得本次快照"]
+    F --> G
+    G --> H["model.decide"]
+    H -->|Call| I["执行工具并追加消息"]
+    I --> G
+    H -->|Answer| J["保存最终回答并结束"]
+```
+
+跟着 [run_from_config](../src/agent_core/engine.py) 走一遍，注意哪些操作只做一次。
+
+| 时机 | 调用 | 作用 |
+| --- | --- | --- |
+| 每次任务开始 | [create_model](../src/agent_core/models/factory.py) | 读取已解析的模型配置，返回一个符合 [Model 协议](../src/agent_core/contracts.py) 的适配器实例 |
+| 打开上下文 | `model.meter` | 复用该实例的计量器。DeepSeek 使用本地词表，OpenAI 使用 tiktoken |
+| 仅打开摘要策略时 | `ContextCompressor(model, input_budget=...)` | 复用该模型实例创建统一摘要器，此时没有发送模型请求 |
+| 需要更新摘要时 | `compressor.summarize(...)` | 检查摘要输入预算，调用同一模型的 `generate_text()`，禁用工具 |
+| 每次模型决策前 | `manager.build(...)` | 根据当前会话重新选择输入，包含上一步新增的工具请求和结果 |
+| 每次模型决策 | `model.decide(request_history)` | 把模型响应转换为 `Call` 或 `Answer`，循环只处理这两类结果 |
+
+例如从查询磁盘到返回答案，模型先返回一次 `Call`，再返回一次 `Answer`。工厂创建一个适配器，`build()` 和 `decide()` 各执行两次。滑动窗口全程无需创建摘要器。退出 `with` 时，上下文模块会关闭自己打开的存储连接。
+
+```python
+from agent_core.context import ContextManager
+from agent_core.models.factory import create_model
+
+# 在 run_from_config 内，已取得 sessions、settings、registry 和 steps。
+model = create_model(registry, settings.model)
+with sessions.open(session_id) as session, ContextManager.open(model, settings) as manager:
+    return run(
+        prompt, model, registry.tools(),
+        max_steps=steps, timeout=settings.agent.timeout, session=session,
+        context_manager=manager, token_budget=settings.context.token_budget,
+    )
+```
+
+**没有计量器时要注意预算。** 例如旧的 DeepSeek 配置省略了 `tokenizer_path`，适配器的 `meter` 就是 `None`。此时默认窗口沿用全量快照，无法执行预算检查。摘要策略会在启动时明确报错。单独练习滑动窗口还可以使用 `ContextManager(meter)`。
+
+对照 [DeepSeekModel](../src/agent_core/models/deepseek.py) 和 [OpenAIModel](../src/agent_core/models/openai_adapter.py) 阅读两个适配器。OpenAI 的计量器已接入，实际对话请求和摘要生成仍留作练习。可以先看[两种模型共用同一套测试的例子](../tests/test_model_factory.py)，再看[只依赖协议的离线测试](../tests/test_context_strategy.py)。
 
 ### 6.4 如何确认真的裁剪了？
 
-在 `model.decide(request_history)` 前设置断点，对比 `history.message_count`、`len(request_history)` 和 `[m.turn_id for m in request_history]`。再进入 `DeepSeekModel.decide()`，查看 `messages`、`message_tokens`、`tool_tokens` 和响应的 `usage.prompt_tokens`。供应商的统计口径和本地估算可能不同。
+在 `model.decide(request_history)` 前设置断点，对比 `history.message_count`、`len(request_history)` 和 `[m.turn_id for m in request_history]`。再跟进 `DeepSeekModel._request()`，在 `text_only=False` 时查看 `messages`、`message_tokens`、`tool_tokens` 和响应的 `usage.prompt_tokens`。供应商的统计口径和本地估算可能不同。
 
 如果每次仍发完整历史，先检查 `context_manager` 与 `token_budget` 是否都传入，再确认 `total` 是否已经超过预算。已经在适配器中打印 Token，并不意味着引擎已经启用了窗口。
 
@@ -512,8 +524,8 @@ from unittest.mock import Mock, patch
 from openai.types.chat import ChatCompletion
 
 from agent_core.config import DEFAULT_CONFIG, ModelConfig
-from agent_core.context.contextManager import ContextManager
-from agent_core.context.contextManager.ContextManager import (
+from agent_core.context.window_lab import (
+    WindowExercise,
     ContextBudgetError, message_budget, turn_starts,
 )
 from agent_core.contracts import Answer, Call, Message
@@ -547,7 +559,7 @@ class WindowTests(unittest.TestCase):
         # 用文本长度模拟预算，只验证窗口选择逻辑。下一个测试类再使用真实分词器。
         self.meter = Mock()
         self.meter.count.side_effect = lambda items: sum(len(m.text) for m in items)
-        self.manager = ContextManager(self.meter)
+        self.manager = WindowExercise(self.meter)
         self.system = (Message("system", "S"), Message("system", "P"))
         self.a = (Message("user", "a", turn_id="a"), Message("assistant", "A", turn_id="a"))
         self.b = (Message("user", "b", turn_id="b"), *pair("b", "1"),
@@ -645,7 +657,7 @@ class DeepSeekReplayTests(unittest.TestCase):
         # 第一轮的输入刚好等于预算。引擎生成的 UUID 不会出现在 API 消息中。
         budget = meter.count((*old, Message("user", prompt, turn_id="preview")))
         run(prompt, model, {"get_disk_space": tool}, session=session, max_steps=2,
-            context_manager=ContextManager(meter), token_budget=budget)
+            context_manager=WindowExercise(meter), token_budget=budget)
 
         first, second = [c.kwargs["messages"] for c in create.call_args_list]
         self.assertEqual([m["role"] for m in first], ["user", "assistant", "user"])
@@ -722,8 +734,8 @@ flowchart TD
 | --- | --- | --- |
 | 最新用户问题单独就超限 | 明确报告估值和预算 | 分段读取文件，或请用户缩小处理范围 |
 | 工具单次返回过大 | 停止下一次模型请求 | 通过 [ToolResultPruner 相关接口](../src/agent_core/context/pruner.py) 构建有标记的预览，保留按 `call_id` 取回原文的能力 |
-| 早期约束退出窗口 | 原文仍在会话，模型本次看不到 | 用 [ContextCompressor](../src/agent_core/context/compressor.py) 提取目标、约束、已完成事项，整组复测后再加入 |
-| 长会话多次重复分词 | 保留正确性优先的实现 | 先测耗时，再缓存稳定的工具定义估值，或引入 [SlidingWindow](../src/agent_core/context/window.py) 分离窗口策略 |
+| 早期约束退出窗口 | 原文仍在会话，模型本次看不到 | 用 [ContextCompressor](../src/agent_core/context/summary/compressor.py) 提取目标、约束、已完成事项，整组复测后再加入 |
+| 长会话多次重复分词 | 保留正确性优先的实现 | 先测耗时，再缓存稳定的工具定义估值，再优化 [SlidingWindow](../src/agent_core/context/window.py) 的计量次数 |
 | API 返回上下文溢出 | 区分本地估算和服务端限制 | 核对真实负载并有界缩减，避免无限重试或重新执行已产生副作用的工具 |
 | `finish_reason="length"` | 先检查输出是否被截断 | 结合实际输入、生成上限和错误信息判断，不能仅凭这个值断定历史过长 |
 
