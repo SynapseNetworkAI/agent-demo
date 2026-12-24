@@ -1,0 +1,354 @@
+# Worker 如何领取任务并调用 engine.run
+
+[项目首页](../readme.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05～07 题](python-agent/02-workflow.md) · [第 14 题](python-agent/04-evaluation.md#task14)
+
+**第一版建议单独启动一个 Python Worker 进程，空闲时每秒查一次 SQLite，找到工作后一次只处理一个步骤。** 处理完马上找下一步。空闲、竞争失败或发生可恢复错误时再等待。先在断点里手动跑通一次 `run_once`，最后再写常驻循环。
+
+**当前进度**　提交接口已经能保存任务和第一个步骤。本文的领取、续租、执行、状态迁移与完成提交均为手写目标。类中只有字段和方法定义，未完成的方法会抛出 `NotImplementedError`。运行 FastAPI、打开看板或导入 Worker 模块都不会消费任务。
+
+## 1. 谁在轮询什么
+
+| 参与者 | 读取什么 | 什么时候读 | 负责什么 |
+| --- | --- | --- | --- |
+| 浏览器 | FastAPI 的任务列表、详情、时间线 | 当前列表每 15 秒、详情每 8 秒，提交后立即重读 | 显示已提交到数据库的事实 |
+| FastAPI | 任务与步骤快照 | 收到请求时 | 创建、查询，未来处理人工审批 |
+| Worker | `workflow_steps` 联合 `workflow_runs` | 空闲建议每 1 秒一次，有进展立即找下一项 | 找到步骤、竞争领取、处理、提交证据 |
+| 续租心跳 | 当前运行步骤的租约 | 只在耗时步骤执行期间，建议每 10 秒一次 | 保持本次执行权，不领取其他工作 |
+| `engine.run` | 当前会话的消息 | 一轮中每次 `model.decide` 前 | 执行模型与工具循环，返回最终回答 |
+
+**为什么轮询步骤表？** `workflow_runs.status` 表示整张卡的阶段，`workflow_steps.status` 表示一次具体工作能否被领取。首次提交时二者都叫 `PENDING`。第一次测试失败后，卡片可以已经是 `EXECUTING`，而新建的 `execute-2` 仍为 `PENDING`。只查待执行的卡片会漏掉修复和验收。
+
+`workflow_outbox` 保存可追溯的事件，`SUBMITTED` 表示任务已提交。执行权由步骤租约决定。第一版只从步骤表调度，不再从 Outbox 启动第二次执行。
+
+```mermaid
+flowchart LR
+    UI["浏览器看板"] -->|提交与查询| API["FastAPI 进程"]
+    API --> Board["LocalTaskBoard"]
+    Board --> Tasks["SQLiteTaskStore"]
+    Tasks <--> DB[("同一份 SQLite")]
+    subgraph Worker["独立 Worker 进程 · 待手写"]
+        Poll["PollingWorker"] --> Runner["DefaultWorkflowRunner"]
+        Runner --> Store["SQLiteWorkerStore"]
+        Store -->|首次领取或完成事件| State["transition"]
+        Runner -->|EXECUTE| Executor["EngineAgentExecutor"]
+        Runner -->|VERIFY| Verify["Verifier"]
+        Runner --> Heart["LeaseHeartbeat"]
+        Heart -->|renew| Store
+    end
+    Store <--> DB
+    Executor --> Engine["engine.run"]
+    Engine --> Model["Model.decide 与受控工具"]
+    Executor --> Session["SessionManager"]
+    Session <--> DB
+```
+
+建议先让 FastAPI 和 Worker 使用两个独立进程，复用 [application.toml](../config/application.toml) 的 `session.database`。这样浏览器关闭、API 热重载、Worker 重启都不会自动删除任务。先使用现有 SQLite 和标准库，不额外引入消息队列。不要把无限循环放在路由函数或模块顶层。未来若改成多个服务实例，仍需保留原子领取和失租保护。
+
+## 2. 先认识调用链里的对象
+
+| 文件 | 类或方法 | 你要补的职责 |
+| --- | --- | --- |
+| [sqlite_tasks.py](../src/agent_core/workflow/sqlite_tasks.py) | `SQLiteTaskStore.create / get / _transaction` | 已实现，先读这些方法。沿用已有连接和事务管理 |
+| [store.py](../src/agent_core/workflow/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | 已声明最小仓储协议与数据。完整 `WorkflowStore` 继承这组方法 |
+| [sqlite_worker.py](../src/agent_core/workflow/sqlite_worker.py) | `SQLiteWorkerStore` | 在这里写 `next_step / claim / renew / finish`。继承已有的 `get` 和事务工具 |
+| [state.py](../src/agent_core/workflow/state.py) | `transition` | 已有手写题，只计算一次合法迁移，不读数据库 |
+| [runner.py](../src/agent_core/workflow/runner.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
+| [worker.py](../src/agent_core/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
+| [worker.py](../src/agent_core/workflow/worker.py) | `PollingWorker`、`LeasePolicy`、`LeaseHeartbeat`、`main` | 循环、时钟、停止、续租和进程装配 |
+| [executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 打开会话，调用引擎，取得轮次号并核实候选 |
+| [engine.py](../src/agent_core/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
+
+**方法写在哪里？** 例如 `WorkflowRunner.run_once` 是约定，真正手写的位置是 `DefaultWorkflowRunner.run_once`。实现类只要满足协议签名即可。`SQLiteWorkerStore` 继承普通类 `SQLiteTaskStore` 是为了复用已有方法。它支持 Worker 所需的最小协议，当前不负责批准和远端写入。
+
+### 第一次调试时看哪些返回值
+
+| 调用位置 | 返回类型 | 在断点里检查什么 |
+| --- | --- | --- |
+| `next_step` | `WorkflowStep 或 None` | 应该看到 execute-1。查到这一行时还没有执行权 |
+| `claim` | `Lease 或 None` | 拿不到票据时，后续模型调用次数应为零 |
+| `get` | `RunSnapshot 或 None` | 实际任务版本等于票据版本，在步骤集合中找到刚领取的步骤 |
+| `_claim_one` | `ClaimedStep 或 None` | 将票据、最新快照和匹配的步骤交给调度器 |
+| `engine.run` | `str` | 仅当前轮回答，不含候选、审批或工作流状态 |
+| `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
+| `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
+| `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
+| `run_once` | `bool` | 本次是否成功提交步骤结果，供最外层决定何时再调度 |
+
+```mermaid
+classDiagram
+    class WorkerStore {
+        <<interface>>
+        next_step()
+        claim()
+        get()
+        renew()
+        finish()
+    }
+    class WorkflowRunner {
+        <<interface>>
+        run_once()
+    }
+    class AgentExecutor {
+        <<interface>>
+        execute()
+    }
+    class DefaultWorkflowRunner {
+        run_once()
+        _claim_one()
+        _process()
+        _build_prompt()
+        _execute()
+        _verify()
+    }
+    class PollingWorker {
+        run_forever()
+    }
+    SQLiteTaskStore <|-- SQLiteWorkerStore
+    WorkerStore <|.. SQLiteWorkerStore
+    WorkflowRunner <|.. DefaultWorkflowRunner
+    AgentExecutor <|.. EngineAgentExecutor
+    PollingWorker --> WorkflowRunner
+    DefaultWorkflowRunner --> WorkerStore
+    DefaultWorkflowRunner --> AgentExecutor
+    DefaultWorkflowRunner --> Verifier
+    DefaultWorkflowRunner --> LeaseHeartbeat
+    EngineAgentExecutor --> CandidateReader
+```
+
+## 3. 一次轮询到底做几件事
+
+```mermaid
+flowchart TD
+    A["run_forever 检查停止信号"] -->|已停止| End["收尾退出"]
+    A -->|继续| B["run_once 调用 next_step"]
+    B -->|无候选| Idle["返回 False，空闲等待"]
+    B -->|找到候选| C["claim 短事务 A"]
+    C -->|被抢先领取| Idle
+    C -->|已提交 Lease| D["get 重读任务与步骤"]
+    D -->|票据已失效| Lost["丢弃本次结果，返回 False"]
+    D -->|核对通过| E["耗时工作启动续租，分派步骤"]
+    E -->|过期接管| Recover["核对上次执行证据"]
+    Recover -->|已找到可信证据或需暂停| R["StepResult"]
+    Recover -->|已证实可安全重做| Kind{"StepKind"}
+    E -->|首次处理| Kind
+    Kind -->|EXECUTE| X["AgentExecutor.execute"]
+    Kind -->|VERIFY| V["Verifier.verify"]
+    X --> R
+    V --> R
+    R --> Stop["停止心跳，取得最新票据"]
+    Stop -->|失租| Lost
+    Stop -->|仍持有| F["finish 短事务 B"]
+    F -->|已过期或重复提交| Lost
+    F -->|成功| Next["返回 True，立即查下一步"]
+    Next --> A
+    Lost --> Idle
+    Idle --> A
+    B -->|暂时无法访问数据库| Backoff["记录原因，错误退避"]
+    Backoff --> A
+```
+
+### 外层循环只管调度节奏
+
+`PollingWorker.run_forever(stop)` 接收 `threading.Event`。每次调用 `runner.run_once(worker_id)` 时最多处理一个步骤，串行 Worker 不会在上一条尚未结束时重叠执行。等待建议使用可被停止信号唤醒的方式。`Event.wait` 接收秒，骨架的等待参数使用毫秒。
+
+| 结果 | 外层行为 | 原因 |
+| --- | --- | --- |
+| `True` | 立即尝试下一步 | 成功提交了一次结果，可能已经有验证步骤排队 |
+| `False` | 建议等 1 秒 | 队列空、竞争失败或票据已失效，不要高频空转 |
+| 暂时性数据库错误 | 建议等 5 秒再调度 | 避免故障时反复刷日志。提交结果不确定时先读快照核对 |
+| `NotImplementedError`、非法事件、配置错误 | 明确暴露问题并停止调试 | 先修复实现，避免循环掩盖错误 |
+| 收到停止信号 | 停止新领取，让在途工作清理心跳和连接 | 进程停机与用户拒绝任务的语义不同 |
+
+这些数值是练习默认值，尚未写入配置文件。空闲周期影响发现任务的等待时间。若唯一的 Worker 正在工作，排队时间还取决于前一项何时完成。
+
+### `next_step` 只查，`claim` 才授予执行权
+
+先过滤本进程支持的步骤类型，再按稳定顺序取一项。第一版只支持 `EXECUTE`。没有验收器时让 `VERIFY` 留在队列，避免领到后无处处理。实现验收器以后再在装配时开放 `VERIFY`。
+
+| 任务状态 | 步骤 | 步骤状态 | 应如何处理 |
+| --- | --- | --- | --- |
+| PENDING | execute-1 | PENDING | 首次领取，提交 CLAIMED |
+| EXECUTING | execute-1 | RUNNING 且未到期 | 跳过 |
+| EXECUTING | execute-1 | RUNNING 且已到期 | 可竞争接管。增加 epoch，先核对上一次尝试 |
+| EXECUTING | execute-2 | PENDING | 领取修复步骤，无需再次发 CLAIMED |
+| VERIFYING | verify-1 | PENDING | 仅已装配验收器的 Worker 可领 |
+| WAITING_APPROVAL | 无 | 无 | 等待用户，不反复调用模型 |
+| BLOCKED、READY、CANCELLED | 残留旧步骤 | 任意 | 不领取，检查数据一致性 |
+| DELIVERING、UNKNOWN | 交付或核对 | 任意 | 超出本次 Worker 范围，交给后续交付练习 |
+
+同一任务串行处理。有尚未结束的步骤时不能领取同任务的另一个步骤。到期只允许接管原步骤。多条记录同时满足时，可以按 `created_at`、`run_id`、`step_id` 升序。优先级排序可以以后再加。
+
+## 4. transition 放在哪里
+
+**把状态机调用放在写事务中。** 首次领取前要读取数据库中的当前状态，完成时又要基于当前状态与实际证据计算下一步。查询到候选时的快照可能已经过期，不能取它做最后决定。
+
+```mermaid
+sequenceDiagram
+    participant W as DefaultWorkflowRunner
+    participant S as SQLiteWorkerStore
+    participant T as transition
+    participant A as EngineAgentExecutor
+    participant E as engine.run
+    participant H as SessionManager
+    W->>S: next_step 查到 execute-1
+    W->>S: claim 申请执行权
+    rect rgb(235, 240, 250)
+        Note over S,T: 事务 A 取得写锁并重读任务与步骤
+        S->>T: PENDING + CLAIMED，修复余额 1
+        T-->>S: EXECUTING
+        S->>S: 更新步骤、版本、租约与事件，提交
+    end
+    S-->>W: Lease，epoch 1，run_version 2
+    W->>S: get 重新读取快照
+    S-->>W: RunSnapshot
+    W->>A: execute，传入已领取的任务和步骤
+    A->>H: 打开主会话，记录原消息数
+    A->>E: 传入 prompt、model、tools、session 和上下文管理器
+    E-->>A: 最终回答 str
+    A->>H: 识别新增 turn_id，正常退出并保存
+    A->>A: 从受控工作区核对候选
+    A-->>W: AgentResult
+    W->>S: finish 提交票据和 StepResult
+    rect rgb(235, 246, 237)
+        Note over S,T: 事务 B 重读租约、状态和证据
+        alt 有效候选
+            S->>T: EXECUTING + PATCH_READY
+            T-->>S: VERIFYING
+            S->>S: 保存候选，完成 execute-1，创建 verify-1
+        else 正常回答但无候选
+            S->>T: EXECUTING + EXECUTION_BLOCKED
+            T-->>S: BLOCKED
+            S->>S: 保存原因，不创建验证步骤
+        end
+        S->>S: 版本递增，追加时间线事件，提交
+    end
+    S-->>W: True
+```
+
+### 事务 A · 领取
+
+1. `next_step` 读完就释放连接。`claim` 使用 [SQLiteTaskStore._transaction](../src/agent_core/workflow/sqlite_tasks.py) 的写事务，先取得 SQLite 写锁。进入事务后再次读取同一任务和步骤。检查阶段、支持类型、是否已有其他活跃步骤、当前持有人及到期条件。
+2. 条件领取必须限定任务号、步骤号、可领取状态和原代次。只能有一个赢家。第一次领取首个步骤时，向 `transition(state, event, *, retries_left)` 传入 `PENDING`、`CLAIMED` 和数据库中当前的修复余额。返回值是状态字符串，需要作为新任务状态保存。
+3. 步骤变为 `RUNNING`，写入 `owner`、递增后的 `epoch`、`lease_until`。同一事务内更新任务状态和版本，并登记事件。任何一处出错都要回滚。若前面已修改行，简单提前返回可能导致上下文管理器提交部分结果。
+4. 提交成功才能把 `Lease` 交给 Runner。Runner 调用 `get` 重读快照，再按票据精确找出这一步。若票据或任务版本已失效，就不要进入引擎。
+
+**连接细节**　当前 `get` 自己会打开读事务。在 `claim` 或 `finish` 的写事务内部使用同一条连接核对数据，避免另开连接读到提交前的旧值。`now` 应尽量接近实际校验时刻。若获取写锁等待了很久，应放弃陈旧时间并重新取时，或在持锁后通过可注入时钟再次核对。不要用领取前的时间检查完成时的有效期。
+
+### 两次事务之间 · 一次 Agent Loop
+
+[执行器骨架](../src/agent_core/workflow/executor.py) 将工作流输入转为 [引擎](../src/agent_core/engine.py) 已经接受的参数。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
+
+| 输入或输出 | 从哪里取得 | 注意点 |
+| --- | --- | --- |
+| `prompt` | `_build_prompt` 读取标题、验收条件和任务目标 | 修复轮附上匹配候选的失败断言。历史由上下文管理器准备 |
+| `model` | 按统一配置由 [create_model](../src/agent_core/models/factory.py) 创建 | 执行器依赖 Model 协议，无需判断模型品牌 |
+| `tools` | [ToolRegistry.tools](../src/agent_core/tools/registry.py) | 模型声明的工具与实际可执行工具来自同一注册表。工作区按任务隔离 |
+| `session` | [SessionManager.open](../src/agent_core/session/manager.py) 使用 `run.session_id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
+| `context_manager` | [ContextManager.open](../src/agent_core/context/manager.py) | 每次模型请求前由引擎调用 `build` |
+| `max_steps / timeout` | `settings.agent` | 分别限制单轮模型决策次数和同步调用边界的时间预算 |
+| `answer` | `engine.run` 返回的字符串 | 只说明本轮对话已经结束 |
+| `turn_id` | 执行前的 `message_count` 定位新增消息，执行后读 `snapshot(start)` | 新增的首条 user 消息和本轮其余消息应共用真实轮次号 |
+| `candidate` | `CandidateReader.find` 核对工作区产物 | 检查任务、步骤和完整 SHA。候选缺失时不能宣称可以验收 |
+
+**当前项目最容易踩的坑**　[默认工具注册表](../src/agent_core/tools/bootstrap.py) 目前只有磁盘容量查询工具。它不会生成 Git 提交。即使模型给出漂亮的修复建议，这套代码交付流程也应由 `EXECUTION_BLOCKED` 进入 `BLOCKED`。先验证这一条真实路径，就能练习从 PENDING 到一次完整的引擎调用。之后再提供受控候选读取器，验证进入 `VERIFYING` 的路径。
+
+### 事务 B · 完成
+
+`finish` 先检查 `run_id + step_id`、步骤仍为 `RUNNING`、`owner`、`epoch`、有效期和 `run_version`。检查通过后核对结果与步骤的对应关系。失效或已提交的票据返回 `False`，不能再改候选、写事件或扣预算。
+
+| 当前任务阶段 | 已核实的结果 | 交给 transition 的事件 | 同一事务内的处理 |
+| --- | --- | --- | --- |
+| EXECUTING | 有本轮轮次号和当前步骤的有效候选 | PATCH_READY | 先存候选再更新任务指针，进入 VERIFYING，新增 verify 步骤 |
+| EXECUTING | 无有效候选或执行明确受阻 | EXECUTION_BLOCKED | 进入 BLOCKED，记录脱敏原因，有已保存的轮次才关联 |
+| VERIFYING | 当前候选的必测项齐全且通过 | VERIFIED | 存报告，进入 WAITING_APPROVAL，无待领取步骤 |
+| VERIFYING | 验收确认失败，余额大于 0 | TEST_FAILED | 进入 EXECUTING，余额减一，安排下一次修复 |
+| VERIFYING | 验收确认失败，余额为 0 | TEST_FAILED | 进入 BLOCKED，不再创建新执行步骤 |
+| 任一在途阶段 | 基础设施故障或无法确定上次副作用 | 无，`event=None` | 保留证据，步骤标记 FAILED 并暂停，不推进任务阶段、不消耗修复次数 |
+
+`event=None` 是手写练习中的暂停约定。任务阶段可能仍是 `VERIFYING` 或 `EXECUTING`，看板要结合步骤的 `FAILED` 和错误判断。这种情况需要人工核实，未来可以扩展专用的暂停与恢复事件。非法的状态与事件组合应报错并回滚。
+
+步骤的成功与业务结果也要分开。验证器正确执行并发现缺陷时，步骤可为 `SUCCEEDED`，报告为 `FAIL`。完成后要同时释放 `owner` 和 `lease_until`，保留 `epoch`。一次成功提交更新一次任务版本和事件序号。步骤和事件全部落库后，下一次 `run_once` 才有机会领取后继步骤。
+
+## 5. 用一张任务卡核对数据库变化
+
+下面是**教学推演**，使用任务 17、会话 s17、初始修复余额 1。假设每次领取和完成各增加一次版本，续租不改版本。`t1` 和 `t2` 代表引擎生成的不同轮次号。示例覆盖开启验收以后的目标行为。
+
+| version | 操作 | 任务状态 | 当前步骤与结果 | 余额 | 调用引擎 |
+| ---: | --- | --- | --- | ---: | --- |
+| 1 | API 提交 | PENDING | execute-1 待执行 | 1 | 无 |
+| 2 | 首次 claim，触发 CLAIMED | EXECUTING | execute-1 运行中，epoch 1 | 1 | 提交后执行 t1 |
+| 3 | finish，PATCH_READY | VERIFYING | execute-1 完成，候选 A，verify-1 待领取 | 1 | 无 |
+| 4 | 领取 verify-1 | VERIFYING | verify-1 运行中 | 1 | 无 |
+| 5 | finish，TEST_FAILED | EXECUTING | A 在 20 GiB 处失败，execute-2 待领取 | 0 | 无 |
+| 6 | 领取 execute-2 | EXECUTING | execute-2 运行中，自己的 epoch 从 1 起 | 0 | 提交后执行 t2 |
+| 7 | finish，PATCH_READY | VERIFYING | 候选 B，verify-2 待领取 | 0 | 无 |
+| 8 | 领取 verify-2 | VERIFYING | verify-2 运行中 | 0 | 无 |
+| 9 | finish，VERIFIED | WAITING_APPROVAL | 报告绑定 B，等待人工决定 | 0 | 无 |
+
+版本 4、6、8 有领取记录，不再向状态机发送 `CLAIMED`。可以用 `STEP_CLAIMED`、`STEP_RECLAIMED` 等描述性事件记录时间线。它们与 `SUBMITTED` 一样，不属于 [WorkflowEvent](../src/agent_core/workflow/state.py)，不要传给 `transition`。
+
+若切回现有默认工具，版本 3 会变成 `BLOCKED`。此时没有 verify-1，空闲 Worker 不应该反复请求模型。
+
+## 6. 两个 Worker 同时查到一条记录
+
+设租期为 30 秒。下表使用相对时间，真实字段是 UTC Unix 毫秒。示例故意让 A 的心跳中断。
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A
+    participant D as SQLite
+    participant B as Worker B
+    A->>D: next_step 读到 execute-1
+    B->>D: next_step 也读到 execute-1
+    A->>D: t=0 条件领取
+    D-->>A: owner A，epoch 1，到期 t=30
+    B->>D: t=1 再检查并竞争
+    D-->>B: None，不得进入引擎
+    Note over A,D: A 卡住，心跳未能续租
+    B->>D: t=30 接管同一步
+    D-->>B: owner B，epoch 2
+    Note over B,D: 先核对 A 的会话与外部产物
+    A->>D: t=35 带 epoch 1 提交
+    D-->>A: False，禁止覆盖 B
+```
+
+- **到期边界**　`now < lease_until` 才有效。到期点相等时旧票据已经失效。不同步骤各自计数，进程重启恰好同名也要核对代次。
+- **为什么心跳要独立**　当前 [配置](../config/application.toml) 的 `agent.timeout` 是 300 秒，模型单次请求超时是 60 秒。引擎在同步调用前后检查时间，不能强行中断阻塞的网络调用。30 秒租约可能在首轮请求中途到期。建议每 10 秒用独立连接续约。若 t=10 续租成功，截止点延至 t=40，epoch 和任务版本保持不变。
+- **何时清理**　无论执行成功或异常，都要让心跳退出，取最后的有效票据，完成提交前重新读时钟。心跳失败时放弃结果提交，不能用新票据包装旧结果。
+- **保证的范围**　租约能挡住过期的工作流写入。它不能撤销已经发送的模型请求、已经写入的工作区文件或已经自动保存的 Session。对于有外部副作用的工具，仍需操作去重、执行权校验和结果核对。
+
+### 进程在不同时间崩溃
+
+| 中断位置 | 存储中可能留下什么 | 恢复原则 |
+| --- | --- | --- |
+| 提交后、领取前 | 空会话与 PENDING 步骤 | 下次轮询照常领取 |
+| 领取后、引擎返回前 | RUNNING 步骤，可能已有外部改动 | 等租约失效，先按任务与步骤查工作区，证明可安全重做后再调用 |
+| 会话保存后、finish 前 | 已有本轮消息，步骤的 turn_id 仍可能为空 | 不能用最后一条消息猜测归属。能核实则复用证据，否则暂停 |
+| finish 成功后、Worker 收到结果前 | 步骤已完成，可能已有下一步 | 重新读取快照，旧票据不允许重复扣预算或再建步骤 |
+
+当前 `engine.run` 内部生成 `turn_id`，`SessionManager` 自动保存与工作流提交分属不同事务。第一版无法保证跨进程崩溃后只调用一次引擎。若未来要自动恢复这段空隙，可讨论在领取阶段持久化尝试编号，再让引擎接收可追踪的关联信息。本次保持引擎接口不变。
+
+## 7. 按什么顺序手写和自测
+
+在 `agent-core` 目录运行下面两组已有测试。第一组验证真实的任务登记和表约束。第二组是第 05 题，写完 `transition` 前预期会抛出 `NotImplementedError`。
+
+```sh
+uv run --locked python -m unittest tests.test_task_board tests.test_workflow_schema -v
+uv run --locked python -m unittest tests.test_workflow_state.WorkflowStateTests.test_claim -v
+```
+
+建议把新测试放到 `tests/test_workflow_lease.py` 和 `tests/test_workflow_worker.py`。用 [prepare_database](../tests/sqlite_fixture.py) 创建临时数据库，沿用 [任务登记测试](../tests/test_task_board.py) 的真实 API 入口。不操作开发库，不调用付费模型。每个用例都给定时钟值，无需真的等租约到期。
+
+| 顺序 | 动手位置 | 测试输入与预期 |
+| --- | --- | --- |
+| 1 | [transition](../src/agent_core/workflow/state.py) | 先跑 test_claim，再验证 PATCH_READY、EXECUTION_BLOCKED、TEST_FAILED 和 VERIFIED |
+| 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_core/workflow/sqlite_worker.py) | 空库返回 None，提交后连续查两次都读到 execute-1，版本仍为 1，步骤仍未被领取 |
+| 3 | `claim` | 两个独立连接同时竞争，只有一个 Lease。失败者调用引擎次数为 0，赢家得到 EXECUTING、RUNNING 和版本 2 |
+| 4 | `finish` | 先用“没有候选”的结果验证 BLOCKED。重复 finish 返回 False，事件与版本不变。再验证有候选时只产生一个 verify-1 |
+| 5 | [EngineAgentExecutor](../src/agent_core/workflow/executor.py) | 在临时会话用固定模型返回 Call、Answer。核对四条消息同属一轮，回答正常且候选可以为空 |
+| 6 | [DefaultWorkflowRunner.run_once](../src/agent_core/workflow/worker.py) | 只调用一次。核对领取、执行一次、提交一次。队列空时既不执行也不等待 |
+| 7 | `renew` 与 `LeaseHeartbeat` | t=29 秒续租成功后旧截止点失效。另测恰好到期时拒绝续租，B 接管后 A 的迟到结果不能覆盖 |
+| 8 | `_verify` 与修复分支 | 启用 VERIFY。复盘版本 1～9，同一会话、两个 turn、两次验收、一次预算扣减。验证步骤不调用模型 |
+| 9 | `PollingWorker.run_forever` 与 `main` | 预先设置停止信号时不取任务。空闲等待可被唤醒。连续两步有进展时不额外等待。未实现错误不能被无限吞掉 |
+
+**最小里程碑**　先让两个手动调用的 `run_once` 分别返回 `True` 和 `False`。第一轮已记录“没有候选，任务受阻”，第二轮没有可领取的工作。验证真实流程后再打开常驻轮询。当前 `main` 只有方法定义，尚未注册可运行的命令入口。

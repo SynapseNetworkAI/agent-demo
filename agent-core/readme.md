@@ -2,6 +2,12 @@
 
 [仓库首页](../README.md) · [English](#english) · [预算与策略流程图](docs/context-manager.md#budget-flow) · [增量摘要流程图](docs/context-compressor.md#summary-flow)
 
+[Python Agent 四天面试与实战计划](docs/python-agent-plan.md) · [离线回放一张工单从提问到草稿核对的全过程](docs/python-agent/replay.md)
+
+[从前端提交任务到 engine.run](docs/fastapi-workflow.md) · [FastAPI 路由](src/agent_core/api/main.py) · [任务实体](src/agent_core/workflow/entities.py) · [离线建表](sql/schema.sql)
+
+[Worker 如何领取 PENDING 任务](docs/workflow-worker.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
+
 [动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
 
 [进阶阅读｜DeepSeek Harness 的工具路由与按需加载](docs/deepseek-harness-tool-routing.md)
@@ -19,12 +25,16 @@
 ```sh
 # 安装锁定版本的依赖，然后离线测试，无需真实密钥
 uv sync --locked
+# 第 05 题的状态机测试在手写 transition 前会抛出 NotImplementedError
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m agent_core.context.window
 
 # 默认 SQLite 模式首次运行前，或已有库需要补表时，离线执行一次
 mkdir -p data
 sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
+
+# 查看 http://127.0.0.1:8000/docs。已支持任务提交、列表、详情和事件，按 Ctrl+C 退出
+uv run --locked uvicorn agent_core.api.main:app --host 127.0.0.1 --port 8000
 
 # 同一会话连续提问，真实请求将发送问题及相关历史，可能产生费用
 uv run python -m agent_core.engine --session-id study "我的名字叫 Cliff"
@@ -40,7 +50,7 @@ uv run python -m agent_core.engine --config config/application.toml --session-id
 | model | provider 选择供应商。timeout 是单次 SDK 超时，max_retries 控制请求重试 |
 | model.deepseek | [DeepSeekModel](src/agent_core/models/deepseek.py) 使用 model、base_url、max_tokens、temperature、thinking、web_search。混合使用联网搜索和本地工具时保持 thinking 开启 |
 | model.openai | [OpenAIModel](src/agent_core/models/openai_adapter.py) 接收配置，`decide()` 和 `generate_text()` 留作手写练习，调用会抛出 NotImplementedError |
-| context | `strategy` 默认使用 `sliding_window`。完成[摘要练习](docs/context-compressor.md)后可改为 `summary`，两个策略使用相同的 `ContextManager.build()` 入口 |
+| context | `strategy` 默认使用 `sliding_window`，也可改为 `summary` 使用[增量摘要](docs/context-compressor.md)。两个策略使用相同的 `ContextManager.build()` 入口 |
 | session | storage 可选 sqlite 或 memory。默认 SQLite 按会话 ID 在任务成功后保存。auto_save=false 允许读取历史但不保存本轮。memory 只保留单次运行的历史 |
 
 - api_key_env 只填环境变量名，默认读取 DEEPSEEK_API_KEY。仅使用可信配置，base_url 决定密钥和消息会发送到哪里。已有环境变量可直接使用，本地 .env 可用 `uv run --env-file .env python -m agent_core.engine "你好"` 加载。
@@ -65,7 +75,7 @@ print(type(meter).__name__, meter.text_tokens("磁盘还剩多少"))
 
 ## 查看一次请求的上下文
 
-`model.provider` 决定采用哪个模型适配器，`context.strategy` 决定如何选取历史。两者通过 [Model 协议](src/agent_core/contracts.py) 协作。[ContextManager](src/agent_core/context/manager.py) 仅在摘要模式下创建 [ContextCompressor](src/agent_core/context/summary/compressor.py)，复用 `model.meter` 和 `model.generate_text()` 计量并生成纯文本摘要。引擎每次都先调用 `build()`，再调用同一模型的 `decide()`。摘要存储已实现，`SummaryStrategy.build()` 留作手写练习。详见[配置和调用流程图](docs/context-manager.md#wire)。
+`model.provider` 决定采用哪个模型适配器，`context.strategy` 决定如何选取历史。两者通过 [Model 协议](src/agent_core/contracts.py) 协作。[ContextManager](src/agent_core/context/manager.py) 仅在摘要模式下创建 [ContextCompressor](src/agent_core/context/summary/compressor.py)，复用 `model.meter` 和 `model.generate_text()` 计量并生成纯文本摘要。引擎每次都先调用 `build()`，再调用同一模型的 `decide()`。[SummaryStrategy.build()](src/agent_core/context/summary/strategy.py) 会复用有效检查点，只将旧摘要和新增移出的完整问答交给摘要器。详见[配置和调用流程图](docs/context-manager.md#wire)。
 
 默认的 [SlidingWindow](src/agent_core/context/window.py) 使用计量器检查会话快照。达到阈值时，它从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。模型没有计量器时，窗口返回完整快照，摘要模式会报错。
 
@@ -98,7 +108,7 @@ with sessions.open("study") as session:
 
 在 SQLite 模式下，`with` 正常结束且开启 `auto_save` 才会写回。异常退出时跳过保存并关闭连接。内存模式每次打开都创建独立会话。只需要临时会话时，可直接调用 `SessionManager.new()`。
 
-默认数据库为 `data/sessions-v2.sqlite3`。[sql/schema.sql](sql/schema.sql) 统一定义会话表 `sessions`、消息表 `messages`、摘要表 `context_summaries` 和唯一索引 `unique_turn_question`。即使使用滑动窗口，也要先初始化完整结构。启动时只检查已有数据库，缺文件、表或索引会提示离线初始化。
+默认数据库为 `data/sessions-v2.sqlite3`。[sql/schema.sql](sql/schema.sql) 统一定义会话表 `sessions`、消息表 `messages`、摘要表 `context_summaries`、七张 `workflow_*` 表和相关索引。即使使用滑动窗口，也要先初始化完整结构。会话模块打开数据库时只检查会话与摘要所需的表和索引。FastAPI 提交后写入待执行步骤，不会自动建表或启动 Worker。
 
 脚本可以重复执行，保留已有数据。若修改了 `session.database`，把初始化命令中的路径换成对应文件。脚本不会补齐旧表缺失的字段，缺少 `turn_id` 的旧库请保留并另建新库。纯内存模式使用 `session.storage = "memory"`，无需初始化。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
 
@@ -132,7 +142,7 @@ uv run --locked python -m agent_core.context.window
 | --- | --- |
 | `agent` | The maximum number of model decisions per question and the overall timeout. The engine runs one tool at a time and checks the deadline between synchronous calls. |
 | `model` | The provider, per-request timeout, and retries. DeepSeek supports local tools and optional server-side web search. The OpenAI adapter's `decide()` and `generate_text()` are exercises. |
-| `context` | `strategy` defaults to `sliding_window`. Switch to `summary` after completing the [summary exercise](docs/context-compressor.md). Both strategies use the same `ContextManager.build()` entry point. |
+| `context` | `strategy` defaults to `sliding_window`. Select `summary` for [incremental summaries](docs/context-compressor.md). Both strategies use the same `ContextManager.build()` entry point. |
 | `session` | SQLite or in-memory storage. With SQLite, `auto_save = false` lets you read existing history without writing new turns. |
 
 Before the first SQLite run, initialize the database offline from `agent-core/`. The [schema](sql/schema.sql) creates all three tables and the unique index. Running it again preserves existing rows. Use the path configured in `session.database` if you changed the default. In-memory sessions skip this step.
@@ -157,7 +167,7 @@ Use a fresh ID to start a new conversation. The CLI reuses a fixed demo ID when 
 
 The [token meter factory](src/agent_core/context/token_meter/factory.py) follows `model.provider`. DeepSeek uses the local tokenizer at `model.deepseek.tokenizer_path`. Omitting the path disables local counting and automatic windowing. The OpenAI meter uses `tiktoken` and may download its encoding on first use.
 
-Both adapters follow the [Model protocol](src/agent_core/contracts.py). In summary mode, [ContextManager](src/agent_core/context/manager.py) creates a shared [ContextCompressor](src/agent_core/context/summary/compressor.py) that reuses the model's meter and calls `model.generate_text()` with tools disabled. Checkpoint storage is implemented. The summary strategy’s `build()` method is an exercise. On each step, [the engine](src/agent_core/engine.py) calls `build()` and passes the selected history to `model.decide()`.
+Both adapters follow the [Model protocol](src/agent_core/contracts.py). In summary mode, [ContextManager](src/agent_core/context/manager.py) creates a shared [ContextCompressor](src/agent_core/context/summary/compressor.py) that reuses the model's meter and calls `model.generate_text()` with tools disabled. [SummaryStrategy.build()](src/agent_core/context/summary/strategy.py) reuses a valid checkpoint and summarizes only the previous summary and newly displaced turns. On each step, [the engine](src/agent_core/engine.py) calls `build()` and passes the selected history to `model.decide()`.
 
 At task startup, `ContextManager.open(model, settings)` measures fixed tool definitions once. Each `manager.build(session)` uses the current messages. With the default DeepSeek teaching window of 10,000 tokens, the input threshold is 8,000 and the recent-history target is 2,000. Tool definitions count toward the threshold. A separate summary request has a fixed output cap of 192 tokens and an input limit of 9,808. Changing the trigger ratio leaves that cap unchanged.
 

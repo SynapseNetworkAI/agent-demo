@@ -4,6 +4,8 @@
 
 ## 中文
 
+[AgentFlow 任务看板](agent-web/README.md) · [前端架构设计](agent-web/docs/architecture.md) · [界面实拍](agent-web/docs/ui-design.md) · [FastAPI 接口与工作流手写指南](agent-core/docs/fastapi-workflow.md)
+
 **用 Python 从零手写一个能调用工具、延续会话、控制上下文长度的 Agent。** 核心循环在 [`engine.py`](agent-core/src/agent_core/engine.py) 的 `run()` 里。你可以在 `model.decide(request_history)` 打一个断点，逐次查看模型收到的消息。
 
 ### 从一次磁盘查询读懂循环
@@ -63,6 +65,8 @@ uv run --locked python -m agent_core.engine --session-id demo-01 "我的项目�
 ---
 
 ## English
+
+[AgentFlow task board](agent-web/README.md) · [Frontend architecture](agent-web/docs/architecture.md) · [UI walkthrough](agent-web/docs/ui-design.md)
 
 **Build a Python agent from scratch and follow each tool call, conversation turn, and context window.** Start with `run()` in [`engine.py`](agent-core/src/agent_core/engine.py). Set a breakpoint at `model.decide(request_history)` to inspect exactly what the model sees at each step.
 

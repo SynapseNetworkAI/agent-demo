@@ -9,14 +9,30 @@ from agent_core.session.store import validate_turn
 
 
 def boundaries(history: History) -> tuple[int, int]:
-    """定位系统消息之后、当前提问之前的两条边界，下标都以原始快照为准。"""
+    """在调用模型前校验会话，返回原始快照中两个从 0 开始的下标。
+
+    first 是第一条非系统消息的位置，current_start 是本轮用户提问的位置。
+    用它们把历史分成三段，切片右端的消息留给下一段。
+
+    - history[:first] 是可选的系统指令，例如「用中文回答，容量用 GB 表示」。
+      它们对多轮对话都有效，裁剪旧问答时要保留原文和 system 角色。
+    - history[first:current_start] 是已完成的问答，可按整轮裁剪或摘要。
+    - history[current_start:] 是当前提问及本轮已有的工具请求和结果，须一起保留。
+
+    例如 (系统指令, 旧问题, 旧回答, 新问题) 返回 (1, 3)。没有系统指令时
+    first 为 0。两条边界可以重合，表示当前提问之前没有已完成的问答。
+    """
+    # 只跳过开头连续的 system 消息。它们可以没有 turn_id，不参与问答分组。
     first = 0
     while first < len(history) and history[first].role == "system":
         first += 1
     if first == len(history):
         raise ValueError("缺少当前用户提问")
 
+    # groupby 只合并相邻的同一轮消息。用 seen 识别隔了一轮又出现的旧 ID，
+    # 避免把同一轮的工具请求和结果分到两个不同的区间。
     seen: set[str] = set()
+    # 从 first 开始累计消息数，确保 start 始终是原始 history 中的下标。
     start = first
     for tid, items in groupby(history[first:], key=lambda message: message.turn_id):
         turn = tuple(items)
@@ -24,9 +40,12 @@ def boundaries(history: History) -> tuple[int, int]:
             raise ValueError("轮次缺少 ID 或同一轮的消息不连续")
         seen.add(tid)
         if start + len(turn) == len(history):
-            # build 运行在模型决策前。当前轮还没有最终回答，仅在校验时补一条占位消息。
+            # 最后一组是当前轮。它可能以工具结果结尾，所以不能用最后一条消息
+            # 的下标代替 start。临时补一个最终回答来复用 validate_turn 的配对检查，
+            # 元组拼接只产生校验用的副本，不会把占位回答写入会话或发送给模型。
             validate_turn(tid, turn + (Message("assistant", "", turn_id=tid),))
             return first, start
+        # 更早的轮次必须已有真实的最终回答，才能安全地作为完整历史处理。
         validate_turn(tid, turn)
         start += len(turn)
     raise ValueError("缺少当前用户提问")

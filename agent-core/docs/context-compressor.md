@@ -2,6 +2,8 @@
 
 [窗口与预算](context-manager.md#budget-flow) · [增量摘要流程图](#summary-flow) · [手算一遍](#trace) · [DeepSeek Harness 源码](#harness) · [分步手写](#practice) · [离线测试](#tests) · [接入引擎](#wire)
 
+**当前轮过长时**，从[九条消息的算例](#long-turn)开始，再看 [Harness 压缩与溢出恢复流程图](#harness-long-turn) 和 [agent-core 的三个演进阶段](#long-turn-plan)。
+
 你用 [SlidingWindow.split()](../src/agent_core/context/window.py) 已经拿到了 `older, recent`。现在要解决两个问题。
 
 1. 同一次提问里，刚执行完工具又要调用 `build()`。还能用上一次摘要吗？
@@ -65,7 +67,9 @@ flowchart TD
     B --> D["system + 已有摘要<br/>+ 未覆盖问答 + 当前轮"]
     D --> E{"可见消息 + 63<br/>≥ 8,000？"}
     E -->|否，直接复用| M["model.decide<br/>请求对话模型"]
-    E -->|是| F["SlidingWindow.split<br/>按整轮切分未覆盖的问答"]
+    E -->|是| Q{"系统消息 + 当前轮 + 工具定义<br/>已超过 8,000？"}
+    Q -->|是| Z
+    Q -->|否| F["SlidingWindow.split<br/>按整轮切分未覆盖的问答"]
     F -->|有新增 older| H["ContextCompressor.summarize<br/>合并旧摘要与新增 older"]
     F -->|没有新增 older| X{"总输入仍在<br/>阈值内？"}
     X -->|否| Z["停止请求，保留原检查点"]
@@ -86,7 +90,7 @@ flowchart TD
 ```
 
 - **第一次构建**时没有旧摘要，直接计量完整快照。已有检查点时，核对 `stop` 边界和原文指纹，再跳过它覆盖的原文。位置或指纹失效时先停止复用，避免跳过未总结的消息。
-- **达到阈值**时，`recent` 的保留目标为 2,000 Token，只包含近期已完成的整轮问答。系统指令和当前轮始终保留。两者连同工具定义已超过阈值时，停止请求。没有新增 `older` 时无需调用摘要模型。
+- **达到阈值**时，`recent` 的保留目标为 2,000 Token，只包含近期已完成的整轮问答。第一阶段完整保留系统指令和当前轮。两者连同工具定义已超过阈值时，停止请求，原因见[当前轮过长的算例](#long-turn)。没有新增 `older` 时无需调用摘要模型。
 - **两次模型请求分开计量**。[摘要请求](#summary-request)只接收摘要指令、旧摘要和新增 `older`，输入最多 9,808，输出上限 `summary_cap = 192`。回到对话请求，带背景标签的新摘要按实际用量和 `recent`、系统指令、当前轮一起复测，再加上工具估值 63，与 8,000 比较。
 - **保存之前**检查摘要是否完整、是否缩短材料。摘要失败或合并后仍超预算时保留原检查点。若缩小 `recent` 重试，新增移出的整轮也要纳入摘要。并发写入冲突时重新读取最新版本，避免重复执行工具。
 
@@ -119,6 +123,8 @@ flowchart TD
 ## 2. DeepSeek Harness 到底怎么做？
 
 本节按官方仓库 [deepseek-ai/deepseek-harness 的提交 9e7a095](https://github.com/deepseek-ai/deepseek-harness/commit/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b) 核对。先读 [compaction-basic 中文说明](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/README.zh.md#L110-L137)。这里讨论该插件的自动压缩路径，参数和启用的插件会影响实际行为。
+
+复习时注意版本差异。这里讲按 Token 留出近期原文的策略。[第 9 节](#harness-long-turn) 对照另一个提交 `e018ed8`，解释它如何识别未读工具步骤，以及为何一次提问还没结束就可以压缩。
 
 ### 2.1 先理解 surface
 
@@ -774,7 +780,7 @@ ORDER BY s.session_id, s.policy;
 4. **一次要补做几百轮摘要，辅助请求也放不下。** D 块会在发送前拒绝。后续练习可把 `delta` 按完整轮次分成若干批，逐批验证“旧摘要 + 这一批 + 指令”能放下。每批成功后只提交该批的新位置，失败时从最后一个已提交位置继续。同一轮本身就超长时要另行处理，切忌无限重试。
 5. **出现 SummaryConflict。** 先结束过期操作，再重载会话和摘要。若仅是另一请求先完成，用胜出的版本重新构建。如果原文被编辑、清空或回滚，确认有效来源后废弃旧版本并重建。不要直接重跑整个 `run()`，工具可能已经执行。
 
-### 最后一个练习
+### 第一阶段的验收练习
 
 把 t4 的工具结果从短文本改成长文本，换成 [create_token_meter()](../src/agent_core/context/token_meter/factory.py) 重新测量。第 1.3 节的固定数值此时不再适用。分别记录压缩前后主请求的本地估计、辅助请求的实际用量和摘要调用次数。检查以下四条约束。
 
@@ -782,5 +788,179 @@ ORDER BY s.session_id, s.policy;
 - 系统消息和当前轮完整，历史工具请求与结果成对，旧摘要始终最多一份。
 - 同一前缀在相同策略下重复构建时，摘要位置保持不变，辅助模型调用次数不增加。
 - 增量摘要失败时，原始消息、上次有效摘要和位置都保留。真实摘要的事实准确性要另外核对，离线结构测试无法替代这一项。
+
+<a id="long-turn"></a>
+
+## 9. 当前轮比输入预算还长，压缩哪里？
+
+**同一次用户提问可以触发多次模型决策。** 一轮（turn）从用户提问开始，到最终回答结束。期间每次请求模型做决策算一步（step）。模型选择调用工具时，引擎把调用和结果追加到同一个 `turn_id`，下一步又要把它们交给模型。
+
+先算一个下限。若要求当前轮完整保留，即使移走所有旧问答和旧摘要，对话请求也至少需要 `meter.count(system + current) + tool_tokens`。这个值已经超限时，继续缩小 `recent` 或反复总结旧历史都无济于事。
+
+### 9.1 沿用 M15，跟踪四次工具调用
+
+接着[第 15 条消息的测试](../tests/test_boundaries.py)往下推演。M1～M14 是七轮旧问答，先假设它们已全部移出请求。M15 是新提问，M16～M23 与它同属 t8。下表按便于手算的模拟 Token 计价，最后一列已加系统指令 200 和工具定义 63。工具定义只计一次，工具调用参数和返回值按消息另计。
+
+| 此时追加的消息 | 角色和内容 | 新增 Token | 本轮累计 | 最小对话输入 |
+| --- | --- | ---: | ---: | ---: |
+| M15 | 用户要求分析项目性能 | 50 | 50 | 313 |
+| M16、M17 | 助手查目录，工具返回目录树 | 50 + 1,000 | 1,100 | 1,363 |
+| M18、M19 | 助手读 `engine.py`，工具返回源码 | 50 + 3,000 | 4,150 | 4,413 |
+| M20、M21 | 助手查数据库，工具返回表结构 | 50 + 4,000 | 8,200 | **8,463** |
+| M22、M23 | 助手查运行日志，工具返回日志 | 50 + 5,000 | 13,250 | **13,513** |
+
+按[教学配置](../config/application.toml)和[预算公式](../src/agent_core/config/settings.py)，窗口为 10,000，输出预留 1,024，输入阈值为 `min(10,000 × 0.8, 10,000 − 1,024) = 8,000`。本地压缩阈值和模型窗口分别决定何时干预、请求能否装下。
+
+- **M21 返回后**，8,463 已超过本地阈值，但加上输出预留仍能放进 10,000 的窗口。项目当前的 [SlidingWindow.build()](../src/agent_core/context/window.py) 会在下一次决策前抛出 `ValueError`，所以这条路径到不了 M22。
+- **M23 用作独立的超长快照**，用于比较其他策略。13,513 已超过整个窗口，哪怕不预留输出也装不下。下面用这份快照定位可压缩的步骤。
+
+<a id="harness-long-turn"></a>
+
+### 9.2 DeepSeek Harness 会压缩正在进行的这一轮吗？
+
+**会。** 这里查的是开源客户端 [DeepSeek Harness 的提交 e018ed8](https://github.com/deepseek-ai/deepseek-harness/commit/e018ed8b99eca2bef24dcd5299146e4e9ab002c4)。以下工作由 Harness 插件完成。直接调用 Chat Completions 时，自己的引擎仍需管理每次发送的消息。
+
+在 M23 刚返回、模型还没进行下一次决策时，先找出哪一步的结果尚未读过。判断依据是会话事件顺序。M21 后面已经有有效助手消息 M22，M23 后面还没有。这里的“读过”只说明模型有过下一次响应机会，无法证明它理解了结果中的每个细节。
+
+```text
+同一轮 t8     M15  M16 M17  M18 M19  M20 M21  │  M22 M23
+             提问  查目录    读源码    查表结构   │  查日志
+常规压缩      └────── 可纳入检查点的部分 ───────┘  └─ 最新未读步骤 ─┘
+下一次请求    system + 检查点（目标、已查内容、待办）+ M22 调用 + M23 结果
+```
+
+上图忽略旧历史，假设工具都已返回且未额外保留尾部。压缩可以覆盖 M15 的原始提问，因此检查点要能交代任务目标。M22 和 M23 必须一起保留或一起替换。保留工具消息的结构，也允许修剪插件先缩短其中的超长文本。
+
+| 顺序 | 源码入口 | 读源码时关注的问题 |
+| --- | --- | --- |
+| 1. 何时检查 | [`agent/pre-step`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/index.ts#L192-L228) · [`compactPressure()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/index.ts#L418-L486) | 每一步发请求前测量可见内容。达到阈值且启用了修剪插件，就先修剪再测量。低于阈值时省去摘要请求。 |
+| 2. 怎样缩短工具文本 | [`pruneContent()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-tool-result-pruner/src/index.ts#L85-L126) · [`pruneSession()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-tool-result-pruner/src/index.ts#L142-L181) | 按字符保留首尾并标注省略位置。追加替换事件，引用原始事件。日志仍有原文，模型看到的内容可能更短。 |
+| 3. 选区在哪里结束 | [`unreadStepIndex()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/region.ts#L154-L165) · [`selectCompactableRange()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/region.ts#L167-L233) | 常规路径传 `keepUnread=true`。跳过开头的系统节点，保留未答输入和最新未读工具步骤。移动切点时检查调用与结果配对，不要求切点恰好落在两次提问之间。 |
+| 4. 哪些内容以原文保留 | [配置和检查点格式](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/README.zh.md#L70-L96) · [`recentMessages()`](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/recent-messages.ts#L131-L160) | 默认 `retainTail=false`，检查点可在摘要旁按预算引用近期对话和工具步骤的文本。设为 `true` 时，常规压缩会保留一段原始消息，和第 2 节的做法更接近。 |
+| 5. 服务端拒绝后怎么办 | [溢出选区](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/index.ts#L355-L371) · [恢复与重试](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/index.ts#L245-L300) | 确认上下文溢出时，绕过常规阈值，设置 `retainTokens=0`、`keepUnread=false`。此时 M22 和 M23 也可能一起进入摘要。 |
+
+### 9.3 把常规压缩和溢出恢复连起来
+
+下图只画已启用自动压缩、模型路由不变的正常决策路径和服务端上下文溢出路径。模型切换、手动 `/compact` 和输出截断另有处理规则。
+
+```mermaid
+flowchart TD
+    A["下一步决策前测量可见内容"] --> B{"达到压力阈值？"}
+    B -->|否| R["请求对话模型"]
+    B -->|是| C["若有修剪插件，缩短过长结果并复测"]
+    C --> D{"仍有压力且可安全摘要？"}
+    D -->|否| R
+    D -->|是| E["保护最新未读步骤<br/>摘要已处理部分并复测"]
+    E -->|成功| R
+    E -->|常规压缩失败| W["记录警告，继续本轮"]
+    W --> R
+    R --> F{"本次请求结果"}
+    F -->|最终回答| Z["结束本轮"]
+    F -->|工具请求| T["执行工具，追加请求与结果"]
+    T --> A
+    F -->|确认上下文溢出| G{"还有重试次数？"}
+    G -->|否| X["保留原错误"]
+    G -->|是| H["尝试修剪并扩大压缩范围<br/>允许覆盖最新工具步骤"]
+    H --> I{"可见内容发生替换？"}
+    I -->|否| X
+    I -->|是| J["消耗一次重试，重新构造请求"]
+    J --> R
+```
+
+这里有两个值得打断点的区别。
+
+- **常规压力检查**中，没有安全选区时，同一模型的普通步骤可以继续。压缩后仍有压力时，内部函数会抛错，外层 [`agent/pre-step` 监听器](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/compaction/compaction-basic/src/index.ts#L192-L228) 会记录警告并继续。第 1.2 节采用更保守的本地策略，预算不满足就停止。
+- **服务端确认上下文溢出**后，默认最多重试一次。代码比较 `surface.replaceGeneration` 的前后值。只要修剪已替换可见内容，即使后续摘要失败，仍可能有重试依据。没有替换就保留原错误。重发的是模型请求，已经执行过的工具无需重跑。
+
+### 9.4 如果第一条用户消息就有 50,000 Token 呢？
+
+假设窗口只有 10,000，用户第一次就粘贴了 50,000 Token 的日志。此时既没有助手响应，也没有工具结果，`selectCompactableRange()` 找不到已回答的历史。把整份日志再交给同一窗口的摘要模型也会遇到输入限制。
+
+先保留用户的任务和约束，再单独处理材料。定位某个错误时，把日志存成可读取的文件，按错误码搜索并取回附近行。需要检查全文时，分块逐段处理，记录每块的行号和结论，再合并并核对覆盖范围。如果连任务指令本身都放不下，应明确提示缩短输入或选择更大的窗口。
+
+<a id="long-turn-plan"></a>
+
+## 10. agent-core 的三个演进阶段
+
+下面是本项目的练习路线。当前默认策略为 `sliding_window`，`SummaryStrategy.build()` 留给你手写，`ToolResultPruner` 已有协议定义。可以按下面的顺序逐步增加能力，每一阶段都用第 9 节的消息验证。
+
+```mermaid
+flowchart TD
+    A["读取 Session 快照，核对旧摘要"] --> B{"可见消息 + 工具定义<br/>达到阈值？"}
+    B -->|否| M["返回请求快照"]
+    B -->|是| C["阶段二 · 优先修剪过长工具结果<br/>只处理请求副本并复测"]
+    C -->|低于阈值| M
+    C -->|仍有压力| D{"系统消息 + 当前轮 + 工具定义<br/>超过阈值？"}
+    D -->|否| E["阶段一 · 只压缩已完成问答<br/>复用旧摘要或合并新增原文"]
+    D -->|是| F{"阶段三 · 有已处理的完整工具步骤？"}
+    F -->|是| G["生成或更新本轮临时摘要<br/>保留提问和最新工具步骤"]
+    G --> E
+    F -->|否| X["停止请求，提示分块或缩小输入"]
+    E --> H{"摘要有效且最终输入符合预算？"}
+    H -->|是| I["有新增历史摘要时才保存检查点"]
+    H -->|否| X
+    I --> M
+```
+
+**开发顺序和运行顺序不同。** 先写历史摘要，方便验证位置和复用逻辑。等修剪器接入之后，运行时优先尝试无需调用模型的修剪。若阶段三尚未实现，必要消息超限就停止，保留原始会话和旧检查点。
+
+### 阶段一 · 用 `turn_id` 管理已完成的问答
+
+继续使用 [`boundaries()`](../src/agent_core/context/window.py) 和 [`SummaryStrategy.build()`](../src/agent_core/context/summary/strategy.py)。`first` 与 `current_start` 来自原始快照，`stop` 来自通过校验的检查点，没有检查点时取 `first`。下面各项都是消息元组，没有摘要时 `previous = ()`。
+
+```text
+system   = history[:first]               保留系统指令
+previous = 上一份带背景标签的摘要元组
+pending  = history[stop:current_start]   只把这段交给 split
+current  = history[current_start:]       保留本轮提问、工具调用及结果
+
+压缩前    input_messages = system + previous + pending + current
+压缩后    input_messages = system + summary  + recent  + current
+```
+
+用 M1～M15 复习。没有系统前缀时，`stop=8`、`current_start=14`。若移出 M9、M10，摘要器只读 S1 和这两条消息，得到 S2。最终发出 `S2 + M11～M14 + M15`，保存时传入原始 `history[:10]`。没有新增 `older` 就不调用摘要器，只有最终计量通过才能返回。
+
+**验收**　重复构建同一快照，检查 `stop=10` 且摘要调用累计仍为一次。再模拟 M21 的 8,463 Token，确认在生成无用的历史摘要前停止。若必要输入恰好 8,000，且不再需要其他内容，则可以发送。
+
+### 阶段二 · 先缩短单条过大的工具结果
+
+沿用 [`ToolResultPruner.prune()`](../src/agent_core/context/pruner.py) 协议。它接受消息和单条结果的字符上限，返回处理后的消息元组与被修剪的 `call_id` 元组。可以把实现放入 `context/pruning/tool_result_pruner.py`，保留原协议作为调用入口。
+
+1. 只修改请求副本中的工具正文。保留首尾和明确的省略标记，标记也占字符额度。保留原来的 `call_id`、`tool_name`、`turn_id` 和消息顺序。
+2. 字符额度仅控制预览长度。重新对整份请求计量，再加一次工具定义开销。低于阈值时跳过摘要。使用原始快照计算检查点指纹，避免把临时预览当成会话原文。
+3. 给模型提供按会话、轮次和调用 ID 补读结果的途径。若关键错误在省略部分，先在原文中定位错误码，再读取附近行。已产生副作用的工具不能靠重复执行来补读。
+
+**验收**　假设 M23 快照中四个结果的预览各占 1,000 Token，则总输入为 `200 + 63 + 50 + 4 × (50 + 1,000) = 4,513`。应直接发送，摘要调用为零。把唯一错误码放到 M23 中间，确认预览标明省略位置，原始快照仍能找到错误码。若只省下 4,000 Token，输入还有 9,513，继续判断能否压缩本轮步骤。
+
+### 阶段三 · 在一个 `turn_id` 内按步骤压缩
+
+保留 `boundaries()` 对整轮的划分，再在 `current` 内找工具步骤边界。项目当前按顺序执行本地工具，每次请求与结果须按 `call_id` 成对。为了方便核查用户目标，建议本项目始终保留原始提问。这里比第 9 节的 Harness 选区多保护了 M15。
+
+```text
+question     M15            用户原始任务
+processed    M16～M21       已有后续助手响应的三组调用和结果
+latest       M22、M23       等待模型读取的最新工具步骤
+
+压缩前    system + 历史上下文 + question + processed    + latest
+压缩后    system + 历史上下文 + question + step_summary + latest
+```
+
+历史上下文沿用阶段一的 `previous + pending` 或 `summary + recent`。`step_summary` 只记录本轮进度，包含已查证事实、工具来源和待办。例如“已查看目录、引擎和表结构，尚未核对运行日志。下一步检查慢查询记录”。不要让摘要声称已经读过 M23。
+
+**怎样避免反复压缩同一步？** 在本次 `run()` 的内存中记录 `turn_id`、已覆盖到的完整工具步骤和临时摘要。假设 M23 后又新增 M24 调用与 M25 结果，M22、M23 此时才成为可合并的旧步骤。再次需要压缩时，只合并上一次临时摘要与 M22、M23，保留 M24、M25。没有新增可合并步骤就停止重复摘要。
+
+**为什么暂时不推进 SQLite 的 `stop`？** [`SessionManager.open()`](../src/agent_core/session/manager.py) 在成功退出会话时按轮保存，[`SummaryStore._check_saved_messages()`](../src/agent_core/session/summary_store.py) 会核对检查点覆盖的原始消息是否已落库。本轮尚未提交，直接把持久检查点推进到 M21 会触发冲突。临时摘要只参与组装请求，本轮结束后释放。后续提问再按已保存的完整原文推进历史检查点。
+
+**验收**　单独测试步骤压缩，沿用未经修剪的 M23 快照，暂不带旧历史。假设本轮临时摘要含标签占 150 Token，输入应为 `200 + 63 + 50 + 150 + 50 + 5,000 = 5,513`。检查 M15 只出现一次、M22 与 M23 成对、本轮临时摘要没有覆盖持久检查点。若最新步骤本身仍然放不下，先缩小工具返回范围或分块读取，不丢弃当前问题。
+
+### 复习时用这三道题自测
+
+| 场景 | 先看哪个值 | 预期处理 |
+| --- | --- | --- |
+| 旧对话很多，当前提问很短 | `stop` 与 `current_start` | 只增量摘要尚未覆盖的完整历史问答 |
+| 一次查询返回十万行日志 | 单条工具结果的正文长度和 `call_id` | 先做可补读的预览，再对实际请求计量 |
+| 每条结果都不大，但同一轮连续调用很多次 | 最新未读步骤与已处理步骤的分界 | 合并本轮早期步骤，保留任务与最新工具对 |
+
+完成这三阶段后，再单独接入服务端溢出恢复。模拟第一次请求返回上下文溢出，验证只有输入发生有效替换才允许有限重试，工具执行次数保持不变。若输入未变，立即返回原错误。
 
 继续阅读 [DeepSeek Harness 上下文管理](deepseek-harness-context.md)、[Token 计量](token-meter.md) 和 [SQLite 会话按轮保存](python-session-manager.md#save-turn)。

@@ -5,10 +5,13 @@ description = "A hands-on Python agent engine lab"
 readme = "readme.md"
 requires-python = ">=3.11"
 dependencies = [
+    "fastapi>=0.115,<1",
     "openai>=3.74.1",
+    "pydantic>=2.7,<3",
     "tiktoken>=0.12,<1",
     "tokenizers==0.22.2",
     "transformers>=5.15.1",
+    "uvicorn>=0.30,<1",
 ]
 
 [build-system]

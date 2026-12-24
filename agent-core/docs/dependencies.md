@@ -1,18 +1,17 @@
 # 依赖与扩展
 
-[pyproject.toml](../pyproject.toml) 是安装清单。当前运行时第三方依赖为零。Python 版本下限选为 3.11。
+[pyproject.toml](../pyproject.toml) 是安装清单，[uv.lock](../uv.lock) 记录锁定版本。使用 Python 3.11 及以上，在 `agent-core` 下运行 `uv sync --locked`。
 
 | 范围 | 选择 | 用途 |
 | --- | --- | --- |
 | 已使用 | dataclasses、typing、collections.abc | 冻结消息对象，声明结构化协议和工具映射 |
 | 已使用 | unittest | 离线示例和引擎验收 |
 | 构建 | setuptools >= 68 | 从 src 发现包，支持安装和打包。直接运行示例无需构建 |
-| 待实现 | json、time、logging | 解析工具参数、测量耗时、输出脱敏事件 |
+| 已使用 | json、time、sqlite3 | 解析工具参数、控制超时和保存会话，离线维护[建表脚本](../sql/schema.sql) |
+| 模型接入 | openai | DeepSeek 模型的兼容接口。API Key 只从环境读取 |
+| Token 计量 | tokenizers、transformers、tiktoken | 本地分词器与模型编码，见 [TokenMeter 教程](token-meter.md) |
+| 看板 HTTP | FastAPI、Pydantic、Uvicorn | [路由与 OpenAPI](../src/agent_core/api/main.py)、[参数格式](../src/agent_core/api/schemas.py)和本机服务 |
 
-## 何时再引入依赖
+## 看板的依赖边界
 
-- 真实模型接入时按供应商选一个 SDK，例如 openai。将它声明为可选依赖，放在 providers/ 内使用。API Key 从环境变量读取，不写入仓库。适配器负责请求超时、工具描述、消息格式转换和响应检查。
-- 当多种工具需要共享参数校验和生成 JSON Schema 时，可考虑 pydantic。小型工具先手写校验，确保理解输入边界。
-- 需要跨会话恢复时，优先试用标准库 sqlite3。按会话保存有序消息和调用状态，测试中断恢复后不会重复执行已完成的动作。
-
-以上扩展均未安装或声明。核心循环由本项目实现，不引入 Agent 编排框架。
+[领域实体与工作流协议](../src/agent_core/workflow/entities.py) 只使用标准库和项目内部类型。第一版规划通过 SQLite 步骤表领取工作，用临时数据库与测试替身练习并发、验收和恢复。FastAPI 已接通任务登记、列表、详情和事件读取，后续执行接入顺序见[手写指南](fastapi-workflow.md)。

@@ -1,0 +1,130 @@
+import { test, expect, type Page, type Locator } from '@playwright/test'
+import { receipt, WorkflowState } from '../src/contracts'
+
+async function screenshot(page: Page, name: string) {
+  if (process.env.SCREENSHOTS) {
+    await page.mouse.move(2, 2)
+    await page.screenshot({ path: 'docs/images/' + name + '.png', animations: 'disabled' })
+  }
+}
+async function centered(page: Page, dialog: Locator) {
+  await expect(dialog).toBeVisible()
+  await expect
+    .poll(async () => {
+      const rect = await dialog.boundingBox()
+      const size = page.viewportSize()!
+      if (!rect) return false
+      return (
+        rect.width < size.width &&
+        rect.height < size.height &&
+        Math.abs(rect.x * 2 + rect.width - size.width) < 3 &&
+        Math.abs(rect.y * 2 + rect.height - size.height) < 3
+      )
+    })
+    .toBe(true)
+}
+async function openForm(page: Page, title: string, criteria: string) {
+  await page.getByRole('button', { name: '新建任务', exact: true }).first().click()
+  const form = page.getByRole('dialog', { name: '新建任务' })
+  await centered(page, form)
+  await form.getByLabel('任务标题').fill(title)
+  await form.getByLabel('验收条件').fill(criteria)
+  await form.getByLabel('任务类型').selectOption({ label: '优化' })
+  return form
+}
+async function submit(page: Page, form: Locator) {
+  const accepted = page.waitForResponse(
+    (r) => r.request().method() === 'POST' && r.url().endsWith('/api/tasks'),
+  )
+  await form.getByText('提交任务').click()
+  const response = await accepted
+  expect(response.status()).toBe(202)
+  const created = receipt.parse(await response.json())
+  expect(created.status).toBe(WorkflowState.Pending)
+  const dialog = page.getByRole('dialog', { name: /任务详情/ })
+  await expect(dialog.getByText('任务已提交，等待执行')).toBeVisible()
+  await centered(page, dialog)
+  return { created, dialog }
+}
+test.beforeEach(async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByText('本地服务')).toBeVisible()
+})
+
+test('真实 FastAPI 受理，居中显示任务和事件，刷新后会话与执行步骤不变', async ({ page }) => {
+  const title = '优化上下文窗口裁剪策略'
+  const criteria = '按剩余预算裁剪，保证同一轮中的工具请求和返回结果配对。'
+  const form = await openForm(page, title, criteria)
+  await screenshot(page, 'create')
+  const { dialog, created } = await submit(page, form)
+  await expect(dialog.getByRole('heading', { name: title })).toBeVisible()
+  await expect(dialog.getByText(criteria)).toBeVisible()
+  await screenshot(page, 'detail')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await centered(page, dialog)
+  await screenshot(page, 'mobile')
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await dialog.getByText(/执行记录/).click()
+  await expect(dialog.getByText('执行 · execute-1')).toBeVisible()
+  await expect(dialog.getByText(created.session_id, { exact: false })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await page.reload()
+  const card = page.getByRole('button', { name: 'AG-' + created.run_id + ' ' + title })
+  await expect(card).toBeVisible()
+  await screenshot(page, 'board')
+  await card.click()
+  await centered(page, dialog)
+  await dialog.getByText(/执行记录/).click()
+  await expect(dialog.getByText(created.session_id, { exact: false })).toBeVisible()
+  await page.mouse.click(2, 2)
+  await expect(dialog).toHaveCount(0)
+  await expect(card).toBeFocused()
+  expect(await page.evaluate(() => localStorage.length)).toBe(0)
+})
+test('以此新建读取后端验收条件，列表和组合筛选可用', async ({ page }) => {
+  const title = '核对任务入库'
+  const { created, dialog } = await submit(page, await openForm(page, title, '用真实数据库验证'))
+  await dialog.getByText('关闭详情').click()
+  await page.getByLabel('列表视图').click()
+  await page.keyboard.press('/')
+  await page.keyboard.type('AG-' + created.run_id)
+  await expect(page.locator('article')).toHaveCount(1)
+  await page.getByRole('button', { name: '筛选' }).click()
+  await page.getByRole('combobox', { name: '任务类型' }).selectOption({ label: '优化' })
+  await page.getByText('查看 1 个任务').click()
+  await page.getByLabel('AG-' + created.run_id + ' 更多操作').click()
+  await page.getByText('以此新建').click()
+  await expect(page.getByLabel('验收条件')).toHaveValue('用真实数据库验证')
+  await page.getByText('取消', { exact: true }).click()
+})
+test('手机端长详情留有四周间距，正文滚动时仍能关闭', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { dialog } = await submit(
+    page,
+    await openForm(page, '移动端任务', '工具返回结果不可拆分。'.repeat(70)),
+  )
+  await expect(dialog.getByText('关闭详情')).toBeInViewport()
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(390)
+  expect(
+    await dialog.locator('.dialog-body').evaluate((el) => el.scrollHeight > el.clientHeight),
+  ).toBe(true)
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test('断网提交失败时保留输入，恢复连接后由后端受理', async ({ page, context }) => {
+  const title = '验证断网后重试'
+  const form = await openForm(page, title, '浏览器不能生成任务编号')
+  await context.setOffline(true)
+  try {
+    await form.getByText('提交任务').click()
+    await expect(form.getByRole('alert')).toBeVisible()
+    await expect(form.getByLabel('任务标题')).toHaveValue(title)
+    await expect(page.locator('article').filter({ hasText: title })).toHaveCount(0)
+  } finally {
+    await context.setOffline(false)
+  }
+  const { dialog } = await submit(page, form)
+  await expect(dialog.getByRole('heading', { name: title })).toBeVisible()
+})
