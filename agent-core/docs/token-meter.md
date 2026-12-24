@@ -318,7 +318,7 @@ from agent_core.context.heuristic import HeuristicTokenMeter, count_tools
 from agent_core.models.deepseek_usage import read_usage
 ```
 
-对话和摘要共用 `_request()`。在 `tools.insert(...)` 所在的条件分支结束后做实验，下面的代码和 `response = ...` 同一级缩进。可以用 `text_only` 区分两种请求，摘要请求的工具列表为空。练习估算器用于比较误差，实际摘要预算仍由 `ContextCompressor` 检查。
+对话和摘要共用 `_request()`。在 `tools = [] if text_only else self.request_tools()` 之后做下面的对照实验，与 `response = ...` 同一级缩进。练习中会额外计量一次工具，正式入口已在初始化阶段完成这项工作。可以用 `text_only` 区分两种请求，摘要请求的工具列表为空。练习估算器用于比较误差，实际摘要预算仍由 `ContextCompressor` 检查。
 
 ```python
         # history 是这一轮实际要发送的消息快照。工具列表也已经组装完成。
@@ -545,32 +545,33 @@ Harness 可以增量处理会话事件，替换历史时会扣除被替换部分
 
 ## 7. 下一步，用估值控制上下文预算
 
-[ContextManager.build](../src/agent_core/context/manager.py) 的 `token_budget` 是留给消息的预算。假设某个模型的总窗口为 8,192，预留输出 1,024，另留 512 的余量，工具定义估值为 60。以下数字只用于练习。
+[ContextManager.open()](../src/agent_core/context/manager.py) 在任务开始时计量一次固定工具定义。每次调用 `build(session)` 时，策略重新计量可见消息。模型返回 `Call` 之后，工具请求和结果都会进入当前轮，下一次消息估值随之变化。
 
 ```text
-用于消息的预算 = 8192 - 1024 - 512 - 60 = 6596
-当前消息估值   = meter.count(history)     = 55
+触发阈值 = min(10,000 × 0.8, 10,000 − 1,024) = 8,000
+固定工具定义估值 = 63
+首次对话输入 = 7,900 + 63 = 7,963
+工具返回后输入 = 8,100 + 63 = 8,163
 ```
 
-这时可以比较 `55` 与 `6596`。如果已经使用第 6 节包含工具的校准估值 `1360`，就与 `8192 - 1024 - 512 = 6656` 比较。**同一项开销只扣一次。** 校准值也可能低估，新配置和首轮尤其需要留余量，并处理服务端超出上下文窗口的错误。
+上面的数字与[增量摘要示例](context-compressor.md#summary-flow)一致。第 6 节的校准练习已经把工具定义算在总输入中，拿这种估值和阈值比较时无需再次相加。
 
 ```mermaid
 flowchart TD
-    A["从 Session 取完整历史快照"] --> B["为本轮选择工具，并计算消息预算"]
-    B --> C["构造本轮候选消息，保留必要指令和当前问题"]
-    C --> D["用 TokenMeter 估算候选消息"]
-    D --> E{"消息能放入预算吗？"}
-    E -->|能| F["将本轮候选快照交给模型"]
-    E -->|不能| G{"还有可安全缩减的内容吗？"}
-    G -->|有| H["修剪长工具结果或摘要旧对话，保留调用与结果的配对"]
-    H --> I{"估值下降且未达到重试限制吗？"}
-    I -->|是| D
-    I -->|否| J["明确报告预算不足"]
-    G -->|没有| J
-    F --> K["记录响应 usage，下一轮重新计量"]
+    A["ContextManager.open<br/>计算阈值与固定工具开销"] --> B["build(session)<br/>读取最新快照"]
+    B --> C["计量可见消息<br/>加一次工具定义估值"]
+    C --> D{"总输入达到阈值？"}
+    D -->|否| F["model.decide"]
+    D -->|是| G["滑动窗口选择整轮<br/>或使用手写摘要策略"]
+    G --> H{"复测总输入 ≤ 阈值？"}
+    H -->|是| F
+    H -->|否| J["停止本次请求"]
+    F -->|Call| K["追加工具请求和结果"]
+    K --> B
+    F -->|Answer| L["结束本轮"]
 ```
 
-当前 [ContextManager](context-manager.md#wire) 根据配置选择策略，默认按完整问答裁剪。进一步做动态预算时，应让预算计算和适配器复用同一份工具列表，避免估算时漏掉搜索工具。保留 SQLite 中的完整记录，在为模型构造的副本上做裁剪。[滑动窗口](../src/agent_core/context/window.py) 切分时必须保留工具调用及对应结果，避免产生孤立的 `tool` 消息。
+当前配置默认使用滑动窗口。若以后按决策动态选择工具，就需要按实际列表更新工具估值。完整的计算公式和边界测试见[预算与策略流程图](context-manager.md#budget-flow)。
 
 **自测题**　如果下轮把 1,000 个 Token 的旧工具输出替换为 80 个 Token 的摘要，任务累计会减少吗？
 

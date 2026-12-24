@@ -446,7 +446,15 @@ for message in session.turn_messages(turn_id):
 
 [InMemorySession.turn_messages()](../src/agent_core/session/in_memory.py) 按原顺序筛选，不改变完整会话。独立的系统提示可以没有轮次。手动构造消息时，`append()` 只保存传入的字段。模型请求在 [to_chat_messages()](../src/agent_core/models/chat_messages.py) 中组装，`turn_id` 留在本地。
 
-默认数据库为 `data/sessions-v2.sqlite3`，首次使用时创建，不迁移旧文件。下面的 SQL 可以核对每轮实际写入的消息数和位置。表中示例的结果为第一轮 2 条、第二轮 6 条。
+默认数据库为 `data/sessions-v2.sqlite3`。在 `agent-core/` 目录先离线执行 [sql/schema.sql](../sql/schema.sql)。脚本重复执行会保留已有记录，旧表字段不会自动迁移。
+
+```sh
+mkdir -p data
+sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
+sqlite3 -readonly data/sessions-v2.sqlite3 ".tables"
+```
+
+应看到 `sessions`、`messages` 和 `context_summaries`。[open_database()](../src/agent_core/session/sqllite/database.py) 用 `mode=rw` 打开已存在的数据库，检查三张表和唯一索引，并为当前连接启用外键检查。下面的 SQL 可以核对每轮实际写入的消息数和位置。表中示例的结果为第一轮 2 条、第二轮 6 条。
 
 ```sql
 SELECT turn_id, MIN(position) AS first_position, COUNT(*) AS message_count
@@ -504,13 +512,7 @@ def save_turn(self, session_id: str, turn_id: str, messages: tuple[Message, ...]
 
 ### 4.4 两个请求同时写，谁能成功？
 
-SQLite 只给每轮的用户提问建立唯一索引。工具和回答可以重复使用同一个 `turn_id`。
-
-```sql
-CREATE UNIQUE INDEX IF NOT EXISTS unique_turn_question
-ON messages(session_id, turn_id)
-WHERE role = 'user' AND turn_id IS NOT NULL;
-```
+[建表脚本](../sql/schema.sql) 中的 `unique_turn_question` 只索引 `role = 'user' AND turn_id IS NOT NULL` 的记录。同一会话中，每轮只能有一条用户提问。工具和回答可以重复使用同一个 `turn_id`。
 
 假设 A、B 都基于前 2 条历史生成回答，A 先取得写锁。A 提交了位置 2 到 7 的 6 条消息。轮到 B 拿锁时，数据库下一条的位置已变成 8。
 
@@ -635,6 +637,7 @@ from agent_core.contracts import Answer
 from agent_core.engine import run
 from agent_core.session import SessionManager
 from agent_core.session.sqllite import SQLiteSessionStore
+from tests.sqlite_fixture import prepare_database
 
 
 # 先记住真实方法，方便打印日志时仍然执行真实写入和关闭操作。
@@ -667,6 +670,7 @@ def ask(sessions, fail):
 
 with TemporaryDirectory() as folder:
     db = Path(folder) / "demo.sqlite3"
+    prepare_database(db)  # 测试准备阶段先对临时库执行 sql/schema.sql
     config = SessionConfig(storage="sqlite", database=db, auto_save=True)
     sessions = SessionManager(config)
 

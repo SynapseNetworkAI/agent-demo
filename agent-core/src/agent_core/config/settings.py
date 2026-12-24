@@ -1,8 +1,11 @@
 """不可变的配置对象，避免运行过程中意外修改配置。"""
 
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Literal
+
+DEFAULT_CONTEXT_WINDOW = 10_000
 
 
 # frozen=True 禁止在配置对象创建后重新给字段赋值。
@@ -57,6 +60,13 @@ class ModelConfig:
     # 本地分词器文件的绝对路径。未配置时仍可正常请求模型。
     tokenizer_path: Path | None = None
 
+    # 本地使用的输入和输出总窗口。未配置时采用小窗口，便于在本地观察裁剪。
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+
+    def __post_init__(self) -> None:
+        if type(self.context_window) is not int or self.context_window <= self.max_tokens:
+            raise ValueError("model.context_window 必须是大于 max_tokens 的整数")
+
     @property
     def identity(self) -> str:
         """为摘要等派生数据提供稳定标识，避免不同供应商的同名模型共用记录。"""
@@ -79,23 +89,24 @@ class SessionConfig:
 
 @dataclass(frozen=True)
 class ContextConfig:
-    """上下文策略的配置。旧配置文件省略 [context] 时保持原有窗口和预算。"""
+    """策略配置只描述比例和摘要上限，具体 Token 数由选中的模型决定。"""
 
     strategy: Literal["sliding_window", "summary"] = "sliding_window"
-    token_budget: int = 1024
+    threshold_ratio: float = 0.8
+    retain_ratio: float = 0.2
     summary_cap: int = 192
-    summary_input_budget: int = 4096
 
     def __post_init__(self) -> None:
         # Literal 只供类型检查器使用，读取 TOML 时还要验证实际值。
         if self.strategy not in ("sliding_window", "summary"):
             raise ValueError("context.strategy 仅支持 sliding_window 或 summary")
-        for name in ("token_budget", "summary_cap", "summary_input_budget"):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"context.{name} 必须是正整数")
-        if self.strategy == "summary" and self.summary_cap >= self.token_budget:
-            raise ValueError("context.summary_cap 必须小于 context.token_budget，给当前问题留出空间")
+        # 拒绝布尔值、字符串、NaN 和无穷大。允许保留比例为 0。
+        if type(self.threshold_ratio) not in (float, int) or not 0 < self.threshold_ratio <= 1:
+            raise ValueError("context.threshold_ratio 必须在 (0, 1] 内")
+        if type(self.retain_ratio) not in (float, int) or not 0 <= self.retain_ratio < self.threshold_ratio:
+            raise ValueError("context.retain_ratio 必须非负且小于 threshold_ratio")
+        if type(self.summary_cap) is not int or self.summary_cap <= 0:
+            raise ValueError("context.summary_cap 必须是正整数")
 
 
 @dataclass(frozen=True)
@@ -106,3 +117,28 @@ class Settings:
     model: ModelConfig      # 模型工厂和适配器使用，例如 settings.model.provider
     session: SessionConfig  # 会话存储使用，例如 settings.session.database
     context: ContextConfig = ContextConfig()  # 上下文管理器使用
+
+    def __post_init__(self) -> None:
+        # 大输出预留可能让实际阈值低于按比例算出的值，最终还需校验一次。
+        if self.retain_tokens >= self.threshold_tokens:
+            raise ValueError("context.retain_ratio 过大或窗口不足，保留目标必须小于实际触发阈值")
+        if self.context.strategy == "summary" and self.context.summary_cap >= self.threshold_tokens:
+            raise ValueError("context.summary_cap 必须小于实际触发阈值")
+
+    # 配置对象不可变。同一份配置首次访问时计算，之后的策略初始化直接复用。
+    # __post_init__ 校验时已经读取前两项，摘要输入上限只在需要时计算。
+    @cached_property
+    def threshold_tokens(self) -> int:
+        """对话输入的触发阈值，包含消息和工具定义。输出上限只在这里考虑一次。"""
+        window = self.model.context_window
+        return min(int(window * self.context.threshold_ratio), window - self.model.max_tokens)
+
+    @cached_property
+    def retain_tokens(self) -> int:
+        """保留比例以总窗口为基数，按完整轮次切分后实际数量可能更少。"""
+        return int(self.model.context_window * self.context.retain_ratio)
+
+    @cached_property
+    def summary_input_budget(self) -> int:
+        """摘要是独立的无工具请求，只为它自己的输出留出空间。"""
+        return self.model.context_window - self.context.summary_cap

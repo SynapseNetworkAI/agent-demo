@@ -1,13 +1,13 @@
 # 手写 ContextCompressor · 只总结新移出窗口的完整问答
 
-[上一课 · 滑动窗口](context-manager.md) · [手算一遍](#trace) · [DeepSeek Harness 源码](#harness) · [分步手写](#practice) · [离线测试](#tests) · [接入引擎](#wire)
+[窗口与预算](context-manager.md#budget-flow) · [增量摘要流程图](#summary-flow) · [手算一遍](#trace) · [DeepSeek Harness 源码](#harness) · [分步手写](#practice) · [离线测试](#tests) · [接入引擎](#wire)
 
 你用 [SlidingWindow.split()](../src/agent_core/context/window.py) 已经拿到了 `older, recent`。现在要解决两个问题。
 
 1. 同一次提问里，刚执行完工具又要调用 `build()`。还能用上一次摘要吗？
 2. 关闭程序再打开同一个 SQLite 会话，新一轮又挤掉一些历史。怎样让模型只读旧摘要和这次新增的部分？
 
-**保存一份摘要和它覆盖到的位置。每次只对还没被覆盖的历史做窗口选择。** 一旦放得下，直接复用。确实需要继续压缩时，让摘要模型把旧摘要和新移出的完整轮次合成一份新摘要。
+**保存一份摘要和它覆盖到的位置。每次只对还没被覆盖的历史做窗口选择。** 当前可见消息和工具定义合计低于触发阈值时，直接复用已有摘要。确实需要继续压缩时，让摘要模型把旧摘要和新移出的完整轮次合成一份新摘要。
 
 先记住这三个对象各自回答的问题。
 
@@ -17,7 +17,7 @@
 | `ContextManager` 和 `SlidingWindow` | 这次还放得下吗？如果放不下，新移出的完整问答有哪些？ |
 | `ContextCompressor` | 如何把旧摘要和这批问答合成一份更短的文本？ |
 
-[统一摘要器](../src/agent_core/context/summary/compressor.py) 已经实现，可以直接用第 5 节的模拟模型验证。第 3、4 节的 [SummaryStore](../src/agent_core/session/summary_store.py) 和 [SummaryStrategy](../src/agent_core/context/summary/strategy.py) 保留为手写练习。引擎仍通过 `ContextManager` 选择策略。
+[统一摘要器](../src/agent_core/context/summary/compressor.py) 和 [SummaryStore](../src/agent_core/session/summary_store.py) 已实现。项目默认运行滑动窗口。[SummaryStrategy.build()](../src/agent_core/context/summary/strategy.py) 留给你手写，完成后再[切换到摘要模式](#wire)。先看第 1.2 节的设计图。第 1.3 节和 A～E 是独立的固定预算实验。
 
 <a id="trace"></a>
 
@@ -42,9 +42,67 @@
 - t4 查询工具并完成后占位置 9～12。t5 从 13 开始。如果 t3、t4 都需要移出，第二次摘要输入就是 `S1 + history[7:13]`，新位置为 `7 + 6 = 13`。
 - 每次只有一份生效摘要。新摘要 S2 已经吸收了 S1 的有效事实，请求里只放 S2。摘要不会写进 `session.append()`，因此也不会改变原始下标。
 
-### 1.2 跟踪五次 build()
+<a id="summary-flow"></a>
 
-为了能手算，第 6 节让每条消息固定占 10 个练习单位。总预算 90，给摘要消息预留 20，超过预算后把目标降到 90 的 80% 即 72。正常请求最多可用 90，压缩时多留一点空间，下一条工具结果更容易放下。真实运行时使用真实计量器并对组合后的消息重新计量。
+### 1.2 增量摘要与 Agent 循环（手写目标）
+
+沿用[预算流程图](context-manager.md#budget-flow)的 DeepSeek 示例。每次任务开始时，`ContextManager.open()` 准备好固定参数。每次决策前只调用 `manager.build(session)`。可选的 `memories` 参数留给后续记忆练习。当前轮包含本次用户提问和本轮已有的全部工具请求、结果。
+
+| 在策略中可读取的值 | 示例 | 什么时候用 |
+| --- | ---: | --- |
+| `self.threshold_tokens` | 8,000 | 对话输入达到阈值时开始处理，最终输入可等于阈值 |
+| `self.tool_tokens` | 63 | 对话请求的工具定义估值，任务开始时计量一次 |
+| `self.retain_tokens` | 2,000 | 触发后保留的近期完整问答原文目标 |
+| `self.summary_cap` | 192 | 独立摘要请求的固定输出上限，调整触发比例时保持不变 |
+| `self.compressor.input_budget` | 9,808 | 摘要请求输入上限，包含指令、旧摘要和新增材料 |
+
+图中蓝色节点分别是摘要请求和对话请求。项目已完成预算初始化，下面的选择、合并和保存流程留给你在 [SummaryStrategy.build()](../src/agent_core/context/summary/strategy.py) 中手写。
+
+```mermaid
+flowchart TD
+    P["初始化一次<br/>阈值、保留目标、工具开销<br/>固定摘要上限"] --> A["创建 turn_id<br/>追加提问到 Session"]
+    A --> B["build(session)<br/>读取快照，核对检查点"]
+    B --> D["system + 已有摘要<br/>+ 未覆盖问答 + 当前轮"]
+    D --> E{"可见消息 + 63<br/>≥ 8,000？"}
+    E -->|否，直接复用| M["model.decide<br/>请求对话模型"]
+    E -->|是| F["SlidingWindow.split<br/>按整轮切分未覆盖的问答"]
+    F -->|有新增 older| H["ContextCompressor.summarize<br/>合并旧摘要与新增 older"]
+    F -->|没有新增 older| X{"总输入仍在<br/>阈值内？"}
+    X -->|否| Z["停止请求，保留原检查点"]
+    X -->|是| M
+    H -->|成功| I["system + 新摘要<br/>+ recent 原文 + 当前轮"]
+    I --> J{"摘要有效且<br/>消息 + 63 ≤ 8,000？"}
+    J -->|是| K["SummaryStore.save<br/>核对版本并保存新检查点"]
+    J -->|否| Z
+    K -->|保存成功| M
+    K -->|冲突| Y["停止写入，重新读取版本"]
+    M -->|Call| T["记录请求，执行工具<br/>用同一 call_id 追加结果"]
+    T -->|同一 turn_id| B
+    M -->|Answer| R["追加最终回答，结束本轮"]
+    classDef model fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef failure fill:#fff1e6,stroke:#c2410c,color:#7c2d12
+    class M,H model
+    class Z,Y failure
+```
+
+- **第一次构建**时没有旧摘要，直接计量完整快照。已有检查点时，核对 `stop` 边界和原文指纹，再跳过它覆盖的原文。位置或指纹失效时先停止复用，避免跳过未总结的消息。
+- **达到阈值**时，`recent` 的保留目标为 2,000 Token，只包含近期已完成的整轮问答。系统指令和当前轮始终保留。两者连同工具定义已超过阈值时，停止请求。没有新增 `older` 时无需调用摘要模型。
+- **两次模型请求分开计量**。[摘要请求](#summary-request)只接收摘要指令、旧摘要和新增 `older`，输入最多 9,808，输出上限 `summary_cap = 192`。回到对话请求，带背景标签的新摘要按实际用量和 `recent`、系统指令、当前轮一起复测，再加上工具估值 63，与 8,000 比较。
+- **保存之前**检查摘要是否完整、是否缩短材料。摘要失败或合并后仍超预算时保留原检查点。若缩小 `recent` 重试，新增移出的整轮也要纳入摘要。并发写入冲突时重新读取最新版本，避免重复执行工具。
+
+用同一轮工具调用做一次手算。这里的消息数值为示例估值。
+
+| 时机 | 对话输入 | 行为 |
+| --- | --- | --- |
+| 用户刚提问 | 7,900 + 63 = 7,963 | 直接调用 `decide()`，得到 `Call` |
+| 追加工具请求和结果后 | 8,100 + 63 = 8,163 | 达到阈值，选择需要压缩的旧问答 |
+| 新摘要和保留原文组装后 | 2,450 + 63 = 2,513 | 校验通过并保存检查点，再次调用 `decide()` |
+
+如果第二次返回 `Answer`，本轮共有 **2 次对话决策、1 次摘要请求**。下一轮先复用这份摘要，计量时跳过它覆盖的原文。
+
+### 1.3 固定预算实验，跟踪五次 build()
+
+为了能手算，第 6 节让每条消息固定占 10 个练习单位。实验中恰好等于 90 时可以直接返回，超过 90 后才把目标降到 72，给摘要消息预留 20。这里的 72 仅用于复现实验。第 1.2 节的配置方案已经用过一次 `threshold_ratio`，无需再乘 80%。
 
 | 请求前的状态 | 计量对象 | 操作 | 返回给对话模型 | 摘要调用累计 |
 | --- | --- | --- | --- | --- |
@@ -55,26 +113,6 @@
 | t5 追加工具请求与结果 | 当前可见 110 | 可保留旧原文约 72 − 40 − 20 = 12。合并 S1、t3、t4 | system、S2、t5 的三条消息，共 50 | 2 |
 
 这五次调用里，`build()` 负责选择上下文，`summarize()` 只运行两次。正常回答和摘要是两种模型请求，应该分别记录次数和用量。
-
-```mermaid
-flowchart TD
-    A["build 读取 session.snapshot() 和摘要记录"] --> B["分出 system、已完成问答、当前轮"]
-    B --> C["检查 stop 边界和已覆盖原文"]
-    C --> D["候选输入 = system + 旧摘要 + history 从 stop 到末尾"]
-    D --> E{"候选输入在消息预算内？"}
-    E -->|是| F["直接返回，不请求摘要模型"]
-    E -->|否| G{"系统与当前轮能放下？"}
-    G -->|否| H["明确报错，保留旧摘要和原文"]
-    G -->|是| I["仅对 stop 到当前轮起点之间的问答调用 split"]
-    I --> J{"有新移出的完整问答？"}
-    J -->|否| H
-    J -->|是| K["一次辅助请求合并旧摘要和新增 older"]
-    K --> L{"结果完整、变短且最终请求装得下？"}
-    L -->|否| H
-    L -->|是| M["核对来源和版本，原子保存新摘要与 stop"]
-    M -->|并发冲突| N["重新打开会话，读取胜出版本"]
-    M -->|成功| O["返回 system + 新摘要 + recent + 当前轮"]
-```
 
 <a id="harness"></a>
 
@@ -135,22 +173,20 @@ sequenceDiagram
 
 按 [config.ts 的计算逻辑](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/src/config.ts#L145-L210)，令 W 为上下文窗口、O 为预留输出、B 为额外余量。该版本 [默认配置](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/compaction/compaction-basic/README.zh.md#L64-L80) 下，压力阈值是 `floor(min(W × 0.8, W − O − B))`，B 默认 65,536。近期原文保留目标是 `floor((W − O) × 0.16)`，摘要模型另有输出上限。保留目标与压缩触发条件是两个独立的判断。
 
-[配置文件](../config/application.toml) 默认用 1,024 作为练习用的**消息预算**。直接套用上面的 B 会得到无效值。本文用 `token_budget` 限制最终消息，`summary_cap` 限制包装后的摘要，用 `80%` 作为本地压缩后的软目标。这里的 80% 用在压缩之后，Harness 的默认 80% 用在触发之前。工具定义、对话输出预留和估算误差应由上游从模型容量中另行扣除。
-
-**摘要复用和前缀缓存是两个机制。** 摘要复用让后续请求少带原文，压力较低时也无需发起辅助调用。服务端前缀缓存只能帮助复用相同的输入前缀，无法代替持久化摘要，也无法保证缓存命中。
-
+[项目配置](../config/application.toml) 用总窗口计算触发阈值和保留目标，未额外设置固定安全余量。下文独立实验中的 80% 是旧版实验参数，仅供对照，切勿在实际配置的阈值上再次乘 80%。实际配置和计算示例见[上下文预算](context-manager.md#wire)。
 
 <a id="practice"></a>
 
 ## 3. 第一步，记录摘要覆盖到哪里
 
-可以直接在下面的文件中手写。先看注释，按 A～E 的顺序补齐方法体。具体类里的 `NotImplementedError` 标记待完成的位置，协议里的 `...` 保留即可。现有引擎继续使用原来的 `ContextManager`。
+独立实验和项目使用不同的预算接口。当前项目已提供存储、计量器、窗口和摘要器。下面的文件表便于定位各模块。
 
 | 步骤 | 练习内容 | 项目文件 |
 | --- | --- | --- |
 | A | 认识 `History` 和 `Message` | [contracts.py](../src/agent_core/contracts.py) |
 | A、B | `Checkpoint`、`SummaryConflict`、`fingerprint` 与 `SummaryStore` | [session/summary_store.py](../src/agent_core/session/summary_store.py) |
-| A、C | `background`、`boundaries` 与 `SummaryStrategy` | [context/summary/strategy.py](../src/agent_core/context/summary/strategy.py) |
+| A、C | `boundaries` 与 `SlidingWindow.split` | [context/window.py](../src/agent_core/context/window.py) |
+| A、C | `background` 与 `SummaryStrategy` | [context/summary/strategy.py](../src/agent_core/context/summary/strategy.py) |
 | D | 用同一份摘要逻辑调用模型的 `generate_text()` | [ContextCompressor](../src/agent_core/context/summary/compressor.py) · [Model 协议](../src/agent_core/contracts.py) |
 | E | `DemoMeter`、`RecordingCompressor`、`tool_pair`、`check_lab` 和 `check_adapter` | [tests/context_compressor_lab.py](../tests/context_compressor_lab.py) |
 
@@ -247,6 +283,8 @@ def boundaries(history: History) -> tuple[int, int]:
 
 ### B · 用 SQLite 保存一份可恢复的摘要
 
+会话、消息、摘要和索引都由 [sql/schema.sql](../sql/schema.sql) 离线创建。正式使用前按 [SessionManager 教程](python-session-manager.md#turn-id) 初始化数据库。`SummaryStore` 接收已准备好的连接，构造方法只保存参数。
+
 按 `(session_id, policy)` 隔离记录。`policy` 是你定义的策略版本，例如 `deepseek-flash:summary-v1`。更换不兼容的提示词、数据范围、摘要格式或模型时使用新版本。若有多个用户或工作区，还需把其身份纳入隔离范围。
 
 ```python
@@ -257,18 +295,6 @@ class SummaryStore:
         self.db = db
         self.policy = policy
         self.check_saved = check_saved
-        with db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS context_summaries (
-                    session_id TEXT NOT NULL,
-                    policy TEXT NOT NULL,
-                    stop INTEGER NOT NULL CHECK (stop > 0),
-                    summary TEXT NOT NULL,
-                    digest TEXT NOT NULL,
-                    version INTEGER NOT NULL CHECK (version > 0),
-                    PRIMARY KEY (session_id, policy)
-                )
-            """)
 
     def load(self, sid: str) -> Checkpoint | None:
         row = self.db.execute("""
@@ -327,6 +353,11 @@ class SummaryStore:
 
 ### C · 处理缓存命中、增量合并和失败
 
+项目练习请对照[第 1.2 节流程图](#summary-flow)自行完成。下面折叠的是固定预算实验，配合第 6 节的测试使用。
+
+<details>
+<summary>展开独立实验 C（固定预算 90）</summary>
+
 先写下面三行关系，再看实现。`stop` 和 `current_start` 都属于原始快照，`delta` 是对局部切片执行 `split()` 后返回的 `older`。
 
 ```text
@@ -336,9 +367,9 @@ new_stop = stop + len(delta)
 ```
 
 ```python
-class SummaryStrategy:
+class SummaryExercise:
     def __init__(self, meter: TokenMeter, compressor: ContextCompressor,
-                 store: SummaryStore, *, summary_cap: int):
+                 store: SummaryStore, *, message_limit: int, summary_cap: int):
         self.meter = meter
         self.window = SlidingWindow(meter)  # 组合复用窗口切分
         if summary_cap <= 0:
@@ -346,11 +377,11 @@ class SummaryStrategy:
         self.compressor = compressor
         self.store = store
         self.summary_cap = summary_cap
-
-    def build(self, session: Session, *, token_budget: int,
-              memories: tuple[str, ...] = ()) -> History:
-        if token_budget <= 0:
+        if message_limit <= 0:
             raise ValueError("消息预算必须大于零")
+        self.message_limit = message_limit
+
+    def build(self, session: Session, *, memories: tuple[str, ...] = ()) -> History:
         if memories:
             raise NotImplementedError("本练习暂未给长期记忆分配预算")
 
@@ -375,19 +406,19 @@ class SummaryStrategy:
         # 3. 最重要的快速路径。即使 SQLite 中有很多旧记录，
         #    这里只计算实际可见的消息。刚好等于预算时直接返回。
         visible = system + previous + pending + current
-        if self.meter.count(visible) <= token_budget:
+        if self.meter.count(visible) <= self.message_limit:
             return visible
 
         # 4. 当前轮包括用户问题和本轮所有工具对，永远不交给摘要模型。
         required = self.meter.count(system + current)
-        if required > token_budget:
+        if required > self.message_limit:
             raise ValueError("系统消息和当前轮已超预算，请处理长输入或工具结果")
         if not pending:
             raise ValueError("没有更多已完成轮次可以压缩，请调整预算")
 
         # 5. 按软目标为近期原文分配空间。各段计量只能用于规划。
         #    分开计算再相加可能和整组分词不同，第 7 步会重新核对。
-        target = token_budget * 4 // 5
+        target = self.message_limit * 4 // 5
         keep = max(0, target - required - self.summary_cap)
         delta, recent = self.window.split(pending, retain_tokens=keep)
         if not delta:
@@ -407,7 +438,7 @@ class SummaryStrategy:
 
         # 7. 把最新摘要、近期原文和当前轮一起计量。通过所有检查才保存。
         result = system + summary + recent + current
-        if self.meter.count(result) > token_budget:
+        if self.meter.count(result) > self.message_limit:
             raise ValueError("合并后仍超预算，请调小摘要或近期原文预算")
         self.store.save(sid, old, h[:new_stop], text)
         return result
@@ -418,11 +449,15 @@ class SummaryStrategy:
 为什么还要检查 `size >= meter.count(material)`？如果两个简短问题原本只占 50 Token，模型写了 150 Token 的总结，即使没超摘要上限，这次“压缩”也会让输入变长。这里采用失败就停止的教学策略。真实服务可以在不移动 `stop` 的前提下改用更短的指令有限重试，或显式退回普通窗口并提示丢失了部分背景。
 
 
+</details>
+
+<a id="summary-request"></a>
+
 ## 5. 第三步，单独发起一次摘要请求
 
 ### D · 复用同一个 ContextCompressor
 
-[ContextCompressor](../src/agent_core/context/summary/compressor.py) 接收由工厂创建的 `model` 实例。对话和摘要共用这一个实例和计量器。对话走 `decide()`，摘要走 [Model.generate_text()](../src/agent_core/contracts.py)。两个入口有各自的工具权限和输出预算。
+[ContextCompressor](../src/agent_core/context/summary/compressor.py) 接收由工厂创建的 `model` 实例。对话和摘要共用这一个实例和计量器。对话走 `decide()`，摘要走 [Model.generate_text()](../src/agent_core/contracts.py)。下图展开[第 1.2 节](#summary-flow)中的一次 `summarize()`，使用相同的 DeepSeek 示例预算。
 
 ```mermaid
 sequenceDiagram
@@ -430,16 +465,22 @@ sequenceDiagram
     participant C as ContextCompressor
     participant T as model.meter
     participant M as Model 适配器
-    S->>C: summarize(旧摘要 + 新移出的完整问答, max_tokens)
+    S->>C: summarize(旧摘要 + 新增 older)
     C->>C: 构造 system 指令和 user 数据
     C->>T: count(完整摘要请求)
-    alt 超过 input_budget
-        C-->>S: 报错，保留原检查点
+    alt 输入超过 9,808 Token
+        C-->>S: 报错，不调用模型，不更新检查点
     else 预算充足
-        C->>M: generate_text(messages, max_tokens)
-        M-->>C: 完整正文或异常
-        C-->>S: 返回临时 Message 或抛出异常
-        S->>S: 成功后复测总预算，再保存检查点
+        C->>M: generate_text，禁用工具，输出上限 192
+        alt 生成失败、截断或正文为空
+            M-->>C: 生成失败或无有效正文
+            C-->>S: 报错，保留原检查点
+        else 生成成功
+            M-->>C: 完整正文
+            C-->>S: 临时 Message
+            S->>S: 包装摘要，复测消息 + 63 ≤ 8,000
+            Note over S: 验证通过后才尝试保存检查点
+        end
     end
 ```
 
@@ -554,14 +595,15 @@ def check_lab(path: Path) -> None:
 
     with closing(sqlite3.connect(path)) as db:
         cache = SummaryStore(db, "lab-v1")
-        manager = SummaryStrategy(meter, writer, cache, summary_cap=20)
-        assert manager.build(source, token_budget=100) == original
+        manager = SummaryExercise(meter, writer, cache, message_limit=90, summary_cap=20)
+        wide = SummaryExercise(meter, writer, cache, message_limit=100, summary_cap=20)
+        assert wide.build(source) == original
         assert not writer.calls   # 没超预算时，连第一次摘要也不需要
-        first = manager.build(source, token_budget=90)
+        first = manager.build(source)
         assert writer.calls == [original[1:7]]
         assert first == original[:1] + (background("S1"),) + original[7:]
         assert source.snapshot() == original
-        assert manager.build(source, token_budget=90) == first
+        assert manager.build(source) == first
         old = cache.load(sid)
         assert old and old.stop == 7 and old.version == 1
         assert len(writer.calls) == 1
@@ -575,11 +617,11 @@ def check_lab(path: Path) -> None:
 
     with closing(sqlite3.connect(path)) as db:
         cache = SummaryStore(db, "lab-v1")
-        manager = SummaryStrategy(meter, writer, cache, summary_cap=20)
-        assert manager.build(session, token_budget=90) == first
+        manager = SummaryExercise(meter, writer, cache, message_limit=90, summary_cap=20)
+        assert manager.build(session) == first
         for item in tool_pair("t4"):
             session.append(item)
-        assert manager.build(session, token_budget=90)[-2:] == tool_pair("t4")
+        assert manager.build(session)[-2:] == tool_pair("t4")
         assert len(writer.calls) == 1
         print("恢复会话与 t4 工具回传通过，调用次数=1")
 
@@ -589,7 +631,7 @@ def check_lab(path: Path) -> None:
             messages.save_turn(sid, "t4", session.turn_messages("t4"),
                                expected_position=9)
         session.append(Message("user", "问题 t5", turn_id="t5"))
-        assert meter.count(manager.build(session, token_budget=90)) == 90
+        assert meter.count(manager.build(session)) == 90
         assert len(writer.calls) == 1
         for item in tool_pair("t5"):
             session.append(item)
@@ -597,16 +639,16 @@ def check_lab(path: Path) -> None:
         # 第二次压缩先模拟失败。失败的调用不应该修改摘要记录。
         bad = Mock()
         bad.summarize.side_effect = TimeoutError("模拟摘要超时")
-        broken = SummaryStrategy(meter, bad, cache, summary_cap=20)
+        broken = SummaryExercise(meter, bad, cache, message_limit=90, summary_cap=20)
         try:
-            broken.build(session, token_budget=90)
+            broken.build(session)
         except TimeoutError:
             assert cache.load(sid) == old
         else:
             raise AssertionError("应向上报告超时")
 
         # 再用正常摘要器。第二次只收到 S1、t3、t4。
-        result = manager.build(session, token_budget=90)
+        result = manager.build(session)
         h = session.snapshot()
         assert writer.calls[1] == (background("S1"),) + h[7:13]
         assert result == h[:1] + (background("S2"),) + h[13:]
@@ -627,7 +669,8 @@ def check_lab(path: Path) -> None:
 
         # 当前轮和系统共四条，至少需要 40。再压缩旧历史也救不了它。
         try:
-            manager.build(session, token_budget=39)
+            tiny = SummaryExercise(meter, writer, cache, message_limit=39, summary_cap=20)
+            tiny.build(session)
         except ValueError as exc:
             assert "当前轮" in str(exc) and len(writer.calls) == 2
         else:
@@ -636,8 +679,12 @@ def check_lab(path: Path) -> None:
 
 
 if __name__ == "__main__":
+    from tests.sqlite_fixture import prepare_database
+
     with TemporaryDirectory() as tmp:
-        check_lab(Path(tmp) / "lab.sqlite3")
+        path = Path(tmp) / "lab.sqlite3"
+        prepare_database(path)  # 仅准备实验数据库，复用正式的 sql/schema.sql
+        check_lab(path)
     check_adapter()
 ```
 
@@ -667,31 +714,31 @@ uv run --locked python -m unittest discover -s tests -v
 
 ### F · 使用已接好的策略选择入口
 
-[引擎](../src/agent_core/engine.py) 只依赖 [ContextManager](../src/agent_core/context/manager.py)。请在项目的 [SummaryStrategy](../src/agent_core/context/summary/strategy.py) 中保留现有构造方法和 `open()`。把 A～C 中的练习方法分别补到第 3 节列出的模块，再切换配置。独立的 `compressor_lab.py` 仅用于离线练习，引擎不会导入它。
+[引擎](../src/agent_core/engine.py) 只依赖 [ContextManager](../src/agent_core/context/manager.py)。请在项目的 [SummaryStrategy](../src/agent_core/context/summary/strategy.py) 中保留现有构造方法和 `open()`。完成自己的 `build()` 后再切换配置。独立的 `compressor_lab.py` 仅用于离线练习，引擎不会导入它。
 
 ```toml
 [context]
 strategy = "summary"
-token_budget = 1024
+threshold_ratio = 0.8
+retain_ratio = 0.2
 summary_cap = 192
-summary_input_budget = 4096
 ```
 
-把 [application.toml](../config/application.toml) 中现有的 `strategy` 改为 `"summary"` 即可，无需再定义第二个配置表。切回 `"sliding_window"` 就能继续运行现有窗口。摘要存储和增量选取逻辑目前保留为练习占位，未完成时选择摘要会收到明确异常。
+把 [application.toml](../config/application.toml) 中现有的 `strategy` 改为 `"summary"` 即可，无需再定义第二个配置表。切回 `"sliding_window"` 就能继续运行现有窗口。摘要存储已实现，增量选取逻辑保留给你手写。
 
-启动时，[模型工厂](../src/agent_core/models/factory.py) 按 `model.provider` 选择适配器。[ContextManager.open()](../src/agent_core/context/manager.py) 仅在摘要模式下创建 `ContextCompressor(model, input_budget=settings.context.summary_input_budget)`。创建对象时不会发出请求。
+启动时，[模型工厂](../src/agent_core/models/factory.py) 按 `model.provider` 选择适配器。[ContextManager.open()](../src/agent_core/context/manager.py) 仅在摘要模式下创建 `ContextCompressor(model, input_budget=settings.summary_input_budget, summary_cap=settings.context.summary_cap)`。创建对象时不会发出请求。
 
 [DeepSeekModel](../src/agent_core/models/deepseek.py) 的 `decide()` 和 `generate_text()` 复用 `_request()`。前者依照配置声明工具，后者只返回完整文本。[OpenAIModel](../src/agent_core/models/openai_adapter.py) 已提供同样的接口，实际 SDK 请求留作手写练习。
 
-`SummaryStrategy.open(compressor, settings)` 按会话配置创建摘要存储。模型标识与策略版本共同区分检查点。仅当 SQLite 开启自动保存时使用同一个数据库文件，其余情况使用临时内存连接。无论任务正常返回还是抛出异常，退出后都会关闭摘要连接。
+`SummaryStrategy.open(compressor, settings, tool_tokens=tool_tokens)` 按会话配置选择摘要存储。模型标识与策略版本共同区分检查点。SQLite 开启自动保存时，摘要与原文共用已初始化的数据库文件，各自持有连接，退出后关闭。内存会话或关闭自动保存时，`MemorySummaryStore` 在本次任务的字典中保留摘要，无需创建临时表。
 
-每次普通模型请求之前，`ContextManager.build()` 将本次输入交给选中的策略。摘要策略复用 `SlidingWindow.split()` 切分已完成问答。实际接入摘要模型会产生额外请求，`max_steps` 只统计正常的模型决策。请单独考虑摘要调用的时间和费用，先运行离线测试。
+每次普通模型请求之前，`ContextManager.build()` 将本次输入交给选中的策略。完成[增量摘要流程](#summary-flow)后，摘要策略会复用 `SlidingWindow.split()` 切分尚未覆盖的已完成问答。实际接入摘要模型会产生额外请求，`max_steps` 只统计正常的模型决策。请单独考虑摘要调用的时间和费用，先运行离线测试。
 
 ### 接入后如何观察
 
 先看下列四个值，避免直接打印用户原文、工具结果或密钥。可以在 C 块的对应位置设置断点，不依赖某次模型恰好生成相同的句子。
 
-| 断点 | 看哪个值 | 第 1 节最后一次请求的预期 |
+| 断点 | 看哪个值 | 第 1.3 节固定预算实验最后一次请求的预期 |
 | --- | --- | --- |
 | 读取检查点后 | `old.stop` 和 `old.version` | 7 和 1 |
 | 切分完成后 | `[m.turn_id for m in delta]` | t3 两条、t4 四条 |
@@ -714,7 +761,7 @@ ORDER BY s.session_id, s.policy;
 | 工作 | 这版做法 | 还能怎样优化 |
 | --- | --- | --- |
 | 反复向模型发送全部旧原文 | 主请求只用一份有效摘要和未覆盖的消息 | 对实际的 `usage.prompt_tokens` 做前后对照，另统计摘要输入和输出成本 |
-| 摘要模型调用次数 | 可见上下文能放下时零次。只有确需压缩时才调用 | 增大压缩后留给未来消息的余量，观察每十次决策触发了几次摘要 |
+| 摘要模型调用次数 | 可见消息与工具定义合计低于阈值时直接复用。达到阈值且有新增 `older` 时才需要生成摘要 | 增大压缩后留给未来消息的余量，观察每十次决策触发了几次摘要 |
 | 扫描原始历史 | 本版仍读完整快照，检查轮次并计算前缀指纹，耗时随历史增长 | 在追加写的数据库中维护不可变会话版本或分段校验值，再用 `snapshot(stop)` 取尾部。先明确系统头和当前轮位置 |
 | 可见窗口分词 | 正常路径计量一次，超限后 `SlidingWindow.split()` 会反复计量不同长度的后缀 | 先按轮缓存近似成本来找候选切点，再对最终请求计量。单轮估值直接相加可能有误差 |
 | 两个进程同时压缩 | 短事务阻止过期写入，保留胜出的版本 | 两个辅助请求仍可能都产生费用。需要限制重复调用时，可按会话和策略串行调度，或使用有过期时间的任务租约 |
@@ -729,9 +776,9 @@ ORDER BY s.session_id, s.policy;
 
 ### 最后一个练习
 
-把 t4 的工具结果从短文本改成长文本，换成 [create_token_meter()](../src/agent_core/context/token_meter/factory.py) 重新测量。第 1 节的固定数值此时不再适用。分别记录压缩前后主请求的本地估计、辅助请求的实际用量和摘要调用次数。检查以下四条约束。
+把 t4 的工具结果从短文本改成长文本，换成 [create_token_meter()](../src/agent_core/context/token_meter/factory.py) 重新测量。第 1.3 节的固定数值此时不再适用。分别记录压缩前后主请求的本地估计、辅助请求的实际用量和摘要调用次数。检查以下四条约束。
 
-- 每次成功返回的请求都满足 `meter.count(request_history) <= token_budget`。
+- 每次成功返回的请求都满足 `meter.count(request_history) + tool_tokens <= threshold_tokens`。
 - 系统消息和当前轮完整，历史工具请求与结果成对，旧摘要始终最多一份。
 - 同一前缀在相同策略下重复构建时，摘要位置保持不变，辅助模型调用次数不增加。
 - 增量摘要失败时，原始消息、上次有效摘要和位置都保留。真实摘要的事实准确性要另外核对，离线结构测试无法替代这一项。

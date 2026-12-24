@@ -29,6 +29,13 @@ class DeepSeekModel(Model):
         self.client = OpenAI(api_key=api_key, base_url=self.config.base_url,
                              timeout=self.config.timeout, max_retries=self.config.max_retries)
 
+    def request_tools(self) -> list[dict[str, object]]:
+        """工具计量与实际发送使用相同的定义，包含配置启用的服务端搜索。"""
+        tools = [dict(schema) for schema in self.registry.schemas()]
+        if self.config.web_search:
+            tools.insert(0, {"type": "deepseek_web_search"})
+        return tools
+
     def _request(self, history: History, *, max_tokens: int, text_only: bool) -> Choice:
         """对话和纯文本生成共用同一个客户端。调用方分别处理返回的候选消息。"""
         if not history:
@@ -39,17 +46,13 @@ class DeepSeekModel(Model):
         messages = to_chat_messages(history)
 
         # 纯文本请求忽略对话中的工具、联网和思考开关，不修改共享配置或工具注册表。
-        tools = [] if text_only else list(self.registry.schemas())
-        if not text_only and self.config.web_search:
-            tools.insert(0, {"type": "deepseek_web_search"})
+        tools = [] if text_only else self.request_tools()
         thinking = not text_only and self.config.thinking
 
-        # 摘要器已检查过自己的完整输入预算。这里只额外统计普通对话的消息和工具。
+        # 固定工具开销已在 ContextManager.open 时统计。本处只展示实际发送的消息估值。
         if not text_only and self.meter is not None:
             message_tokens = self.meter.count_payload(messages)
-            tool_tokens = self.meter.count_payload(tools)
-            print(f"输入 Token 估算  消息={message_tokens}  工具={tool_tokens}  "
-                  f"合计={message_tokens + tool_tokens}")
+            print(f"对话消息 Token 估算（不含工具定义）={message_tokens}")
 
         response = self.client.chat.completions.create(
             model=self.config.model,

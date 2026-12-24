@@ -22,6 +22,11 @@ from agent_core.session import SessionManager
 from agent_core.session.sqllite import SQLiteSessionStore
 from agent_core.tools.bootstrap import create_default_registry
 
+if __package__:  # python -m unittest tests.test_...
+    from .sqlite_fixture import prepare_database
+else:  # unittest discover -s tests
+    from sqlite_fixture import prepare_database
+
 
 class ApplicationConfigTests(unittest.TestCase):
     def setUp(self):
@@ -135,6 +140,7 @@ auto_save = {save}
 
     @patch("tiktoken.encoding_for_model")
     def test_openai_counts_context_before_calling_decide_stub(self, encoding):
+        prepare_database(self.db)
         # 即使模型请求还未实现，进入 decide 前也应该按同一套流程检查预算。
         encoding.return_value.encode_ordinary.return_value = [1, 2]
         self.write_config(provider='"openai"')
@@ -147,7 +153,9 @@ auto_save = {save}
         encoding.assert_called_once_with("example")
         self.sdk.assert_not_called()
 
-    def test_providers_share_one_compressor_class_and_reuse_their_own_meter(self):
+    @patch("tiktoken.encoding_for_model")
+    def test_providers_share_one_compressor_class_and_reuse_their_own_meter(self, encoding):
+        encoding.return_value.encode_ordinary.return_value = [1, 2]
         session = SessionManager.new("test")
         session.append(Message("user", "旧问题", turn_id="t1"))
         session.append(Message("assistant", "旧回答", turn_id="t1"))
@@ -159,26 +167,23 @@ auto_save = {save}
                                   tokenizer='tokenizer_path = "config/tokenizers/deepseek/tokenizer.json"')
                 settings = load_settings(self.path)
                 model = create_model(self.registry, settings.model)
-                # 让两个模型都按每条消息 1 Token 计量，不下载词表。
-                with patch.object(model.meter, "count", side_effect=len), \
+                # 模拟三条消息占 9000 Token，触发两个模型共用的滑动窗口。
+                with patch.object(model.meter, "count", side_effect=lambda h: len(h) * 3000), \
                      ContextManager.open(model, settings) as manager:
-                    self.assertEqual(manager.build(session, token_budget=2), original[-1:])
+                    self.assertEqual(manager.build(session), original[-1:])
 
-                # 切换策略后继续使用同一模型。只模拟尚待手写的存储和摘要算法。
-                settings = replace(settings, context=replace(
-                    settings.context, strategy="summary", summary_input_budget=700
-                ))
-                with patch("agent_core.session.summary_store.SummaryStore") as store, \
-                     patch.object(SummaryStrategy, "build", autospec=True, return_value=original) as build, \
+                # 切换策略后继续使用同一模型。只模拟留给用户手写的 build。
+                settings = replace(settings, context=replace(settings.context, strategy="summary"))
+                with patch.object(SummaryStrategy, "build", autospec=True, return_value=original) as build, \
                      ContextManager.open(model, settings) as manager:
-                    self.assertEqual(manager.build(session, token_budget=500), original)
+                    self.assertEqual(manager.build(session), original)
                 strategy = build.call_args.args[0]
                 self.assertIs(strategy.meter, model.meter)
                 self.assertIs(type(strategy.compressor), ContextCompressor)
                 self.assertIs(strategy.compressor.model, model)
                 self.assertIs(strategy.compressor.meter, model.meter)
-                self.assertEqual(strategy.compressor.input_budget, 700)
-                self.assertEqual(store.call_args.args[1], f"{provider}:{settings.model.model}:summary-v1")
+                self.assertEqual(strategy.compressor.input_budget, settings.summary_input_budget)
+                self.assertEqual(strategy.store.policy, f"{provider}:{settings.model.model}:summary-v1")
                 # 两个供应商只需提供相同的纯文本接口，摘要器无需识别 SDK。
                 with patch.object(model.meter, "count", return_value=700), \
                      patch.object(model, "generate_text", return_value="旧摘要") as generate:
@@ -191,6 +196,7 @@ auto_save = {save}
         self.assertEqual(session.snapshot(), original)
 
     def test_deepseek_settings_reach_request(self):
+        prepare_database(self.db)
         create = self.sdk.return_value.chat.completions.create
         create.return_value.usage = None
         choice = create.return_value.choices[0]
@@ -219,6 +225,7 @@ auto_save = {save}
 
     @patch("agent_core.models.factory.create_model")
     def test_resume_and_disable_save(self, factory):
+        prepare_database(self.db)
         factory.return_value.meter = None
         decide = factory.return_value.decide
         decide.return_value = Answer("你好", raw_message='{"role":"assistant","content":"你好"}')
@@ -245,6 +252,7 @@ auto_save = {save}
     @patch("agent_core.engine.uuid4", side_effect=["t1", "t2"])
     @patch("agent_core.models.factory.create_model")
     def test_failed_turn_keeps_previous_snapshot(self, factory, new_id):
+        prepare_database(self.db)
         factory.return_value.meter = None
         factory.return_value.decide.side_effect = [Answer("成功"), RuntimeError("失败")]
         run_from_config("第一问", config_path=self.path, session_id="abc")
@@ -262,6 +270,7 @@ auto_save = {save}
 
     @patch("agent_core.models.factory.create_model")
     def test_engine_limits(self, factory):
+        prepare_database(self.db)
         from agent_core.contracts import Call
         factory.return_value.meter = None
         self.write_config(steps=1)

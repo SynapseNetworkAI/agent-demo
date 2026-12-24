@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 from openai import omit
 from openai.types.chat import ChatCompletion
 
-from agent_core.config import DEFAULT_CONFIG, ModelConfig
+from agent_core.config import DEFAULT_CONFIG, AgentConfig, ModelConfig, SessionConfig, Settings
+from agent_core.context import ContextManager
 from agent_core.context.token_meter import create_token_meter
 from agent_core.contracts import Answer, Call, Message
 from agent_core.engine import run
@@ -85,13 +86,18 @@ class DeepSeekLoopTests(unittest.TestCase):
         session = InMemorySession()
         meter = model.meter
         assert meter is not None
-        with patch.object(meter, "count_payload", wraps=meter.count_payload) as measure:
-            run(PROMPT, model, self.tools, max_steps=2, session=session)
+        settings = Settings(AgentConfig(2, 10, 1), config, SessionConfig("memory", Path("unused"), False))
+        with patch.object(meter, "count_payload", wraps=meter.count_payload) as measure, \
+             ContextManager.open(model, settings) as manager:
+            run(PROMPT, model, self.tools, max_steps=2, session=session, context_manager=manager)
         select_meter.assert_called_once_with(config)
-        self.assertEqual(measure.call_count, 4)
-        for step, request in enumerate(self.create.call_args_list):
-            self.assertIs(measure.call_args_list[2 * step].args[0], request.kwargs["messages"])
-            self.assertIs(measure.call_args_list[2 * step + 1].args[0], request.kwargs["extra_body"]["tools"])
+        measured = [call.args[0] for call in measure.call_args_list]
+        # 两次请求的工具定义相同，初始化时只计量一次。消息随工具结果变化。
+        tools = measured[0]
+        self.assertEqual(measured.count(tools), 1)
+        for request in self.create.call_args_list:
+            self.assertIn(request.kwargs["messages"], measured)
+            self.assertEqual(tools, request.kwargs["extra_body"]["tools"])
 
         # 最后一条是最终回答。去掉它就能恢复第二次请求前的会话快照。
         second = self.create.call_args_list[1].kwargs["messages"]

@@ -1,6 +1,6 @@
 # 手写 Agent 核心引擎
 
-[仓库首页](../README.md) · [English](#english) · [上下文预算与滑动窗口](docs/context-manager.md)
+[仓库首页](../README.md) · [English](#english) · [预算与策略流程图](docs/context-manager.md#budget-flow) · [增量摘要流程图](docs/context-compressor.md#summary-flow)
 
 [动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
 
@@ -21,6 +21,10 @@
 uv sync --locked
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m agent_core.context.window
+
+# 默认 SQLite 模式首次运行前，或已有库需要补表时，离线执行一次
+mkdir -p data
+sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
 
 # 同一会话连续提问，真实请求将发送问题及相关历史，可能产生费用
 uv run python -m agent_core.engine --session-id study "我的名字叫 Cliff"
@@ -61,11 +65,15 @@ print(type(meter).__name__, meter.text_tokens("磁盘还剩多少"))
 
 ## 查看一次请求的上下文
 
-`model.provider` 决定采用哪个模型适配器，`context.strategy` 决定如何选取历史。两者通过 [Model 协议](src/agent_core/contracts.py) 协作。[ContextManager](src/agent_core/context/manager.py) 仅在摘要模式下创建 [ContextCompressor](src/agent_core/context/summary/compressor.py)，复用 `model.meter` 和 `model.generate_text()` 计量并生成纯文本摘要。引擎每次都先调用 `build()`，再调用同一模型的 `decide()`。摘要存储和增量选择仍需完成[手写练习](docs/context-compressor.md#practice)。详见[配置和调用流程图](docs/context-manager.md#wire)。
+`model.provider` 决定采用哪个模型适配器，`context.strategy` 决定如何选取历史。两者通过 [Model 协议](src/agent_core/contracts.py) 协作。[ContextManager](src/agent_core/context/manager.py) 仅在摘要模式下创建 [ContextCompressor](src/agent_core/context/summary/compressor.py)，复用 `model.meter` 和 `model.generate_text()` 计量并生成纯文本摘要。引擎每次都先调用 `build()`，再调用同一模型的 `decide()`。摘要存储已实现，`SummaryStrategy.build()` 留作手写练习。详见[配置和调用流程图](docs/context-manager.md#wire)。
 
-默认的 [SlidingWindow](src/agent_core/context/window.py) 使用计量器检查会话快照。超过预算时，它从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。模型没有计量器时，窗口返回完整快照，摘要模式会报错。
+默认的 [SlidingWindow](src/agent_core/context/window.py) 使用计量器检查会话快照。达到阈值时，它从最近一轮开始，按 `turn_id` 选取连续的完整问答。工具请求和对应的结果会一起保留或移出。模型没有计量器时，窗口返回完整快照，摘要模式会报错。
 
-在 `model.decide(request_history)` 前比较 `history.message_count` 和 `len(request_history)`，可以看到裁剪前后的消息条数。`context.token_budget` 默认将消息预算设为 1,024 Token，工具定义单独计量。`model.deepseek.max_tokens` 控制输出长度。若最新一轮自身就超过预算，窗口会返回空元组，DeepSeek 适配器会拒绝空历史。
+[预算流程图](docs/context-manager.md#budget-flow)区分任务初始化和每轮决策。默认教学窗口为 10,000，`threshold_ratio = 0.8`，`retain_ratio = 0.2`。对话输出预留 1,024，因此触发阈值为 8,000，近期整轮原文保留目标为 2,000。独立摘要请求固定预留 `summary_cap = 192`，输入上限为 9,808。调整触发比例只影响对话阈值。
+
+`ContextManager.open(model, settings)` 在任务开始时计量一次固定工具定义。引擎每次调用 `manager.build(session)`，再把结果交给 `model.decide()`。工具返回后重新计量可见消息。消息估值加上固定工具估值达到阈值，就按所选策略处理。调试时可比较 `history.message_count` 与 `len(request_history)`。
+
+旧接口迁移时，移除 `run()` 和 `build()` 中的 `token_budget` 实参，删除旧的 `context.token_budget` 和 `context.summary_input_budget` 配置。直接构造示例见[引擎接入](docs/context-manager.md#wire)。
 
 ## 按完整问答增量保存
 
@@ -90,7 +98,9 @@ with sessions.open("study") as session:
 
 在 SQLite 模式下，`with` 正常结束且开启 `auto_save` 才会写回。异常退出时跳过保存并关闭连接。内存模式每次打开都创建独立会话。只需要临时会话时，可直接调用 `SessionManager.new()`。
 
-默认使用新库 `data/sessions-v2.sqlite3`。旧库不迁移或回填。自定义配置的 `session.database` 也需要指向新文件或已包含 `turn_id` 列的数据库。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
+默认数据库为 `data/sessions-v2.sqlite3`。[sql/schema.sql](sql/schema.sql) 统一定义会话表 `sessions`、消息表 `messages`、摘要表 `context_summaries` 和唯一索引 `unique_turn_question`。即使使用滑动窗口，也要先初始化完整结构。启动时只检查已有数据库，缺文件、表或索引会提示离线初始化。
+
+脚本可以重复执行，保留已有数据。若修改了 `session.database`，把初始化命令中的路径换成对应文件。脚本不会补齐旧表缺失的字段，缺少 `turn_id` 的旧库请保留并另建新库。纯内存模式使用 `session.storage = "memory"`，无需初始化。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
 
 [跟着 SessionManager 学 Python](docs/python-session-manager.md) 用执行流程图和离线实验解释 `with`、`as`、`yield`、`@contextmanager` 和 `@staticmethod`，以及 `return run(...)` 如何触发会话保存。
 
@@ -125,6 +135,13 @@ uv run --locked python -m agent_core.context.window
 | `context` | `strategy` defaults to `sliding_window`. Switch to `summary` after completing the [summary exercise](docs/context-compressor.md). Both strategies use the same `ContextManager.build()` entry point. |
 | `session` | SQLite or in-memory storage. With SQLite, `auto_save = false` lets you read existing history without writing new turns. |
 
+Before the first SQLite run, initialize the database offline from `agent-core/`. The [schema](sql/schema.sql) creates all three tables and the unique index. Running it again preserves existing rows. Use the path configured in `session.database` if you changed the default. In-memory sessions skip this step.
+
+```sh
+mkdir -p data
+sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
+```
+
 Set `DEEPSEEK_API_KEY` locally for live requests. Keep the key out of the configuration file. Check `base_url` before running a custom configuration. The provider receives your prompt and selected history, and may charge for the request.
 
 ```sh
@@ -136,11 +153,15 @@ Use a fresh ID to start a new conversation. The CLI reuses a fixed demo ID when 
 
 ### Inspect the next request
 
+[Budget and strategy diagram](docs/context-manager.md#budget-flow) · [Incremental summary diagram](docs/context-compressor.md#summary-flow)
+
 The [token meter factory](src/agent_core/context/token_meter/factory.py) follows `model.provider`. DeepSeek uses the local tokenizer at `model.deepseek.tokenizer_path`. Omitting the path disables local counting and automatic windowing. The OpenAI meter uses `tiktoken` and may download its encoding on first use.
 
-Both adapters follow the [Model protocol](src/agent_core/contracts.py). In summary mode, [ContextManager](src/agent_core/context/manager.py) creates a shared [ContextCompressor](src/agent_core/context/summary/compressor.py) that reuses the model's meter and calls `model.generate_text()` with tools disabled. Summary storage and incremental history selection are exercises. On each step, [the engine](src/agent_core/engine.py) calls `build()` and passes the selected history to `model.decide()`.
+Both adapters follow the [Model protocol](src/agent_core/contracts.py). In summary mode, [ContextManager](src/agent_core/context/manager.py) creates a shared [ContextCompressor](src/agent_core/context/summary/compressor.py) that reuses the model's meter and calls `model.generate_text()` with tools disabled. Checkpoint storage is implemented. The summary strategy’s `build()` method is an exercise. On each step, [the engine](src/agent_core/engine.py) calls `build()` and passes the selected history to `model.decide()`.
 
-The message budget in `context.token_budget` defaults to 1,024 tokens. With a meter, [SlidingWindow](src/agent_core/context/window.py) keeps consecutive recent turns that fit. Without a meter it returns the full snapshot, while summary mode raises an error. Compare `history.message_count` and `len(request_history)` before `model.decide()`. If the newest turn alone exceeds the budget, the window is empty and the DeepSeek adapter rejects it. Tool definitions are counted separately. The model's `max_tokens` limits output. Compare local estimates with the provider's `usage.prompt_tokens` in the logs.
+At task startup, `ContextManager.open(model, settings)` measures fixed tool definitions once. Each `manager.build(session)` uses the current messages. With the default DeepSeek teaching window of 10,000 tokens, the input threshold is 8,000 and the recent-history target is 2,000. Tool definitions count toward the threshold. A separate summary request has a fixed output cap of 192 tokens and an input limit of 9,808. Changing the trigger ratio leaves that cap unchanged.
+
+When migrating, remove the `token_budget` argument from `run()` and `build()` and delete the old `context.token_budget` and `context.summary_input_budget` keys.
 
 ### Persist a conversation
 

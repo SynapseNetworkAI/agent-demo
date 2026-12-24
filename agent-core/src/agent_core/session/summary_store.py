@@ -1,7 +1,6 @@
-"""增量摘要的存储练习，对应 docs/context-compressor.md 的 A、B 两部分。
+"""增量摘要的检查点存储，对应 docs/context-compressor.md 的 A、B 两部分。
 
 原始消息由 SessionStore 保存。摘要及其覆盖范围是可以从原文重新生成的派生数据。
-fingerprint 已实现。SummaryStore 的建表和读写逻辑留作练习。
 """
 
 import hashlib
@@ -9,7 +8,7 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass
 
-from ..contracts import History
+from ..contracts import History, Message
 
 
 class SummaryConflict(RuntimeError):
@@ -68,12 +67,38 @@ def fingerprint(messages: History) -> str:
     return hasher.hexdigest()
 
 
-class SummaryStore:
-    """按会话 ID 和摘要策略版本隔离检查点，每组只保留一份生效记录。
+def _next_checkpoint(old: Checkpoint | None, prefix: History, text: str) -> Checkpoint:
+    """两种存储共用相同的覆盖范围、指纹和版本规则。"""
+    start = old.stop if old else 0
+    if len(prefix) <= start or not text.strip():
+        raise ValueError("摘要为空或覆盖位置没有前进")
+    if old and fingerprint(prefix[:start]) != old.digest:
+        raise SummaryConflict("已摘要的原文发生变化")
+    return Checkpoint(len(prefix), text.strip(), fingerprint(prefix),
+                      old.version + 1 if old else 1)
 
-    持久模式使用原始消息所在的 SQLite 文件。内存模式和关闭自动保存的场景，
-    可以使用独立的临时连接，避免把本次练习产生的摘要写入长期存储。
-    """
+
+class MemorySummaryStore:
+    """仅在本次任务内复用检查点。每个实例对应一个策略，无需打开 SQLite。"""
+
+    def __init__(self, policy: str) -> None:
+        self.policy = policy
+        self._records: dict[str, Checkpoint] = {}
+
+    def load(self, sid: str) -> Checkpoint | None:
+        return self._records.get(sid)
+
+    def save(self, sid: str, old: Checkpoint | None,
+             prefix: History, text: str) -> Checkpoint:
+        if self.load(sid) != old:
+            raise SummaryConflict("摘要已更新，请重新读取")
+        new = _next_checkpoint(old, prefix, text)
+        self._records[sid] = new
+        return new
+
+
+class SummaryStore:
+    """SQLite 检查点按会话 ID 和摘要策略隔离，每组只保留一份生效记录。"""
 
     db: sqlite3.Connection
     policy: str
@@ -81,13 +106,15 @@ class SummaryStore:
 
     def __init__(self, db: sqlite3.Connection, policy: str, *,
                  check_saved: bool = True) -> None:
-        """声明存储依赖与初始化约定。
+        """使用已初始化的数据库，连接生命周期由调用方管理。
 
-        db 是调用方提供和关闭的专用连接。练习 B 中的表名为 context_summaries。
+        context_summaries 由 sql/schema.sql 离线创建。这里仅保存连接和参数。
         policy 标识摘要策略，模型或提示词格式有不兼容变化时可使用新版本。
         check_saved 控制是否核对原始消息已经落库，持久会话默认开启。
         """
-        raise NotImplementedError("练习 B：初始化摘要存储")
+        self.db = db
+        self.policy = policy
+        self.check_saved = check_saved
 
     def load(self, sid: str) -> Checkpoint | None:
         """读取 sid 在当前策略下的最新摘要，首次使用时返回 None。
@@ -95,7 +122,11 @@ class SummaryStore:
         sid 对应 Session.session_id。同一个会话在不同策略下的记录互不影响。
         读取失败应报告异常，避免将数据库错误当成首次压缩。
         """
-        raise NotImplementedError("练习 B：读取摘要检查点")
+        row = self.db.execute("""
+            SELECT stop, summary, digest, version FROM context_summaries
+            WHERE session_id = ? AND policy = ?
+        """, (sid, self.policy)).fetchone()
+        return Checkpoint(*row) if row else None
 
     def save(self, sid: str, old: Checkpoint | None,
              prefix: History, text: str) -> Checkpoint:
@@ -110,4 +141,32 @@ class SummaryStore:
         应报告 SummaryConflict。位置、正文、指纹和版本必须一起提交或一起回滚。
         等待摘要模型时不应持有数据库写锁。
         """
-        raise NotImplementedError("练习 B：按版本原子保存摘要检查点")
+        start = old.stop if old else 0
+        new = _next_checkpoint(old, prefix, text)
+
+        # 先拿写锁再校验版本。两个请求同时生成摘要时，迟到者不能覆盖先提交的结果。
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.load(sid) != old:
+                raise SummaryConflict("另一请求已更新摘要，请重新读取")
+            if self.check_saved:
+                self._check_saved_messages(sid, prefix, start)
+            self.db.execute("""
+                INSERT INTO context_summaries (session_id, policy, stop, summary, digest, version)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, policy) DO UPDATE SET
+                    stop = excluded.stop, summary = excluded.summary,
+                    digest = excluded.digest, version = excluded.version
+            """, (sid, self.policy, new.stop, new.text, new.digest, new.version))
+        return new
+
+    def _check_saved_messages(self, sid: str, prefix: History, start: int) -> None:
+        """会话按轮追加。旧范围已核验指纹，持锁期间只读取本次新增覆盖的原文。"""
+        rows = self.db.execute("""
+            SELECT position, role, text, call_id, tool_name, raw_message, turn_id
+            FROM messages WHERE session_id = ? AND position >= ? AND position < ? ORDER BY position
+        """, (sid, start, len(prefix)))
+        for position in range(start, len(prefix)):
+            row = rows.fetchone()
+            if row is None or row[0] != position or Message(*row[1:]) != prefix[position]:
+                raise SummaryConflict("摘要对应的原文未保存或与会话快照不一致")

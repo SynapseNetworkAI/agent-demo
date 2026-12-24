@@ -54,6 +54,10 @@ class Model(Protocol):
     # 同一模型实例复用同一个计量器。没有本地计量能力时显式返回 None。
     meter: "TokenMeter | None"
 
+    def request_tools(self) -> list[dict[str, object]]:
+        """返回本次对话请求要声明的工具，供上下文计量和模型发送共用。"""
+        ...
+
     # 每轮读取一份历史快照，只返回一次工具请求或最终答案。
     def decide(self, history: History) -> Call | Answer: ...
 

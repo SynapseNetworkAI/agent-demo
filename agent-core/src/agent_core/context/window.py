@@ -1,25 +1,74 @@
 """滑动窗口策略，同时为摘要练习提供按完整问答切分的 split 方法。"""
 
+from itertools import groupby
+
 from agent_core.context.token_meter import TokenMeter
 from agent_core.contracts import History, Message
 from agent_core.session import Session
+from agent_core.session.store import validate_turn
+
+
+def boundaries(history: History) -> tuple[int, int]:
+    """定位系统消息之后、当前提问之前的两条边界，下标都以原始快照为准。"""
+    first = 0
+    while first < len(history) and history[first].role == "system":
+        first += 1
+    if first == len(history):
+        raise ValueError("缺少当前用户提问")
+
+    seen: set[str] = set()
+    start = first
+    for tid, items in groupby(history[first:], key=lambda message: message.turn_id):
+        turn = tuple(items)
+        if not tid or tid in seen:
+            raise ValueError("轮次缺少 ID 或同一轮的消息不连续")
+        seen.add(tid)
+        if start + len(turn) == len(history):
+            # build 运行在模型决策前。当前轮还没有最终回答，仅在校验时补一条占位消息。
+            validate_turn(tid, turn + (Message("assistant", "", turn_id=tid),))
+            return first, start
+        validate_turn(tid, turn)
+        start += len(turn)
+    raise ValueError("缺少当前用户提问")
 
 
 class SlidingWindow:
     """优先保留最近的完整问答，裁剪只影响本次发给模型的消息。"""
 
-    def __init__(self, meter: TokenMeter):
-        # 保存 Token 计量器
+    def __init__(self, meter: TokenMeter, *, threshold_tokens: int | None = None,
+                 retain_tokens: int | None = None, tool_tokens: int = 0) -> None:
+        # 单独练习 split() 只需要计量器。作为完整策略时，初始化阶段还会传入预算。
         self.meter = meter
+        self.threshold_tokens = threshold_tokens
+        self.retain_tokens = retain_tokens
+        self.tool_tokens = tool_tokens
 
-    def build(self, session: Session, *, token_budget: int,
-              memories: tuple[str, ...] = ()) -> History:
-        """完整历史在预算内时直接使用，超出后只保留窗口中的近期消息。"""
+    def build(self, session: Session, *, memories: tuple[str, ...] = ()) -> History:
+        """达到阈值后按保留目标裁剪，系统前缀和当前整轮始终保留。"""
+        if self.threshold_tokens is None or self.retain_tokens is None:
+            raise ValueError("使用 build 前请在初始化时设置 threshold_tokens 和 retain_tokens")
         history = session.snapshot()
-        if self.meter.count(history) <= token_budget:
+        # 工具定义固定，工具请求和结果属于消息。两部分相加后与输入阈值比较。
+        total = self.meter.count(history) + self.tool_tokens
+        if total < self.threshold_tokens:
             return history
-        _, recent = self.split(history, retain_tokens=token_budget)
-        return recent
+
+        first, start = boundaries(history)
+        system, current = history[:first], history[start:]
+        required = self.meter.count(system + current) + self.tool_tokens
+        if required > self.threshold_tokens:
+            raise ValueError("工具定义、系统消息和当前轮已超过输入阈值，无法通过裁剪历史解决")
+
+        # 固定的保留目标可能放不下，本轮能留给旧问答的空间取决于当前轮大小。
+        keep = min(self.retain_tokens, self.threshold_tokens - required)
+        _, recent = self.split(history[first:start], retain_tokens=keep)
+        result = system + recent + current
+        # 分段计量可能与整体分词有偏差，必要时再移出最早的一整轮。
+        while recent and self.meter.count(result) + self.tool_tokens > self.threshold_tokens:
+            oldest = recent[0].turn_id
+            recent = tuple(m for m in recent if m.turn_id != oldest)
+            result = system + recent + current
+        return result
 
     def split(self, history: History, *, retain_tokens: int) -> tuple[History, History]:
         """按完整的 turn_id 将历史分为早期消息和预算内的近期消息。

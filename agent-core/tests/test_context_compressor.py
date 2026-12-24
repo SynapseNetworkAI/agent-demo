@@ -54,6 +54,16 @@ class ContextCompressorTests(unittest.TestCase):
             self.compressor.summarize(self.turn, max_tokens=80)
         self.model.generate_text.assert_not_called()
 
+    def test_summary_cap_is_default_and_cannot_be_exceeded(self):
+        compressor = ContextCompressor(self.model, input_budget=200, summary_cap=80)
+        compressor.summarize(self.turn)
+        self.assertEqual(self.model.generate_text.call_args.kwargs["max_tokens"], 80)
+        compressor.summarize(self.turn, max_tokens=40)
+        self.assertEqual(self.model.generate_text.call_args.kwargs["max_tokens"], 40)
+        with self.assertRaisesRegex(ValueError, "summary_cap"):
+            compressor.summarize(self.turn, max_tokens=81)
+        self.assertEqual(self.model.generate_text.call_count, 2)
+
     def test_invalid_inputs_fail_before_generation(self):
         with self.assertRaisesRegex(ValueError, "材料"):
             self.compressor.summarize((), max_tokens=80)

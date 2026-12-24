@@ -5,11 +5,11 @@ timeout = 300          # 整个任务的秒数预算，在同步调用边界检�
 max_parallel_tools = 1 # 当前只支持串行工具调用
 
 [context]
-# sliding_window 按完整问答裁剪。summary 使用增量摘要，需先完成摘要练习。
+# sliding_window 按完整问答裁剪。summary 需先完成 SummaryStrategy.build 练习。
 strategy = "sliding_window"
-token_budget = 1024         # 对话请求中的消息总预算，包含摘要
-summary_cap = 192           # summary 模式为摘要消息预留的上限
-summary_input_budget = 4096 # 独立摘要请求的输入上限
+threshold_ratio = 0.8       # 消息与工具定义合计达到阈值时处理，阈值同时受对话输出预留限制
+retain_ratio = 0.2          # 触发后，近期已完成问答的原文保留目标为窗口的 20%
+summary_cap = 192           # 独立摘要请求的固定输出上限（Token），不随触发比例变化
 
 [model]
 provider = "deepseek"  # 可切换为 openai，后者保留手写入口
@@ -18,6 +18,7 @@ max_retries = 3        # SDK 对可重试请求的额外尝试次数
 
 [model.deepseek]
 model = "deepseek-flash"
+context_window = 10000 # 教学用本地总窗口（输入 + 输出），可按模型能力调整
 # 本地分词器文件，相对路径以 agent-core 项目根目录为基准。
 tokenizer_path = "config/tokenizers/deepseek/tokenizer.json"
 base_url = "https://api.deepseek.com"
@@ -29,6 +30,7 @@ web_search = true
 
 [model.openai]
 model = "gpt-4o-mini"
+context_window = 10000 # 切换供应商时使用各自的窗口和输出上限
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 max_tokens = 4096
@@ -36,5 +38,5 @@ temperature = 0
 
 [session]
 storage = "sqlite"                # memory 只使用本次运行的内存会话
-database = "data/sessions-v2.sqlite3" # 含 turn_id 的新库，保留旧库 sessions.sqlite3
+database = "data/sessions-v2.sqlite3" # 启动前用 sql/schema.sql 离线初始化
 auto_save = true                  # 成功得到最终回答后保存会话快照

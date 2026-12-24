@@ -7,8 +7,19 @@ from agent_core.contracts import Message
 from agent_core.session.in_memory import InMemorySession
 from agent_core.session.sqllite import SQLiteSessionStore, SessionConflictError
 
+if __package__:  # python -m unittest tests.test_...
+    from .sqlite_fixture import prepare_database
+else:  # unittest discover -s tests
+    from sqlite_fixture import prepare_database
+
 
 class SQLiteSessionStoreTests(unittest.TestCase):
+    def prepared_path(self) -> Path:
+        """每个测试使用离线建好的独立数据库，关闭连接后由测试框架删除。"""
+        path = Path(self.enterContext(TemporaryDirectory())) / "test.sqlite3"
+        prepare_database(path)
+        return path
+
     def test_reopen_and_continue(self):
         session = InMemorySession()
         session.append(Message("system", "只使用模拟数据"))
@@ -20,6 +31,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "data" / "sessions.sqlite3"
+            prepare_database(path)
             with SQLiteSessionStore(path) as store:
                 store.save(session)
                 store.save(session)
@@ -38,7 +50,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
                 self.assertEqual(updated.snapshot(), original + (Message("assistant", "还有 5 GiB"),))
 
     def test_missing_empty_and_independent_sessions(self):
-        with SQLiteSessionStore(":memory:") as store:
+        with SQLiteSessionStore(self.prepared_path()) as store:
             a = InMemorySession("Cliff's session")
             b = InMemorySession()
             self.assertIsNone(store.load(a.session_id))
@@ -53,7 +65,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
 
     def test_only_new_rows_are_written(self):
         # total_changes 统计本连接增删改的总行数，能识别先删除再插入的全量重写。
-        with SQLiteSessionStore(":memory:") as store:
+        with SQLiteSessionStore(self.prepared_path()) as store:
             session = InMemorySession()
             for i in range(1000):
                 session.append(Message("user", str(i)))
@@ -73,7 +85,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
             self.assertEqual(store._db.total_changes - baseline, 2)
 
     def test_failed_save_can_retry_the_same_batch(self):
-        with SQLiteSessionStore(":memory:") as store:
+        with SQLiteSessionStore(self.prepared_path()) as store:
             session = InMemorySession("retry")
             session.append(Message("user", "旧消息"))
             store.save(session)
@@ -98,6 +110,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
     def test_concurrent_writers_cannot_overwrite_newer_history(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "test.sqlite3"
+            prepare_database(path)
             with SQLiteSessionStore(path) as first, SQLiteSessionStore(path) as second:
                 original = InMemorySession("shared")
                 original.append(Message("user", "问题"))
@@ -123,6 +136,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
     def test_detached_snapshot_with_same_prefix_can_continue(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "test.sqlite3"
+            prepare_database(path)
             session = InMemorySession()
             session.append(Message("user", "第一问", turn_id="t1"))
             session.append(Message("assistant", "第一答", turn_id="t1"))
@@ -140,7 +154,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
 
     def test_identical_text_with_different_turn_id_is_a_conflict(self):
         # 两个写入者对同一会话提出了相同的问题，不能把不同轮次拼成一轮。
-        with SQLiteSessionStore(":memory:") as store:
+        with SQLiteSessionStore(self.prepared_path()) as store:
             first = InMemorySession("shared")
             first.append(Message("user", "你好", turn_id="t1"))
             first.append(Message("assistant", "你好！", turn_id="t1"))
@@ -155,7 +169,7 @@ class SQLiteSessionStoreTests(unittest.TestCase):
             self.assertEqual(restored.snapshot(), first.snapshot())
 
     def test_failed_append_preserves_previous_snapshot(self):
-        with SQLiteSessionStore(":memory:") as store:
+        with SQLiteSessionStore(self.prepared_path()) as store:
             session = InMemorySession()
             session.append(Message("user", "已保存"))
             store.save(session)

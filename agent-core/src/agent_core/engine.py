@@ -13,13 +13,8 @@ from agent_core.session import Session, SessionManager
 # tools 按名称登记本次可用的工具。星号后的 max_steps 只能按关键字传入。
 def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int = 8,
         timeout: float | None = None, session: Session | None = None,
-        context_manager: ContextManager | None = None, token_budget: int | None = None) -> str:
+        context_manager: ContextManager | None = None) -> str:
     """执行一次独立任务，返回最终文本。实现步骤见 docs/architecture.md。"""
-    if (context_manager is None) != (token_budget is None):
-        raise ValueError("context_manager 和 token_budget 必须同时提供")
-    if token_budget is not None and token_budget <= 0:
-        raise ValueError("token_budget 必须大于零")
-
     # 同步调用无法在中途强制取消，返回后检查时间，再决定是否继续。
     deadline = monotonic() + timeout if timeout is not None else None
 
@@ -38,15 +33,14 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
         check_timeout()
 
         # 上下文管理器只选择本轮输入，工具请求和结果仍追加到原始会话。
-        if context_manager is not None and token_budget is not None:
-            request_history = context_manager.build(history, token_budget=token_budget)
+        if context_manager is not None:
+            request_history = context_manager.build(history)
             check_timeout()
         else:
             request_history = history.snapshot()
 
         print("完整历史消息数量：", history.message_count)
         print("实际发送消息数量：", len(request_history))
-        print("Token 预算：", token_budget)
         print("发送的轮次：", [m.turn_id for m in request_history])
 
         decision = model.decide(request_history)
@@ -206,13 +200,15 @@ def run_from_config(prompt: str, *, config_path: str | Path | None = None,
     # 会话模块负责恢复和保存原文，上下文模块在进入循环前选好策略。
     sessions = SessionManager(settings.session)
     with sessions.open(session_id) as session, ContextManager.open(model, settings) as manager:
+        if model.meter is not None:
+            print("对话输入阈值：", manager.threshold_tokens, "工具定义估值：", manager.tool_tokens,
+                  "近期原文保留目标：", manager.retain_tokens)
         return run(
             prompt, model, registry.tools(),
             max_steps=steps,
             timeout=settings.agent.timeout,
             session=session,
             context_manager=manager,
-            token_budget=settings.context.token_budget,
         )
 
 

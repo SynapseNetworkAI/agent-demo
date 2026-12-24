@@ -13,6 +13,11 @@ from agent_core.contracts import Answer, Call, Message
 from agent_core.engine import run
 from agent_core.session import Session, SessionManager
 
+if __package__:  # python -m unittest tests.test_...
+    from .sqlite_fixture import prepare_database
+else:  # unittest discover -s tests
+    from sqlite_fixture import prepare_database
+
 
 class SessionManagerTests(unittest.TestCase):
     def setUp(self):
@@ -20,6 +25,7 @@ class SessionManagerTests(unittest.TestCase):
         self.config = SessionConfig("sqlite", root / "data" / "test.sqlite3", True)
 
     def test_generated_id_resumes_complete_history(self):
+        prepare_database(self.config.database)
         sessions = SessionManager(self.config)
         result = Message("tool", "剩余 10 GiB", "c1", "disk")
         with sessions.open() as session:
@@ -33,6 +39,7 @@ class SessionManagerTests(unittest.TestCase):
             self.assertEqual(restored.tool_result("c1"), result)
 
     def test_two_questions_with_two_tool_calls_keep_message_order(self):
+        prepare_database(self.config.database)
         sessions = SessionManager(self.config)
         model = Mock()
         model.decide.side_effect = [
@@ -94,6 +101,7 @@ class SessionManagerTests(unittest.TestCase):
             self.assertEqual(empty.snapshot(), ())
         self.assertFalse(self.config.database.exists())
 
+        prepare_database(self.config.database)
         original = Message("user", "保留")
         with sessions.open("study") as session:
             session.append(original)
@@ -124,10 +132,10 @@ class SessionManagerTests(unittest.TestCase):
         defaults.assert_called_once_with()
 
     def test_context_only_changes_model_input(self):
+        prepare_database(self.config.database)
         # 上层只接收 Session。模型看到筛选后的快照，保存的仍是完整会话。
         class LatestQuestion:
-            def build(self, session: Session, *, token_budget: int,
-                      memories: tuple[str, ...] = ()) -> tuple[Message, ...]:
+            def build(self, session: Session, *, memories: tuple[str, ...] = ()) -> tuple[Message, ...]:
                 return session.snapshot()[-1:]
 
         model = Mock()
@@ -136,7 +144,7 @@ class SessionManagerTests(unittest.TestCase):
         with sessions.open("study") as session:
             session.append(Message("user", "旧问题"))
             session.append(Message("assistant", "旧回答"))
-            run("新问题", model, {}, session=session, context_manager=LatestQuestion(), token_budget=50)
+            run("新问题", model, {}, session=session, context_manager=LatestQuestion())
         # 即使只给模型发送本轮问题，也应保留本地分配的轮次 ID。
         turn_id = session.snapshot()[-1].turn_id
         self.assertTrue(turn_id)

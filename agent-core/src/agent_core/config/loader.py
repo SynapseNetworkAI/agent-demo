@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import TypeVar, cast
 
-from .settings import AgentConfig, ContextConfig, ModelConfig, SessionConfig, Settings
+from .settings import DEFAULT_CONTEXT_WINDOW, AgentConfig, ContextConfig, ModelConfig, SessionConfig, Settings
 
 # T 把 field() 的参数类型和返回类型关联起来。
 # 例如 field("agent.max_steps", int) 的返回类型会被推断为 int。
@@ -88,7 +88,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
     # 旧配置可以省略分词器。只解析路径，创建计量器时再加载文件。
     tokenizer_path = None
     section = data["model"].get(provider)
-    if provider == "deepseek" and isinstance(section, dict) and "tokenizer_path" in section:
+    if not isinstance(section, dict):
+        raise ValueError(f"缺少模型配置表 [model.{provider}]")
+    if provider == "deepseek" and "tokenizer_path" in section:
         path_value = Path(field(prefix + "tokenizer_path", str)).expanduser()
         tokenizer_path = (PROJECT_ROOT / path_value).resolve()
 
@@ -109,6 +111,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         thinking=provider == "deepseek" and field(prefix + "thinking", bool),
         web_search=provider == "deepseek" and field(prefix + "web_search", bool),
         tokenizer_path=tokenizer_path,
+        context_window=positive(prefix + "context_window") if "context_window" in section else DEFAULT_CONTEXT_WINDOW,
     )
 
     # 第 5 步：校验数值范围和字段之间的约束，避免启动后才发现配置不兼容。
@@ -138,6 +141,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
     options = data.get("context", {})
     if not isinstance(options, dict):
         raise ValueError("context 必须是 TOML 配置表")
+    if "token_budget" in options or "summary_input_budget" in options:
+        raise ValueError(
+            "请移除 [context] 中的 token_budget 和 summary_input_budget，"
+            "改用模型的 context_window 及 context.threshold_ratio、retain_ratio、summary_cap"
+        )
     try:
         context = ContextConfig(**options)
     except TypeError as exc:

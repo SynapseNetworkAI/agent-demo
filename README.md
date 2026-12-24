@@ -33,6 +33,13 @@ uv run --locked python -m unittest discover -s tests -v
 
 ### 用 DeepSeek 继续一段对话
 
+默认使用 SQLite。首次运行前在 `agent-core/` 离线执行[建表脚本](agent-core/sql/schema.sql)。已有数据库也可以重复执行以补齐缺失的表和索引。
+
+```sh
+mkdir -p data
+sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
+```
+
 在本地环境设置 `DEEPSEEK_API_KEY`，留在 `agent-core/` 目录运行。以下命令会向配置的服务发送问题和选中的历史，可能产生费用。
 
 ```sh
@@ -85,6 +92,13 @@ uv run --locked python -m unittest discover -s tests -v
 The first test checks both requests using [recorded responses](agent-core/tests/fixtures/deepseek_disk.json) and simulated disk usage. The window demo runs six cases. Compare the second and third cases to see how reducing the budget by one token drops the entire turn containing the tool call. The stored conversation stays intact.
 
 ### Continue a conversation with DeepSeek
+
+Initialize the default SQLite database offline from `agent-core/` before the first run. You can rerun the [schema script](agent-core/sql/schema.sql) to add missing tables and indexes.
+
+```sh
+mkdir -p data
+sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
+```
 
 Set `DEEPSEEK_API_KEY` in your local environment and run these commands from `agent-core/`. Live requests send your prompt and selected history to the configured provider and may incur charges.
 

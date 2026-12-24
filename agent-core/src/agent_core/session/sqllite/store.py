@@ -10,6 +10,7 @@ from ...config import load_settings
 from ...contracts import Message
 from ..session import Session
 from ..store import SessionStore, restore_session, validate_turn
+from .database import open_database
 
 
 class SessionConflictError(RuntimeError):
@@ -23,37 +24,7 @@ class SQLiteSessionStore(SessionStore, AbstractContextManager["SQLiteSessionStor
         # 引擎传入已解析的路径。单独使用存储类时也遵循统一配置。
         if db_path is None:
             db_path = load_settings().session.database
-        if str(db_path) != ":memory:":
-            db_path = Path(db_path).expanduser()
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        self._db = sqlite3.connect(db_path)
-        try:
-            self._db.execute("PRAGMA foreign_keys = ON")
-            # session_id 标识会话，turn_id 标识一次提问，position 在整段会话内连续递增。
-            # 会话级系统消息可不属于某一轮。独立的会话表也允许保存空会话。
-            self._db.executescript("""
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS messages (
-                    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-                    position INTEGER NOT NULL,
-                    turn_id TEXT,
-                    role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
-                    text TEXT NOT NULL,
-                    call_id TEXT,
-                    tool_name TEXT,
-                    raw_message TEXT,
-                    PRIMARY KEY (session_id, position)
-                );
-                -- 每轮只有一条用户提问。只索引这一行，允许工具和回答共用相同的轮次 ID。
-                CREATE UNIQUE INDEX IF NOT EXISTS unique_turn_question
-                    ON messages(session_id, turn_id) WHERE role = 'user' AND turn_id IS NOT NULL;
-            """)
-        except sqlite3.Error:
-            self.close()
-            raise
+        self._db = open_database(db_path)
 
     def save_turn(self, session_id: str, turn_id: str, messages: tuple[Message, ...],
                   *, expected_position: int | None = None) -> None:

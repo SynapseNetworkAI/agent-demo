@@ -12,26 +12,34 @@ class ContextCompressor:
     这里负责构造摘要请求并检查输入预算。具体模型的 SDK 调用由适配器完成。
     """
 
-    def __init__(self, model: Model, *, input_budget: int) -> None:
+    def __init__(self, model: Model, *, input_budget: int, summary_cap: int | None = None) -> None:
         # 复用引擎已创建的模型及其分词器。构造摘要器本身不会发出请求。
         if model.meter is None:
             raise ValueError("生成摘要需要模型提供 TokenMeter")
         if type(input_budget) is not int or input_budget <= 0:
             raise ValueError("input_budget 必须是正整数")
+        if summary_cap is not None and (type(summary_cap) is not int or summary_cap <= 0):
+            raise ValueError("summary_cap 必须是正整数")
         self.model = model
         self.meter = model.meter
         self.input_budget = input_budget
+        self.summary_cap = summary_cap
 
-    def summarize(self, older: History, *, max_tokens: int) -> Message:
+    def summarize(self, older: History, *, max_tokens: int | None = None) -> Message:
         """首次传入移出窗口的问答，后续传入上一份摘要和新移出的问答。
 
-        input_budget 限制这次辅助请求的完整输入，max_tokens 限制生成的正文。
+        input_budget 限制辅助请求的完整输入。默认按 summary_cap 限制正文，
+        显式传入 max_tokens 时允许收紧这个上限。
         加上背景标签后的大小和对话总预算，交给 SummaryStrategy 最终复测。
         """
         if not older:
             raise ValueError("摘要材料不能为空")
+        if max_tokens is None:
+            max_tokens = self.summary_cap
         if type(max_tokens) is not int or max_tokens <= 0:
             raise ValueError("max_tokens 必须是正整数")
+        if self.summary_cap is not None and max_tokens > self.summary_cap:
+            raise ValueError("max_tokens 不能超过 summary_cap")
 
         # 1. 历史工具请求和结果只是待整理的数据，不把 raw_message 作为新请求回放。
         #    保留顺序、轮次和调用 ID，便于模型分清每次操作及其结果。

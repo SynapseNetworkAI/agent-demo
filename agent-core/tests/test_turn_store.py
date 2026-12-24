@@ -16,6 +16,11 @@ from agent_core.engine import run
 from agent_core.session import SessionManager
 from agent_core.session.sqllite import SQLiteSessionStore, SessionConflictError
 
+if __package__:  # python -m unittest tests.test_...
+    from .sqlite_fixture import prepare_database
+else:  # unittest discover -s tests
+    from sqlite_fixture import prepare_database
+
 
 def turn(tid: str) -> tuple[Message, ...]:
     """构造包含一次本地工具调用的完整轮次。"""
@@ -30,6 +35,7 @@ def turn(tid: str) -> tuple[Message, ...]:
 class TurnStoreTests(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "turns.sqlite3"
+        prepare_database(self.path)
         self.sessions = SessionManager(SessionConfig("sqlite", self.path, True))
 
     def read(self, sid="study"):
