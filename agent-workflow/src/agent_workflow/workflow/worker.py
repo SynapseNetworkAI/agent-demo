@@ -1,6 +1,6 @@
 """在 PyCharm 直接 Debug 本文件，或运行 python -m agent_workflow.workflow.worker。
 
-按正常顺序从 SQLite 队列领取一步。需要测试数据时，启动参数 --add 会先登记一张卡。
+先从前端提交任务，由 FastAPI 写入 SQLite。Worker 只领取已有步骤，每次最多处理一步。
 沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
 导入模块不会写入数据库。执行步骤可提交候选并登记验收步骤，独立验收仍为手写练习。
 """
@@ -13,14 +13,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from time import time_ns
-from uuid import uuid4
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
-from agent_workflow.workflow.entities import StepKind, StepStatus, TaskSpec, Verdict, WorkflowStep
+from agent_workflow.workflow.entities import StepKind, StepStatus, Verdict, WorkflowStep
 from agent_workflow.workflow.runner import AgentExecutor, AgentResult, ExecutionInterrupted, Verifier, WorkflowRunner
-from agent_workflow.workflow.sqlite_tasks import SQLiteTaskStore
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowState, WorkflowEvent
 from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
@@ -282,7 +280,12 @@ class DefaultWorkflowRunner:
         # 才能交给验收。单凭 answer 中的“已修好”无法判断工作区里是否真的有提交。
         # 已保存的 turn_id 在无候选时也要保留，方便从看板追溯本次 Agent 对话。
         prompt = self._build_prompt(work)
+        # 日志只关联任务、步骤和轮次，不打印用户输入、模型回答或密钥。
+        logger.info("开始调用 Agent | run_id=%s，步骤=%s，配置=%s",
+                    work.step.run_id, work.step.step_id, work.snapshot.run.harness_profile)
         agent_result: AgentResult = self.executor.execute(work.snapshot.run, work.step, prompt=prompt)
+        logger.info("Agent 返回 | run_id=%s，turn_id=%s，收到候选=%s",
+                    work.step.run_id, agent_result.turn_id, agent_result.candidate is not None)
         if not agent_result.candidate:
             return StepResult(
                 event=WorkflowEvent.EXECUTION_BLOCKED,
@@ -342,35 +345,21 @@ def now_ms() -> int:
     return time_ns() // 1_000_000
 
 
-def add_task(tasks: SQLiteTaskStore) -> None:
-    """只准备一条测试数据，和看板一样使用 create 入队。任务编号不传给 Worker。"""
-    task = tasks.create(
-        TaskSpec(title="【领取调试】修复磁盘告警边界", criteria="剩余空间恰好为 20 GiB 时不告警",
-                 kind="缺陷修复", priority="中", agent="Code Agent",
-                 repository="agent-demo", target_branch="main"),
-        submitted_by="local", request_id=str(uuid4()), now=now_ms(),
-    )
-    logger.info("创建成功 | run_id=%s，任务=%s，版本=%s", task.run_id, task.status, task.version)
-
-
 def main(argv: list[str] | None = None) -> None:
-    """运行一次正常调度。可选的 --add 只负责在调度前准备数据。"""
-    parser = argparse.ArgumentParser(description="从 SQLite 队列中调度一个步骤")
+    """从看板队列领取一步，调用配置指定的 Agent。空队列直接退出。"""
+    parser = argparse.ArgumentParser(description="从前端已提交的任务中领取一个步骤并执行")
     parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
     parser.add_argument("--profile", help="仅领取此配置的任务，默认使用 harness.default_profile")
-    parser.add_argument("--add", action="store_true", help="调度前额外提交一个测试任务")
     args = parser.parse_args(argv)
 
     settings = get_settings()
     if args.database is not None:
         settings = replace(settings, database=args.database.resolve())
 
-    # 选择配置与装配适配器只发生在入口。_process、_execute 和状态机无需判断 SDK 类型。
+    # API 在入队时固定执行配置。Worker 只领取相同配置的任务，领取成功后才调用 SDK。
     profile = settings.profile(args.profile)
     executor = create_executor(settings, profile, now_ms)
     store = SQLiteWorkerStore(settings.database, profile=profile.name)
-    if args.add:
-        add_task(store)
 
     # 现阶段还没有常驻心跳。外部进程的租期覆盖常规启动和请求，仍以写入时的租约为准。
     policy = LeasePolicy()

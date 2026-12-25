@@ -2,32 +2,30 @@
 
 [项目首页](../../agent-harness/README.md) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
-**先看[新的 SDK 调试流程](next-steps.md)。** 当前默认 `ds_v1` 可能发起付费请求。以下自研链路请显式选择 `--profile local_v1`。**调试时只额外准备数据。** [worker.py](../src/agent_workflow/workflow/worker.py) 默认从 [application.toml](../config/application.toml) 指定的队列调度一次。需要测试数据时加 `--add`，它只在调度前调用一次 `add_task`。两种启动方式都执行 `runner.run_once("worker-01")`，由 `next_step` 选择最早入队且符合领取条件的步骤。
+**从看板提交，Worker 单独执行。** [worker.py](../src/agent_workflow/workflow/worker.py) 每次从 [application.toml](../config/application.toml) 指定的队列领取一步。默认 `ds_v1` 调用官方 DeepSeek Harness，可能产生模型费用。离线调试见 [SDK 与 Worker 测试](next-steps.md)。
 
 <a id="debug"></a>
 
 ## 0. 在 PyCharm 跟踪任务的首次领取
 
-选择 仓库根目录的 `.venv/bin/python` 解释器，工作目录设为 `agent-workflow`，在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` 打断点。调试会实际更新队列里的任务，建议用独立练习库。第一次使用先执行离线建表脚本。
+1. 按[启动指南](../README.md)开启 FastAPI 和前端看板。点击「新建任务」，填写标题和验收条件，提交后检查卡片为 `PENDING`。
+2. 在 PyCharm 选择仓库根目录的 `.venv/bin/python`，工作目录设为 `agent-workflow`。使用默认配置时运行参数留空，确保运行环境中有 `DEEPSEEK_API_KEY`。
+3. 在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` 打断点并 Debug。也可以在 `agent-workflow/` 执行 `./infra/start.sh worker`。Worker 调用真实执行器并提交结果，随后退出。
+4. 展开 `work.ticket.run_id`，核对实际领取的任务。假设任务 17 和 18 都符合条件且 17 先入队，第一次启动只处理 17，18 留给下一次调度。
 
-```sh
-../.venv/bin/python infra/init_db.py --database data/worker-practice.sqlite3
-```
-
-| PyCharm 运行参数 | 调度前做什么 |
+| PyCharm 运行参数 | 领取范围 |
 | --- | --- |
-| 留空 | 直接使用配置中的看板队列。没有候选时返回 `False` |
-| `--profile local_v1 --add` | 先向看板队列添加一张测试卡 |
-| `--profile local_v1 --database data/worker-practice.sqlite3 --add` | 先向独立练习库添加一张测试卡，再从该库调度 |
-| `--profile local_v1 --database data/worker-practice.sqlite3` | 直接使用已有练习库 |
+| 留空 | 读取和 API 相同的配置，按 `harness.default_profile` 调度。没有可领的步骤时直接退出 |
+| `--profile local_v1` | 只处理创建时已绑定自研 SDK 的任务。调试新卡先将默认配置改成 `local_v1` 并重启 API，再在前端提交 |
+| `--database 路径` | 只覆盖 Worker 的数据库路径。调试看板任务时必须与 API 的实际数据库一致 |
 
-**观察顺序。** 如果队列中已有可领取的任务 17，加 `--add` 创建任务 18，日志会先显示“创建成功，run_id=18”，再显示“领取成功，run_id=17”。新卡保留 `PENDING`。用 `work.ticket.run_id` 查看实际领取的任务。
+日志中出现「开始调用 Agent」表示已走到执行器，「Agent 返回」表示已得到轮次。查看 `workflow_agent_turns.status` 和看板事件可核对后续结果。只读运行即使取得完整回答，缺少可核验的 Git 候选时也会进入 `BLOCKED`。
 
 ### 六个断点
 
 | 断点 | 方法与语句 | 步过后观察什么 |
 | --- | --- | --- |
-| 1 | [main](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` | 启动参数只影响数据准备。Worker 只接收自己的标识 |
+| 1 | [main](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` | 检查 `profile.name` 和 `settings.database`。任务应已由看板提交，Worker 只传自己的标识 |
 | 2 | `run_once` 的 `work = self._claim_one(worker)` | 步入领取流程。拿到有效的 `work` 后，程序继续进入 `_process` |
 | 3 | [next_step](../src/agent_workflow/workflow/sqlite_worker.py) 的 `_find_candidate` | 在整条队列里过滤，再按 `created_at、run_id、step_id` 排序。首次领取前为 `PENDING`，`owner=None`，`epoch=0` |
 | 4 | `claim` 的 `with self._transaction(write=True)` | 取得写锁后按复合主键重新查，防止另一个 Worker 已经领取。没有资格就返回 `None` |
@@ -36,10 +34,10 @@
 
 ```mermaid
 flowchart TD
-    A["可选 · --add"] --> C["add_task 添加测试数据"]
-    C --> M["1 · main 调用 run_once"]
-    B["已有队列"] --> M
-    M --> R["2 · _claim_one"]
+    A["前端提交任务"] --> C["FastAPI · POST /api/tasks"]
+    C --> B[("SQLite 队列 · PENDING")]
+    M["1 · Worker main 调用 run_once"] --> R["2 · _claim_one"]
+    B -->|读取已有步骤| Q
     R --> Q["3 · next_step<br/>选最早可领取的步骤"]
     Q -->|有候选| L["4 · claim 取得写锁并复查"]
     Q -->|无候选| N["返回 False"]
@@ -426,4 +424,4 @@ sequenceDiagram
 | 7 | `renew` 与 `LeaseHeartbeat` | t=29 秒续租成功后旧截止点失效。恰好到期时拒绝续租，B 接管后 A 的迟到结果不能覆盖 |
 | 8 | `_verify` 与修复、审批分支 | 启用 `VERIFY`。复盘同一会话、两个 turn、两次验收、一次预算扣减。验证步骤不调用模型 |
 
-**后续完整调度的验证目标**是在同一个临时库里连续两次运行普通 `run_once(worker)`。首次提交受阻结果返回 `True`，第二次无工作可领返回 `False`。第二次不要加 `--add`，保持队列不变。
+[运行时联调](../tests/workflow/runtime_lab.py) 向临时库提交一张卡并两次启动 Worker。首次写入受阻结果，第二次无工作可领，卡片数量、执行轮次和任务详情均保持不变。

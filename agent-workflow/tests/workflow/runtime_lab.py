@@ -89,7 +89,11 @@ class RuntimeTests(unittest.TestCase):
         main([])  # 正常的队列查询和领取，不指定任务号。
         detail = http.get(f"/api/tasks/{run_id}").json()
         self.assertEqual(detail["status"], "BLOCKED")
+        # 再启动一次，既不产生新卡，也不重复向 SDK 提交已经处理的任务。
+        main([])
+        self.assertEqual(http.get(f"/api/tasks/{run_id}").json(), detail)
         with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT run_id FROM workflow_runs").fetchall(), [(run_id,)])
             sid, external = conn.execute("SELECT session_id, external_session_id FROM workflow_runs").fetchone()
             self.assertEqual(conn.execute(
                 "SELECT status, external_turn, answer_chars FROM workflow_agent_turns"

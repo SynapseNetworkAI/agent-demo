@@ -12,7 +12,7 @@
 
 | 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
 | --- | --- | --- |
-| 1 | [main](workflow-worker.md#debug) | 用 `--add` 可以先加一张卡。随后统一调用 `run_once("worker-01")` |
+| 1 | [main](workflow-worker.md#debug) | 在前端提交任务。Worker 启动后调用 `run_once("worker-01")`，只处理队列中的一步 |
 | 2 | `DefaultWorkflowRunner.run_once` | `work is None` 时返回 `False`，不会执行或提交 |
 | 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |

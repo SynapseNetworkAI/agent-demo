@@ -4,7 +4,7 @@
 
 > 本文示例以 `local_v1` 的自研循环为主。默认的 `ds_v1` 请先参阅[真实 SDK 调试](next-steps.md)。
 
-> **登记和领取相互独立。** FastAPI 接收表单并写入队列。[worker.main](workflow-worker.md#debug) 从整个队列选择符合条件的步骤。调试参数 `--add` 只负责先加一张测试卡。领取时由仓储调用 `state.transition` 计算首次领取后的任务阶段。
+> **登记和领取相互独立。** FastAPI 接收表单并写入队列。[worker.main](workflow-worker.md#debug) 从整个队列选择符合条件的步骤。Worker 启动时只读取已有队列，空队列直接退出。领取时由仓储调用 `state.transition` 计算首次领取后的任务阶段。
 
 假设用户提交工单 DISK-17，要求修复磁盘告警的边界条件。剩余空间恰好为 20 GiB 时不应告警。测试通过、用户批准后，创建一份草稿 PR。下面一直跟踪这张卡，示例用 `17` 表示任务编号，`s17` 表示主会话。
 
@@ -17,7 +17,6 @@ flowchart TD
     Board --> Create["SQLiteTaskStore.create"]
     Create --> DB[("SQLite<br/>任务 17 和步骤 execute-1")]
     Board -->|提交成功| Reply["返回 202 和任务编号<br/>这次 HTTP 请求结束"]
-    Add["可选 · --add 准备数据"] --> Create
     Start["入口二 · worker.main"] --> Runner["run_once"]
     Runner --> Claim["_claim_one"]
     Claim --> Store["next_step 只读候选"]
@@ -32,7 +31,7 @@ flowchart TD
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
-**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI 只会登记卡片。启动 `worker.py` 会尝试领取当前最早可执行的一步。即使加了 `--add`，排在前面的可执行任务仍然优先。
+**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI 只会登记卡片。启动 `worker.py` 会尝试领取当前最早可执行的一步。排在前面且配置匹配的任务优先。
 
 ### 入口一 · 一次 HTTP 请求登记工作
 

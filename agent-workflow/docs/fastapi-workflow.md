@@ -10,7 +10,7 @@
 
 **留给你手写**　租约续期、候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
 
-**卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。启动 Worker 即可从已有队列领取一步。`--add` 只增加测试数据，常驻轮询留到后续练习。
+**卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。在看板提交后启动 Worker，从已有队列领取一步。常驻轮询留到后续练习。
 
 ## 1. 一张任务卡，首轮执行和一次修复
 

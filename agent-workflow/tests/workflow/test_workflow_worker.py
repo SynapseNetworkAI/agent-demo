@@ -1,4 +1,4 @@
-"""准备测试数据与实际领取分离，验证 Worker 在同一条调度链上处理整个队列。"""
+"""验证 Worker 入口只消费已提交的任务，每次启动最多执行一个步骤。"""
 
 import os
 import subprocess
@@ -59,7 +59,7 @@ class WorkerTests(unittest.TestCase):
 
 class WorkerEntryTests(unittest.TestCase):
     def setUp(self):
-        # 先放一张更早的卡。即使入口再添加数据，最早入队且可执行的步骤仍应排在前面。
+        # 先准备一张已提交的卡，Worker 自身不负责入队。
         self.path = Path(self.enterContext(TemporaryDirectory())) / "练习 #1.sqlite3"
         prepare_database(self.path)
         self.store = SQLiteWorkerStore(self.path)
@@ -93,46 +93,41 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIsNone(runner.executor.workspace)
         ask.assert_not_called()
 
-    def test_add_enqueues_without_overriding_the_oldest_candidate(self):
-        # 创建、查询、领取、状态机和 get 全部使用真实 SQLite。
-        # 只替换后续尚待手写的两个方法，确保 run_once 确实走到处理和提交。
-        result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="没有产出候选")
-        with patch("agent_workflow.workflow.worker.now_ms", return_value=1234), \
-                patch.object(DefaultWorkflowRunner, "_process", return_value=result) as process, \
-                patch.object(SQLiteWorkerStore, "finish", return_value=True) as finish:
+    def test_removed_add_option_is_rejected_before_scheduling(self):
+        # 旧 PyCharm 参数应明确报错，避免有人误以为创建了新任务，却执行了队列中的旧任务。
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
             main(["--profile", "local_v1", "--database", str(self.path), "--add"])
-        process.assert_called_once()
-        work, = process.call_args.args
-        self.assertEqual(work.ticket.run_id, self.old)
-        finish.assert_called_once()
-        self.assertIs(finish.call_args.args[0], work.ticket)
-        self.assertIs(finish.call_args.kwargs["result"], result)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.store.get(self.old), self.before)
 
-        # 新卡留在队列中。它只有创建事件，不能把它的编号当作本轮领取结果。
-        runs = self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0)
-        self.assertEqual(len(runs), 1)
-        self.assertIs(runs[0].status, WorkflowState.PENDING)
-        self.assertEqual(self.store.get(runs[0].run_id).last_seq, 1)
-        snapshot = self.store.get(self.old)
-        self.assertIs(snapshot.run.status, WorkflowState.EXECUTING)
-        self.assertEqual(snapshot.run.version, 2)
-        step, = snapshot.steps
-        self.assertIs(step.status, StepStatus.RUNNING)
-        self.assertEqual((step.owner, step.epoch, step.turn_id), ("worker-01", 1, None))
-        # 更新记录按秒显示，持有人的租约仍然精确到毫秒。
-        self.assertEqual(step.updated_at, 1000)
-        self.assertEqual(step.lease_until, 1234 + LeasePolicy().ttl_ms)
-
-    def test_default_entry_consumes_the_queue_without_creating_a_task(self):
-        # 不加 --add 时，主入口只消费已有队列。wraps 会调用真实状态机。
-        with patch("agent_workflow.workflow.worker.get_settings") as settings, \
-                patch.object(state, "transition", wraps=state.transition) as transition, \
-                patch.object(DefaultWorkflowRunner, "_process", return_value=StepResult(event=None)), \
-                patch.object(SQLiteWorkerStore, "finish", return_value=True):
-            settings.return_value = replace(get_settings(), database=self.path, default_profile="local_v1")
+    def test_default_entry_consumes_only_the_oldest_existing_task(self):
+        # 两张任务已在队列中。仅用离线模型代替网络，真实执行领取、SDK、状态机和 finish。
+        newer = submit_task(self.store, "later", now=2000)
+        queued = self.store.get(newer)
+        session_db = self.path.with_name("sessions.sqlite3")
+        prepare_session_database(session_db)
+        config = SessionConfig(storage="sqlite", database=session_db, auto_save=True)
+        model = Mock(spec=Model)
+        model.meter = None
+        model.decide.return_value = Answer("已分析")
+        harness = AgentHarness(settings=replace(harness_settings(), session=config), model=model)
+        settings = replace(get_settings(), database=self.path, default_profile="local_v1")
+        with patch("agent_workflow.workflow.worker.get_settings", return_value=settings), \
+                patch("agent_harness.AgentHarness", return_value=harness), \
+                patch.object(state, "transition", wraps=state.transition) as transition:
             main([])
-        transition.assert_called_once_with(WorkflowState.PENDING, WorkflowEvent.CLAIMED, retries_left=1)
-        self.assertIs(self.store.get(self.old).run.status, WorkflowState.EXECUTING)
+
+        # 只有回答、没有 Git 候选，执行记录应保存，工单进入 BLOCKED。第二张卡仍待执行。
+        model.decide.assert_called_once()
+        self.assertEqual(transition.call_args_list, [
+            call(WorkflowState.PENDING, WorkflowEvent.CLAIMED, retries_left=1),
+            call(WorkflowState.EXECUTING, WorkflowEvent.EXECUTION_BLOCKED, retries_left=1),
+        ])
+        snapshot = self.store.get(self.old)
+        self.assertIs(snapshot.run.status, WorkflowState.BLOCKED)
+        self.assertTrue(snapshot.run.external_session_id)
+        self.assertTrue(snapshot.steps[0].turn_id)
+        self.assertEqual(self.store.get(newer), queued)
         self.assertEqual(self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0), ())
 
     def test_empty_queue_stays_empty_on_script_and_module_start(self):

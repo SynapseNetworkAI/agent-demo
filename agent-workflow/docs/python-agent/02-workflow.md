@@ -148,7 +148,7 @@ PY
 
 ## 06 · 两个 Worker，谁能领取，谁还能提交结果？
 
-**先跟程序走一遍。** 按 [PyCharm 调试指南](../workflow-worker.md#debug) 从队列中领取一步，在 `_claim_one` 中观察 `step` 和 `ticket`，回到 `run_once` 看 `work`。需要准备数据时加 `--add`，它只登记测试卡，不指定要领取的步骤。可用 `--database` 指定独立练习库。
+**先跟程序走一遍。** 按 [PyCharm 调试指南](../workflow-worker.md#debug) 从队列中领取一步，在 `_claim_one` 中观察 `step` 和 `ticket`，回到 `run_once` 看 `work`。先在看板创建任务，确认 FastAPI 和 Worker 使用同一个工作流库。`--database` 只覆盖 Worker 的数据库路径。
 
 **再跟进事务。** 步入 [SQLiteWorkerStore](../../src/agent_workflow/workflow/sqlite_worker.py) 的 `claim`，观察 `state.transition` 计算下一状态，再看事务如何保存它。用[临时库实验](../workflow-walkthrough.md#offline)区分状态计算和写入，再做[双连接竞争实验](../workflow-claim.md)。
 
