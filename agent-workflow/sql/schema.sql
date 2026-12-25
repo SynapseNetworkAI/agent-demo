@@ -8,7 +8,9 @@
 PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
 
--- 时间一律用 UTC Unix 毫秒，避免跨时区比较租约。
+-- 绝对时间统一存为 UTC+08:00 的 YYYY-MM-DD HH:MM:SS 文本，固定宽度可直接排序。
+-- CHECK 对照 SQLite 规范化后的日期，拒绝数字时间戳和无效日期。可选字段仍允许 NULL。
+-- 旧版整数库请先离线运行 infra/migrate_timestamps.py，CREATE TABLE IF NOT EXISTS 不改变已有列类型。
 -- 任务实体见 workflow/entities.py。WorkflowRun 从 TaskSpec 继承七个任务输入字段。
 -- 一张任务卡对应一个工作流实例，run_id 同时作为看板任务编号。
 -- session_id 为跨 SDK 的逻辑标识，任务提交不需要创建或访问会话表。
@@ -51,9 +53,9 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     -- 当前候选的完整提交号。初始为空，先登记候选再切换指针，旧提交及报告仍可追溯。
     candidate_sha TEXT,  -- 当前候选提交号
     -- 用户首次提交任务的时间，重发同一创建请求时保持原值。
-    created_at    INTEGER NOT NULL,  -- 任务创建时间（UTC 毫秒）
-    -- 任务最近一次更新的时间，看板按此字段倒序展示，同一毫秒再按 run_id 排序。
-    updated_at    INTEGER NOT NULL,  -- 任务更新时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 任务创建时间（UTC+8）
+    -- 任务最近一次更新的时间，看板按此字段倒序展示，同一秒再按 run_id 排序。
+    updated_at     TEXT NOT NULL CHECK (updated_at IS datetime(updated_at, '+0 seconds')),  -- 任务更新时间（UTC+8）
     UNIQUE (submitted_by, request_id),
     FOREIGN KEY (run_id, candidate_sha) REFERENCES workflow_candidates(run_id, candidate_sha),
     CHECK (status NOT IN ('VERIFYING','WAITING_APPROVAL','DELIVERING','UNKNOWN','READY','CANCELLED')
@@ -76,23 +78,25 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     owner       TEXT,  -- 当前持有租约的 Worker
     -- 初始为 0，首次领取变为 1，过期接管变为 2，续租不增加。提交结果时据此拒绝旧持有人的写入。
     epoch       INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),  -- 领取代次
-    -- 仅 RUNNING 有值。now >= lease_until 时旧租约失效，其他 Worker 可以竞争接管该步骤。
-    lease_until INTEGER,  -- 租约到期时间（UTC 毫秒）
+    -- 仅 RUNNING 有值。将此列与 lease_fraction 合起来比较，达到截止时间后允许接管。
+    lease_until    TEXT CHECK (lease_until IS datetime(lease_until, '+0 seconds')),  -- 租约到期时间（UTC+8）
     -- 仅 EXECUTE 可填写。自研轮次由 SDK 配合 session_id 核验，外部轮次关联 workflow_agent_turns.turn_id。
     turn_id     TEXT,  -- 关联的执行轮次编号
     -- 受阻或失败时供看板展示的脱敏原因。没有错误时为空。
     error       TEXT,  -- 脱敏后的失败原因
     -- 本步骤入队时间，查询候选步骤时用于排序。重新领取同一步时保留原值。
-    created_at  INTEGER NOT NULL,  -- 步骤入队时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 步骤入队时间（UTC+8）
     -- 步骤最近一次变更时间，例如领取、接管或提交结果的时间。
-    updated_at  INTEGER NOT NULL,  -- 步骤更新时间（UTC 毫秒）
+    updated_at     TEXT NOT NULL CHECK (updated_at IS datetime(updated_at, '+0 seconds')),  -- 步骤更新时间（UTC+8）
+    -- 仅保留截止时间的小数部分，例如 09:00:00.203 对应 '203'。整秒和未领取时使用 '000'。
+    lease_fraction TEXT NOT NULL DEFAULT '000' CHECK (lease_fraction GLOB '[0-9][0-9][0-9]'),  -- 租约毫秒尾数
     PRIMARY KEY (run_id, step_id),
     UNIQUE (run_id, turn_id),
     CHECK (turn_id IS NULL OR kind = 'EXECUTE'),
     CHECK ((status = 'RUNNING' AND owner IS NOT NULL AND lease_until IS NOT NULL AND epoch > 0)
-        OR (status <> 'RUNNING' AND owner IS NULL AND lease_until IS NULL))
+        OR (status <> 'RUNNING' AND owner IS NULL AND lease_until IS NULL AND lease_fraction = '000'))
 );
-CREATE INDEX IF NOT EXISTS workflow_claim ON workflow_steps(status, lease_until, created_at);
+CREATE INDEX IF NOT EXISTS workflow_claim ON workflow_steps(status, lease_until, lease_fraction, created_at);
 
 -- 只记录外部 SDK 的执行凭据。每个执行步骤只能登记一次调用意图。
 CREATE TABLE IF NOT EXISTS workflow_agent_turns (
@@ -113,9 +117,9 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
     -- 最终回答的字符数，按 len(answer) 统计。结果尚未确认时为空，正文留在 SDK 中。
     answer_chars INTEGER CHECK (answer_chars >= 0),  -- 回答字符数
     -- 写入 STARTED 调用记录的时间，早于发送任务输入。此时尚不能确认远端已执行。
-    started_at INTEGER NOT NULL,  -- 调用登记时间（UTC 毫秒）
+    started_at     TEXT NOT NULL CHECK (started_at IS datetime(started_at, '+0 seconds')),  -- 调用登记时间（UTC+8）
     -- 收到回答并写入 COMPLETED 的时间。仍处于 STARTED 时为空。
-    completed_at INTEGER,  -- 结果确认时间（UTC 毫秒）
+    completed_at   TEXT CHECK (completed_at IS datetime(completed_at, '+0 seconds')),  -- 结果确认时间（UTC+8）
     PRIMARY KEY (run_id, step_id),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
     CHECK ((status = 'STARTED' AND completed_at IS NULL AND answer_chars IS NULL)
@@ -135,7 +139,7 @@ CREATE TABLE IF NOT EXISTS workflow_candidates (
     -- 受控的代码差异引用，由服务端解析并脱敏展示，不能作为任意文件路径打开。
     diff_ref      TEXT NOT NULL,  -- 代码差异引用
     -- 候选版本登记时间，用于追溯各次修复产生的提交。
-    created_at    INTEGER NOT NULL,  -- 候选登记时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 候选登记时间（UTC+8）
     PRIMARY KEY (run_id, candidate_sha),
     UNIQUE (run_id, step_id),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id)
@@ -156,7 +160,7 @@ CREATE TABLE IF NOT EXISTS workflow_reports (
     -- 验收器保存的原始日志或报告的受控引用，供复核时查阅。
     evidence_ref  TEXT NOT NULL,  -- 验收证据引用
     -- 报告生成时间。未做人工决定时，用它选取当前候选最近的一份报告。
-    created_at    INTEGER NOT NULL,  -- 报告生成时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 报告生成时间（UTC+8）
     CHECK (verdict <> 'PASS' OR json_array_length(checks_json) > 0),
     UNIQUE (run_id, candidate_sha, report_id, verdict),
     FOREIGN KEY (run_id, candidate_sha) REFERENCES workflow_candidates(run_id, candidate_sha)
@@ -181,7 +185,7 @@ CREATE TABLE IF NOT EXISTS workflow_approvals (
     -- 审批人补充的意见或拒绝理由，未填写时为空。
     comment        TEXT,  -- 审批意见
     -- 人工决定写入时间，记录本次授权或拒绝的发生时刻。
-    created_at     INTEGER NOT NULL,  -- 审批时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 审批时间（UTC+8）
     PRIMARY KEY (run_id, candidate_sha),
     UNIQUE (run_id, request_id),
     UNIQUE (run_id, candidate_sha, decision),
@@ -209,9 +213,9 @@ CREATE TABLE IF NOT EXISTS workflow_operations (
     -- 从远端读到的 PR 源分支头提交号，尚未查询到时可为空。用于核对交付版本。
     remote_sha    TEXT,  -- 远端源分支的头提交号
     -- 首次登记交付意图的时间，后续核对沿用同一条记录。
-    created_at    INTEGER NOT NULL,  -- 交付登记时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 交付登记时间（UTC+8）
     -- 最近一次发送、核对或更新交付状态的时间。
-    updated_at    INTEGER NOT NULL,  -- 交付更新时间（UTC 毫秒）
+    updated_at     TEXT NOT NULL CHECK (updated_at IS datetime(updated_at, '+0 seconds')),  -- 交付更新时间（UTC+8）
     UNIQUE (run_id, candidate_sha),
     FOREIGN KEY (run_id, candidate_sha, decision) REFERENCES workflow_approvals(run_id, candidate_sha, decision),
     CHECK (status <> 'CONFIRMED' OR
@@ -236,9 +240,9 @@ CREATE TABLE IF NOT EXISTS workflow_outbox (
     -- 可展示的事件摘要。不得保存密钥、完整日志或原始模型响应。
     detail        TEXT NOT NULL,  -- 可展示的事件摘要
     -- 事件随业务变更一起写入数据库的时间，待投递队列按此时间排序。
-    created_at    INTEGER NOT NULL,  -- 事件写入时间（UTC 毫秒）
+    created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 事件写入时间（UTC+8）
     -- 确认事件投递成功的时间。为空表示尚未确认，已投递的记录仍保留供时间线查询。
-    dispatched_at INTEGER,  -- 投递确认时间（UTC 毫秒）
+    dispatched_at  TEXT CHECK (dispatched_at IS datetime(dispatched_at, '+0 seconds')),  -- 投递确认时间（UTC+8）
     UNIQUE (run_id, seq),
     UNIQUE (run_id, event_type, request_id)
 );
@@ -267,8 +271,8 @@ VALUES
     ('workflow_runs', 15, 'version', '任务快照版本，防止基于过时状态提交结果'),
     ('workflow_runs', 16, 'retries_left', '剩余修复次数，接管原步骤不扣减'),
     ('workflow_runs', 17, 'candidate_sha', '当前候选提交号，未提交候选时为空'),
-    ('workflow_runs', 18, 'created_at', '任务创建时间（UTC 毫秒）'),
-    ('workflow_runs', 19, 'updated_at', '任务更新时间（UTC 毫秒）'),
+    ('workflow_runs', 18, 'created_at', '任务创建时间（UTC+8）'),
+    ('workflow_runs', 19, 'updated_at', '任务更新时间（UTC+8）'),
 
     ('workflow_steps',  1, 'run_id', '所属任务编号，关联 workflow_runs.run_id'),
     ('workflow_steps',  2, 'step_id', '任务内步骤编号，例如 execute-1，接管时沿用原编号'),
@@ -276,11 +280,12 @@ VALUES
     ('workflow_steps',  4, 'status', '步骤执行状态，可为 PENDING、RUNNING、SUCCEEDED 或 FAILED'),
     ('workflow_steps',  5, 'owner', '当前持有租约的 Worker，仅在 RUNNING 时填写'),
     ('workflow_steps',  6, 'epoch', '领取代次，初始为 0，领取或接管加 1，续租不变'),
-    ('workflow_steps',  7, 'lease_until', '租约到期时间（UTC 毫秒），到达该时刻即可竞争接管'),
+    ('workflow_steps',  7, 'lease_until', '租约到期时间（UTC+8），与 lease_fraction 合起来判断到期'),
     ('workflow_steps',  8, 'turn_id', '关联的执行轮次编号，仅 EXECUTE 可填写'),
     ('workflow_steps',  9, 'error', '脱敏后的失败原因，供看板展示'),
-    ('workflow_steps', 10, 'created_at', '步骤入队时间（UTC 毫秒），同一步重领时保持不变'),
-    ('workflow_steps', 11, 'updated_at', '步骤更新时间（UTC 毫秒），领取、接管或提交结果时更新'),
+    ('workflow_steps', 10, 'created_at', '步骤入队时间（UTC+8），同一步重领时保持不变'),
+    ('workflow_steps', 11, 'updated_at', '步骤更新时间（UTC+8），领取、接管或提交结果时更新'),
+    ('workflow_steps', 12, 'lease_fraction', '租约毫秒尾数，三位数字，与 lease_until 合起来判断到期'),
 
     ('workflow_agent_turns',  1, 'run_id', '所属任务编号，与 step_id 共同标识一次执行'),
     ('workflow_agent_turns',  2, 'step_id', '调用外部 SDK 的步骤编号，同一步只登记一次'),
@@ -290,15 +295,15 @@ VALUES
     ('workflow_agent_turns',  6, 'external_turn', '外部 SDK 轮次序号，取自 turn/end 通知'),
     ('workflow_agent_turns',  7, 'prompt_chars', '输入字符数，按 len(prompt) 统计'),
     ('workflow_agent_turns',  8, 'answer_chars', '回答字符数，未确认时为空'),
-    ('workflow_agent_turns',  9, 'started_at', '调用登记时间（UTC 毫秒），登记后才发送输入'),
-    ('workflow_agent_turns', 10, 'completed_at', '结果确认时间（UTC 毫秒），STARTED 时为空'),
+    ('workflow_agent_turns',  9, 'started_at', '调用登记时间（UTC+8），登记后才发送输入'),
+    ('workflow_agent_turns', 10, 'completed_at', '结果确认时间（UTC+8），STARTED 时为空'),
 
     ('workflow_candidates',  1, 'run_id', '所属任务编号，与 candidate_sha 组成主键'),
     ('workflow_candidates',  2, 'candidate_sha', '候选提交号，完整 Git 提交哈希'),
     ('workflow_candidates',  3, 'step_id', '产出候选的步骤编号，每步最多一个候选'),
     ('workflow_candidates',  4, 'source_branch', '候选提交所在分支，作为草稿 PR 的源分支'),
     ('workflow_candidates',  5, 'diff_ref', '代码差异引用，由服务端解析'),
-    ('workflow_candidates',  6, 'created_at', '候选登记时间（UTC 毫秒）'),
+    ('workflow_candidates',  6, 'created_at', '候选登记时间（UTC+8）'),
 
     ('workflow_reports',  1, 'report_id', '验收报告编号，同一候选复测时生成新编号'),
     ('workflow_reports',  2, 'run_id', '所属任务编号'),
@@ -306,7 +311,7 @@ VALUES
     ('workflow_reports',  4, 'verdict', '验收结论，通过、失败或证据不足'),
     ('workflow_reports',  5, 'checks_json', '逐项检查结果，JSON 数组包含检查项及是否通过'),
     ('workflow_reports',  6, 'evidence_ref', '验收证据引用，用于查阅原始日志或报告'),
-    ('workflow_reports',  7, 'created_at', '报告生成时间（UTC 毫秒）'),
+    ('workflow_reports',  7, 'created_at', '报告生成时间（UTC+8）'),
 
     ('workflow_approvals',  1, 'run_id', '所属任务编号'),
     ('workflow_approvals',  2, 'candidate_sha', '被审批的提交号，候选变化后需要重新审批'),
@@ -316,7 +321,7 @@ VALUES
     ('workflow_approvals',  6, 'reviewer', '审批人，由服务端确认身份'),
     ('workflow_approvals',  7, 'decision', '审批决定，APPROVE 同意交付，REJECT 拒绝'),
     ('workflow_approvals',  8, 'comment', '审批意见，可留空'),
-    ('workflow_approvals',  9, 'created_at', '审批时间（UTC 毫秒）'),
+    ('workflow_approvals',  9, 'created_at', '审批时间（UTC+8）'),
 
     ('workflow_operations',  1, 'operation_id', '交付操作编号，结果未知时沿用该编号核对'),
     ('workflow_operations',  2, 'run_id', '所属任务编号，确定交付仓库和目标分支'),
@@ -326,8 +331,8 @@ VALUES
     ('workflow_operations',  6, 'pr_number', '草稿 PR 编号，确认交付时必填'),
     ('workflow_operations',  7, 'pr_url', '草稿 PR 链接，确认交付时必填'),
     ('workflow_operations',  8, 'remote_sha', '远端源分支的头提交号，确认交付时须与候选一致'),
-    ('workflow_operations',  9, 'created_at', '交付登记时间（UTC 毫秒）'),
-    ('workflow_operations', 10, 'updated_at', '交付更新时间（UTC 毫秒）'),
+    ('workflow_operations',  9, 'created_at', '交付登记时间（UTC+8）'),
+    ('workflow_operations', 10, 'updated_at', '交付更新时间（UTC+8）'),
 
     ('workflow_outbox',  1, 'event_id', '全局事件编号，消费者据此去重'),
     ('workflow_outbox',  2, 'run_id', '所属任务编号，用于查询任务时间线'),
@@ -336,7 +341,7 @@ VALUES
     ('workflow_outbox',  5, 'run_version', '事件发生时的任务版本，用于判断是否刷新任务'),
     ('workflow_outbox',  6, 'request_id', '触发事件的请求编号，内部事件可为空'),
     ('workflow_outbox',  7, 'detail', '可展示的事件摘要，不包含密钥和原始响应'),
-    ('workflow_outbox',  8, 'created_at', '事件写入时间（UTC 毫秒）'),
-    ('workflow_outbox',  9, 'dispatched_at', '投递确认时间（UTC 毫秒），为空表示尚未确认');
+    ('workflow_outbox',  8, 'created_at', '事件写入时间（UTC+8）'),
+    ('workflow_outbox',  9, 'dispatched_at', '投递确认时间（UTC+8），为空表示尚未确认');
 
 COMMIT;

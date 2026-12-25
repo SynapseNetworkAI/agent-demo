@@ -4,6 +4,7 @@ import sqlite3
 from collections.abc import Callable
 from uuid import uuid4
 
+from ..db_time import db_time, lease_parts
 from .entities import WorkflowRun, WorkflowStep
 from .runner import ExecutionInterrupted
 from .sqlite_tasks import SQLiteTaskStore
@@ -23,9 +24,10 @@ class ExecutionJournal(SQLiteTaskStore):
             SELECT 1 FROM workflow_runs r JOIN workflow_steps s ON r.run_id=s.run_id
             WHERE r.run_id=? AND r.session_id=? AND r.version=? AND r.harness_profile=?
               AND r.status='EXECUTING' AND s.step_id=? AND s.kind='EXECUTE'
-              AND s.status='RUNNING' AND s.owner=? AND s.epoch=? AND s.lease_until>?
+              AND s.status='RUNNING' AND s.owner=? AND s.epoch=?
+              AND (s.lease_until, s.lease_fraction) > (?, ?)
         """, (run.run_id, run.session_id, run.version, self.profile,
-              step.step_id, step.owner, step.epoch, now)).fetchone()
+              step.step_id, step.owner, step.epoch, *lease_parts(now))).fetchone()
         if not row or step.run_id != run.run_id or run.harness_profile != self.profile:
             raise ExecutionConflict("执行权已失效或任务不属于此配置")
 
@@ -50,7 +52,7 @@ class ExecutionJournal(SQLiteTaskStore):
                 (run_id, step_id, turn_id, epoch, status, prompt_chars, started_at)
                 VALUES (?, ?, ?, ?, 'STARTED', ?, ?)
                 ON CONFLICT(run_id, step_id) DO NOTHING
-            """, (run.run_id, step.step_id, turn_id, step.epoch, len(prompt), now))
+            """, (run.run_id, step.step_id, turn_id, step.epoch, len(prompt), db_time(now)))
             if inserted.rowcount != 1:
                 raise ExecutionConflict("此步骤已有执行记录，先核对结果，禁止重复发送")
         return turn_id
@@ -70,6 +72,6 @@ class ExecutionJournal(SQLiteTaskStore):
                 UPDATE workflow_agent_turns
                 SET status='COMPLETED', external_turn=?, answer_chars=?, completed_at=?
                 WHERE run_id=? AND step_id=? AND turn_id=? AND epoch=? AND status='STARTED'
-            """, (external_turn, len(answer), now, run.run_id, step.step_id, turn_id, step.epoch))
+            """, (external_turn, len(answer), db_time(now), run.run_id, step.step_id, turn_id, step.epoch))
             if updated.rowcount != 1:
                 raise ExecutionConflict("执行记录缺失或已经确认")

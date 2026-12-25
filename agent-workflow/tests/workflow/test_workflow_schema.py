@@ -26,27 +26,27 @@ class WorkflowSchemaTests(unittest.TestCase):
             (session_id, submitted_by, request_id, title, criteria, kind, priority, agent,
              repository, target_branch, created_at, updated_at)
         VALUES (?, 'cliff', ?, '磁盘告警', '边界测试', '缺陷修复', '高', 'Code Agent',
-                'agent-demo', 'main', 1, 1)
+                'agent-demo', 'main', '2026-12-25 08:00:01', '2026-12-25 08:00:01')
     """
     INSERT_STEP = """
         INSERT INTO workflow_steps
             (run_id, step_id, kind, turn_id, created_at, updated_at)
-        VALUES (1, ?, ?, ?, 1, 1)
+        VALUES (1, ?, ?, ?, '2026-12-25 08:00:01', '2026-12-25 08:00:01')
     """
     INSERT_REPORT = """
         INSERT INTO workflow_reports
             (report_id, run_id, candidate_sha, verdict, checks_json, evidence_ref, created_at)
-        VALUES (?, 1, ?, ?, ?, 'evidence-1', 3)
+        VALUES (?, 1, ?, ?, ?, 'evidence-1', '2026-12-25 08:00:03')
     """
     INSERT_APPROVAL = """
         INSERT INTO workflow_approvals
             (run_id, candidate_sha, report_id, request_id, reviewer, decision, created_at)
-        VALUES (1, ?, ?, ?, 'reviewer', ?, 4)
+        VALUES (1, ?, ?, ?, 'reviewer', ?, '2026-12-25 08:00:04')
     """
     INSERT_OPERATION = """
         INSERT INTO workflow_operations
             (operation_id, run_id, candidate_sha, status, created_at, updated_at)
-        VALUES (?, 1, ?, 'PENDING', 5, 5)
+        VALUES (?, 1, ?, 'PENDING', '2026-12-25 08:00:05', '2026-12-25 08:00:05')
     """
 
     def add_candidate(self):
@@ -54,8 +54,13 @@ class WorkflowSchemaTests(unittest.TestCase):
         self.db.execute("""
             INSERT INTO workflow_candidates
                 (run_id, candidate_sha, step_id, source_branch, diff_ref, created_at)
-            VALUES (1, ?, 'execute-1', 'agent/ag-1', 'diff-1', 2)
+            VALUES (1, ?, 'execute-1', 'agent/ag-1', 'diff-1', '2026-12-25 08:00:02')
         """, (self.SHA,))
+
+    def test_time_fields_require_a_valid_calendar_date_and_whole_seconds(self):
+        for invalid in (1798167757726, "2026-02-30 10:00:00", "2026-12-25", "2026-12-25 10:00:00.001"):
+            with self.subTest(value=invalid), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute("UPDATE workflow_runs SET created_at=?", (invalid,))
 
     def test_one_session_per_task_and_duplicate_submissions(self):
         # 会话标识须非空且对任务唯一。登记时 SDK 还没有生成任何消息。
@@ -128,7 +133,7 @@ class WorkflowSchemaTests(unittest.TestCase):
     def test_events_have_unique_sequence_and_request_key(self):
         insert = """INSERT INTO workflow_outbox
                     (event_id, run_id, seq, event_type, run_version, request_id, detail, created_at)
-                    VALUES (?, 1, ?, 'SUBMITTED', 1, ?, '已受理', 1)"""
+                    VALUES (?, 1, ?, 'SUBMITTED', 1, ?, '已受理', '2026-12-25 08:00:01')"""
         self.db.execute(insert, ("e1", 1, "req-1"))
         for values in (("e2", 1, "req-2"), ("e3", 2, "req-1")):
             with self.assertRaises(sqlite3.IntegrityError):

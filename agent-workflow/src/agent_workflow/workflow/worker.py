@@ -27,7 +27,7 @@ from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, Worker
 
 logger = logging.getLogger(__name__)
 
-# 持久化的租约使用 UTC Unix 毫秒。测试传入可控时钟，避免真的等待几十秒。
+# Worker 以 Unix 毫秒计算租期，存储层负责转换为日期文本和毫秒尾数。测试可传入可控时钟。
 ClockMs = Callable[[], int]
 
 

@@ -97,7 +97,8 @@ class WorkerEntryTests(unittest.TestCase):
         # 创建、查询、领取、状态机和 get 全部使用真实 SQLite。
         # 只替换后续尚待手写的两个方法，确保 run_once 确实走到处理和提交。
         result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="没有产出候选")
-        with patch.object(DefaultWorkflowRunner, "_process", return_value=result) as process, \
+        with patch("agent_workflow.workflow.worker.now_ms", return_value=1234), \
+                patch.object(DefaultWorkflowRunner, "_process", return_value=result) as process, \
                 patch.object(SQLiteWorkerStore, "finish", return_value=True) as finish:
             main(["--profile", "local_v1", "--database", str(self.path), "--add"])
         process.assert_called_once()
@@ -118,7 +119,9 @@ class WorkerEntryTests(unittest.TestCase):
         step, = snapshot.steps
         self.assertIs(step.status, StepStatus.RUNNING)
         self.assertEqual((step.owner, step.epoch, step.turn_id), ("worker-01", 1, None))
-        self.assertEqual(step.lease_until - step.updated_at, LeasePolicy().ttl_ms)
+        # 更新记录按秒显示，持有人的租约仍然精确到毫秒。
+        self.assertEqual(step.updated_at, 1000)
+        self.assertEqual(step.lease_until, 1234 + LeasePolicy().ttl_ms)
 
     def test_default_entry_consumes_the_queue_without_creating_a_task(self):
         # 不加 --add 时，主入口只消费已有队列。wraps 会调用真实状态机。

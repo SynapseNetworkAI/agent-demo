@@ -22,6 +22,20 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./infra/start.sh worker --profile ds_v1
 ```
 
+## 时间格式与旧库迁移
+
+SQLite 的 14 个时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
+
+租约到期需要精确到毫秒。例如 `lease_until = '2026-12-25 11:09:10'`、`lease_fraction = '203'` 表示在该秒的第 203 毫秒到期。Worker 比较这两列，避免提前接管。`epoch` 是领取代次，首次领取为 1，接管后递增。
+
+只有旧版整数时间库需要迁移。先停止使用该库的 API 和 Worker，在 `agent-workflow/` 下执行以下命令，成功后再启动服务。
+
+```sh
+../.venv/bin/python infra/migrate_timestamps.py
+```
+
+[离线迁移脚本](infra/migrate_timestamps.py) 默认读取配置中的库，也可用 `--database data/worker-practice.sqlite3` 指定练习库。脚本在数据库同目录的 `backups/` 中保存完整原库，再用一个事务转换数据，核对行内容、外键和完整性。失败会回滚，重复运行会跳过已迁移的库。
+
 ## 查看字段说明
 
 在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。已有数据库可重新运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图，保留原表和数据。

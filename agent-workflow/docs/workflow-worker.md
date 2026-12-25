@@ -358,7 +358,7 @@ sequenceDiagram
 
 ## 6. 两个 Worker 同时查到一条记录
 
-设租期为 30 秒。下表使用相对时间，真实字段是 UTC Unix 毫秒。示例故意让 A 的心跳中断。
+设租期为 30 秒。下表使用相对时间，Worker 接口使用 Unix 毫秒。SQLite 用东八区的日期时间文本和三位毫秒尾数保存[租约截止时间](workflow-claim.md)。示例故意让 A 的心跳中断。
 
 ```mermaid
 sequenceDiagram

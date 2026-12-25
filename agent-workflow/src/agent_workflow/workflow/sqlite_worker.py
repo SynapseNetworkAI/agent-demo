@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
+from ..db_time import lease_parts
 from . import state
 from .entities import StepKind, StepStatus, WorkflowStep
 from .sqlite_tasks import SQLiteTaskStore, _step
@@ -51,7 +52,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
         先按 supported_kinds、任务阶段、步骤状态和同任务互斥条件过滤，再按
         创建时间与稳定的主键顺序选取。可领取的包括待执行步骤以及已到期的
-        RUNNING 步骤。到期条件包含等号，now 与 lease_until 都是 UTC 毫秒。
+        RUNNING 步骤。接口使用 Unix 毫秒，SQL 按东八区时间文本和毫秒尾数比较，含等号。
         这里得到的只是某一时刻的快照。即使只有一个 Worker，仍要经过 claim。
         """
         # 断点 3。只读事务结束后，其他 Worker 仍可能先领走这一步。
@@ -63,7 +64,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         """next_step 找队首，claim 在持有写锁的同一连接上复查指定的复合主键。"""
         # 每个问号绑定一个值。只拼接占位符和固定 SQL 片段，业务数据单独传入。
         placeholders = ", ".join("?" for _ in self.supported_kinds)
-        params: list[object] = [*self.supported_kinds, self.profile, now]
+        params: list[object] = [*self.supported_kinds, self.profile, *lease_parts(now)]
         # next_step 不限定任务。只有 claim 复查已选中的步骤时才传入复合主键。
         target_filter = ""
         if target is not None:
@@ -83,7 +84,8 @@ class SQLiteWorkerStore(SQLiteTaskStore):
               AND r.status IN ('PENDING', 'EXECUTING')
               AND (
                   s.status = 'PENDING'
-                  OR (r.status = 'EXECUTING' AND s.status = 'RUNNING' AND s.lease_until <= ?)
+                  OR (r.status = 'EXECUTING' AND s.status = 'RUNNING'
+                      AND (s.lease_until, s.lease_fraction) <= (?, ?))
               )
               AND NOT EXISTS (
                   SELECT 1 FROM workflow_steps AS other
@@ -138,14 +140,17 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 # 同一个事务内写入三份事实。epoch 区分同一步的新旧持有人，
                 # version 区分任务快照。两次 UPDATE 都必须恰好命中一行。
                 deadline = now + ttl
+                timestamp, fraction = lease_parts(now)
                 updated_step = db.execute("""
                     UPDATE workflow_steps
                     SET status = 'RUNNING', owner = ?, epoch = epoch + 1,
-                        lease_until = ?, updated_at = ?
+                        lease_until = ?, lease_fraction = ?, updated_at = ?
                     WHERE run_id = ? AND step_id = ? AND epoch = ? AND status = ?
-                      AND (status = 'PENDING' OR (status = 'RUNNING' AND lease_until <= ?))
+                      AND (status = 'PENDING' OR (status = 'RUNNING'
+                           AND (lease_until, lease_fraction) <= (?, ?)))
                     RETURNING epoch
-                """, (worker, deadline, now, run_id, step_id, step.epoch, step.status, now)).fetchone()
+                """, (worker, *lease_parts(deadline), timestamp, run_id, step_id,
+                      step.epoch, step.status, timestamp, fraction)).fetchone()
                 if updated_step is None:
                     raise _ClaimConflict
 
@@ -153,7 +158,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                     UPDATE workflow_runs SET status = ?, version = version + 1, updated_at = ?
                     WHERE run_id = ? AND version = ? AND status = ?
                     RETURNING version
-                """, (next_state, now, run_id, run["version"], current)).fetchone()
+                """, (next_state, timestamp, run_id, run["version"], current)).fetchone()
                 if updated_run is None:
                     raise _ClaimConflict
 
@@ -164,7 +169,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                     SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?
                     FROM workflow_outbox WHERE run_id = ?
                 """, (str(uuid4()), run_id, event_type, updated_run["version"],
-                      f"已领取步骤 {step_id}，第 {updated_step['epoch']} 次领取", now, run_id))
+                      f"已领取步骤 {step_id}，第 {updated_step['epoch']} 次领取", timestamp, run_id))
         except _ClaimConflict:
             return None
 
@@ -213,14 +218,15 @@ class SQLiteWorkerStore(SQLiteTaskStore):
             if snapshot is not None and self.has_saved_turn(snapshot.run.session_id, result.turn_id):
                 confirmed_session = snapshot.run.session_id
 
+        timestamp, fraction = lease_parts(now)
         with self._transaction(write=True) as db:
             row = db.execute("""
                 SELECT r.retries_left, r.session_id, r.external_session_id
                 FROM workflow_steps s JOIN workflow_runs r ON r.run_id=s.run_id
                 WHERE s.run_id=? AND s.step_id=? AND s.kind='EXECUTE' AND s.status='RUNNING'
-                  AND s.owner=? AND s.epoch=? AND s.lease_until>? AND r.version=?
+                  AND s.owner=? AND s.epoch=? AND (s.lease_until, s.lease_fraction) > (?, ?) AND r.version=?
                   AND r.status='EXECUTING' AND r.harness_profile=?
-            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch, now,
+            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch, timestamp, fraction,
                   ticket.run_version, self.profile)).fetchone()
             if row is None or ticket.lease_until <= now:
                 return False
@@ -246,17 +252,17 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 event = result.event.value
             reason = result.error or "未取得可验收的候选提交"
             db.execute("""
-                UPDATE workflow_steps SET status='FAILED', owner=NULL, lease_until=NULL,
+                UPDATE workflow_steps SET status='FAILED', owner=NULL, lease_until=NULL, lease_fraction='000',
                     turn_id=?, error=?, updated_at=? WHERE run_id=? AND step_id=?
-            """, (result.turn_id, reason, now, ticket.run_id, ticket.step_id))
+            """, (result.turn_id, reason, timestamp, ticket.run_id, ticket.step_id))
             db.execute("""
                 UPDATE workflow_runs SET status=?, version=version+1, updated_at=? WHERE run_id=?
-            """, (status, now, ticket.run_id))
+            """, (status, timestamp, ticket.run_id))
             db.execute("""
                 INSERT INTO workflow_outbox
                     (event_id, run_id, seq, event_type, run_version, detail, created_at)
                 SELECT ?, ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?
                 FROM workflow_outbox WHERE run_id=?
             """, (str(uuid4()), ticket.run_id, event, ticket.run_version + 1,
-                  reason, now, ticket.run_id))
+                  reason, timestamp, ticket.run_id))
             return True

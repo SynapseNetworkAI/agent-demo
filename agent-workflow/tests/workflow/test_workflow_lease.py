@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from agent_workflow.database import open_database
+from agent_workflow.db_time import db_time
 from agent_workflow.workflow.entities import StepKind, StepStatus, TaskSpec, WorkflowStep
 from agent_workflow.workflow.sqlite_tasks import SQLiteTaskStore
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
@@ -105,7 +106,7 @@ class NextStepTests(unittest.TestCase):
             self.db.execute("""
                 INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?)
-            """, (run_id, step_id, StepKind.EXECUTE, created_at, created_at))
+            """, (run_id, step_id, StepKind.EXECUTE, db_time(created_at), db_time(created_at)))
 
     def mark_running(self, run_id: int, step_id: str = "execute-1"):
         """模拟已有租约，截止点固定为 30000 毫秒。查询测试与 claim 测试相互独立。"""
@@ -117,9 +118,9 @@ class NextStepTests(unittest.TestCase):
             """, (WorkflowState.EXECUTING, run_id))
             self.db.execute("""
                 UPDATE workflow_steps
-                SET status=?, owner='worker-a', epoch=1, lease_until=30000, updated_at=100
+                SET status=?, owner='worker-a', epoch=1, lease_until=?, updated_at=?
                 WHERE run_id=? AND step_id=?
-            """, (StepStatus.RUNNING, run_id, step_id))
+            """, (StepStatus.RUNNING, db_time(30000), db_time(100), run_id, step_id))
 
     def assert_candidate(self, run_id: int, step_id: str = "execute-1", *, now: int = 1000):
         """用已知的复合主键从原始快照取期望值，不在测试里重新实现筛选或排序。"""
@@ -182,7 +183,7 @@ class NextStepTests(unittest.TestCase):
             self.db.execute("""
                 INSERT INTO workflow_candidates
                     (run_id, candidate_sha, step_id, source_branch, diff_ref, created_at)
-                VALUES (?, ?, 'execute-1', 'agent/test', 'diff-1', 20)
+                VALUES (?, ?, 'execute-1', 'agent/test', 'diff-1', '1970-01-01 08:00:00')
             """, (run_id, sha))
         self.add_pending_step(run_id, "execute-2", created_at=30)
         for state in (WorkflowState.VERIFYING, WorkflowState.WAITING_APPROVAL,
@@ -248,8 +249,8 @@ class NextStepTests(unittest.TestCase):
         second = submit_task(self.tasks, "second", now=20)
         # 第一张卡创建较早，但它的步骤较晚入队。排序必须取步骤表的时间。
         with self.db:
-            self.db.execute("UPDATE workflow_steps SET created_at=30, updated_at=30 WHERE run_id=?",
-                            (first,))
+            self.db.execute("UPDATE workflow_steps SET created_at=?, updated_at=? WHERE run_id=?",
+                            (db_time(3000), db_time(3000), first))
         self.assert_candidate(second)
 
     def test_equal_times_use_run_id_then_step_id(self):
@@ -306,7 +307,7 @@ class ClaimTests(unittest.TestCase):
         with self.db:
             self.db.execute("""
                 INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
-                VALUES (?, 'execute-2', 'EXECUTE', 30, 30)
+                VALUES (?, 'execute-2', 'EXECUTE', '1970-01-01 08:00:00', '1970-01-01 08:00:00')
             """, (self.run_id,))
         self.assertIsNone(self.store.claim(self.run_id, "execute-1", "B", now=109, ttl=100))
         self.assertIsNone(self.store.claim(self.run_id, "execute-2", "B", now=110, ttl=100))
@@ -321,7 +322,7 @@ class ClaimTests(unittest.TestCase):
             self.db.execute("UPDATE workflow_steps SET status='SUCCEEDED' WHERE run_id=?", (self.run_id,))
             self.db.execute("""
                 INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
-                VALUES (?, 'execute-2', 'EXECUTE', 30, 30)
+                VALUES (?, 'execute-2', 'EXECUTE', '1970-01-01 08:00:00', '1970-01-01 08:00:00')
             """, (self.run_id,))
         ticket = self.store.claim(self.run_id, "execute-2", "A", now=50, ttl=100)
         self.assertEqual(ticket.step_id, "execute-2")

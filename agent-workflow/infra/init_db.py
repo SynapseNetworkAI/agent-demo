@@ -26,6 +26,10 @@ def initialize(target: Path) -> None:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if tables.intersection({"sessions", "messages", "context_summaries"}):
             raise ValueError("检测到自研会话表，请为 agent-workflow 指定独立数据库")
+        # 旧表需要转换现有数据。先提示迁移，避免在旧表上创建引用新字段的索引。
+        if any(name == "created_at" and kind.upper() == "INTEGER"
+               for _, name, kind, *_ in db.execute("PRAGMA table_info(workflow_runs)")):
+            raise ValueError("请先离线执行 infra/migrate_timestamps.py，转换历史毫秒时间戳")
         db.executescript(schema)
         # 已有表不会被 CREATE TABLE IF NOT EXISTS 改写。离线确认关键字段存在即可。
         db.execute("SELECT harness_profile, external_session_id FROM workflow_runs LIMIT 0")
