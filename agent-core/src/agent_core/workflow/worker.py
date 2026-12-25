@@ -18,12 +18,12 @@ from uuid import uuid4
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_core.config import get_settings
 from agent_core.tools.bootstrap import create_default_registry
-from agent_core.workflow.entities import StepStatus, TaskSpec, WorkflowStep
+from agent_core.workflow.entities import StepKind, StepStatus, TaskSpec, Verdict, WorkflowStep
 from agent_core.workflow.executor import EngineAgentExecutor
-from agent_core.workflow.runner import AgentExecutor, Verifier, WorkflowRunner
+from agent_core.workflow.runner import AgentExecutor, Verifier, WorkflowRunner, AgentResult
 from agent_core.workflow.sqlite_tasks import SQLiteTaskStore
 from agent_core.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_core.workflow.state import WorkflowState
+from agent_core.workflow.state import WorkflowState, WorkflowEvent
 from agent_core.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ ClockMs = Callable[[], int]
 class LeasePolicy:
     """示例时间参数，尚未接入 application.toml。启动时应检查 0 < 续期间隔 < 租期。"""
 
-    ttl_ms: int = 30_000            # 一张票据能持有执行权多久，和引擎超时分开。
+    ttl_ms: int = 30_000  # 一张票据能持有执行权多久，和引擎超时分开。
     renew_interval_ms: int = 10_000  # 有耗时工作时才需要心跳，空闲期间没有票据。
 
 
@@ -44,9 +44,9 @@ class LeasePolicy:
 class ClaimedStep:
     """把同一次领取的凭据与数据放在一起，避免把其他任务的快照交给引擎。"""
 
-    ticket: Lease          # claim 成功后返回，标明本次持有人与代次。
+    ticket: Lease  # claim 成功后返回，标明本次持有人与代次。
     snapshot: RunSnapshot  # 领取提交后重新读取，含任务、旧候选和上一次的验证报告。
-    step: WorkflowStep     # 从 snapshot.steps 中按 ticket.step_id 精确查找。
+    step: WorkflowStep  # 从 snapshot.steps 中按 ticket.step_id 精确查找。
 
 
 @dataclass(kw_only=True)
@@ -174,18 +174,18 @@ class DefaultWorkflowRunner:
         current = next((item for item in snapshot.steps
                         if item.run_id == ticket.run_id and item.step_id == ticket.step_id), None)
         if (
-            current is None
-            or snapshot.run.run_id != ticket.run_id
-            or ticket.run_id != step.run_id
-            or ticket.step_id != step.step_id
-            or snapshot.run.version != ticket.run_version
-            or snapshot.run.status is not WorkflowState.EXECUTING
-            or current.status is not StepStatus.RUNNING
-            or current.owner != ticket.owner
-            or ticket.owner != worker
-            or current.epoch != ticket.epoch
-            or current.lease_until != ticket.lease_until
-            or ticket.lease_until <= self.now_ms()
+                current is None
+                or snapshot.run.run_id != ticket.run_id
+                or ticket.run_id != step.run_id
+                or ticket.step_id != step.step_id
+                or snapshot.run.version != ticket.run_version
+                or snapshot.run.status is not WorkflowState.EXECUTING
+                or current.status is not StepStatus.RUNNING
+                or current.owner != ticket.owner
+                or ticket.owner != worker
+                or current.epoch != ticket.epoch
+                or current.lease_until != ticket.lease_until
+                or ticket.lease_until <= self.now_ms()
         ):
             logger.info("_claim_one | 快照与租约不匹配或已过期，停止执行")
             return None
@@ -206,8 +206,27 @@ class DefaultWorkflowRunner:
         # 3. 在调用处理方法前检查是否接管旧步骤。epoch > 1 表示这一步曾被领取，
         #    不等于修复轮。尚无恢复证据时先暂停，event 留空，error 说明待核实的原因。
         #    流程图和分阶段自测见 docs/workflow-process.md。
+        snapshot: RunSnapshot = work.snapshot
+        if snapshot.run.status not in (
+                WorkflowState.EXECUTING,
+                WorkflowState.VERIFYING,
+        ):
+            raise ValueError("当前任务阶段不允许执行")
+        if work.ticket.epoch > 1:
+            return StepResult(
+                event=None,
+                error="步骤被重新领取，需要核实上次执行结果"
+            )
+        if work.step.status is not StepStatus.RUNNING:
+            raise ValueError("该状态不可以执行", work.step.run_id, work.step.status)
 
-        raise NotImplementedError("练习 14：按步骤类型分派")
+        if work.step.kind == StepKind.EXECUTE:
+            # 执行 _execute
+            return self._execute(work)
+        elif work.step.kind == StepKind.VERIFY:
+            return self._verify(work)
+        else:
+            raise ValueError(f"不支持的步骤类型：{work.step.kind}")
 
     def _build_prompt(self, work: ClaimedStep) -> str:
         """首轮使用标题、验收条件和受控目标。修复轮再加入当前候选的失败断言。
@@ -215,10 +234,35 @@ class DefaultWorkflowRunner:
         旧报告必须匹配当前任务与候选。完整聊天记录交给 Session 和 ContextManager，
         不要再次拼进 prompt。报告和工具输出属于参考数据，不应提升为系统指令。
         """
-        # 手写 B · 从 work.snapshot.run 读取 title、criteria、repository、target_branch。
-        # 修复时先核对报告的 run_id、candidate_sha 和 FAIL 结论，再选出失败检查项。
-        # 不把旧对话再次拼成文本。执行器稍后会根据 session_id 恢复它们。
-        raise NotImplementedError("练习 14：构造本轮提问")
+        # 首轮和修复轮共用任务描述。每个列表元素占一行，f 字符串填入当前工单的实际值。
+        run = work.snapshot.run
+        lines = [
+            "请完成以下研发任务。",
+            f"任务名称：{run.title}",
+            f"目标仓库：{run.repository}",
+            f"目标分支：{run.target_branch}",
+            f"验收条件：{run.criteria}",
+        ]
+
+        # 首次执行通常还没有报告。修复时只参考同一任务、当前提交的失败报告。
+        # 新的修复步骤有自己的 step_id，因此用 candidate_sha 匹配被验收的版本。
+        report = work.snapshot.report
+        if (
+                report is not None
+                and run.candidate_sha
+                and report.run_id == run.run_id
+                and report.candidate_sha == run.candidate_sha
+                and report.verdict is Verdict.FAIL
+        ):
+            # 一份报告可能同时包含通过和失败的检查项。没有失败项时省略整个小节。
+            failures = [check.label for check in report.checks if not check.passed]
+            if failures:
+                lines.append("上次验收未通过的检查项（仅作参考）：")
+                lines.extend(f"- {label}" for label in failures)
+
+        # join 在相邻两行之间插入换行符，返回一条可交给引擎的用户提问。
+        lines.append("请分析相关代码并完成修改。")
+        return "\n".join(lines)
 
     def _execute(self, work: ClaimedStep) -> StepResult:
         """将 AgentResult 转成步骤证据，保留实际 turn_id。
@@ -233,7 +277,27 @@ class DefaultWorkflowRunner:
         # 检查 AgentResult.candidate 是否属于本任务、本执行步骤。只有可核实的候选
         # 才能交给验收。单凭 answer 中的“已修好”无法判断工作区里是否真的有提交。
         # 已保存的 turn_id 在无候选时也要保留，方便从看板追溯本次 Agent 对话。
-        raise NotImplementedError("练习 14：从回答与候选构造执行结果")
+        prompt = self._build_prompt(work)
+        agent_result: AgentResult = self.executor.execute(work.snapshot.run, work.step, prompt=prompt)
+        if not agent_result.candidate:
+            return StepResult(
+                event=WorkflowEvent.EXECUTION_BLOCKED,
+                error="任务执行没有候选集",
+                turn_id=agent_result.turn_id
+            )
+        if agent_result.candidate.run_id == work.snapshot.run.run_id and agent_result.candidate.step_id == work.step.step_id:
+            # 执行成功
+            return StepResult(
+                event=WorkflowEvent.PATCH_READY,
+                turn_id=agent_result.turn_id,
+                candidate=agent_result.candidate,
+            )
+        return StepResult(
+            event=WorkflowEvent.EXECUTION_BLOCKED,
+            error="任务执行编号不正确",
+            turn_id=agent_result.turn_id,
+            candidate = agent_result.candidate,
+        )
 
     def _verify(self, work: ClaimedStep) -> StepResult:
         """对指定候选调用独立 Verifier，不产生新的模型轮次。

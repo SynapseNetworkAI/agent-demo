@@ -51,16 +51,32 @@ class EngineAgentExecutor:
         异常退出或保存失败要交给外层处理，禁止把未提交的轮次标成执行成功。
         这里不调用 transition，不领取下一步，也不直接修改工作流表。
         """
-        # 手写 E · 参考 docs/workflow-process.md 和 tests.workflow.executor_lab。
-        # 1. 复用注入的模型。未注入时才通过工厂创建。向引擎传 registry.tools()，
-        #    这里需要可执行函数，registry.schemas() 只描述工具，不能用于实际调用。
-        # 2. run 参数是 WorkflowRun 实体。建议按模块名访问 engine.run，避免同名遮蔽。
-        #    SessionManager 使用 settings.session，ContextManager 使用同一 model 和 settings。
-        # 3. 进入会话后、调用引擎前记录 start。传入同一会话、上下文管理器、
-        #    settings.agent.max_steps 和 timeout。引擎自己追加 user，外层不要重复追加。
-        # 4. 引擎返回文本后仍在会话内核对新增轮次。退出 with 时才发生自动保存。
-        #    工作流要求 SQLite 自动保存。保存失败不能继续读取候选或报告执行成功。
-        # 5. 保存完成后，如有候选读取器再调 find，最后把真实轮次、回答和候选一起交回。
+        # 手写 E · 先写下方的 _turn_id，再用 tests.workflow.executor_lab.EngineExecutorTests 调试。
+        # 对照 docs/workflow-process.md 的 E 节。以下 1、2 在 with 前，3、4 在 with 内，5 在退出后。
+
+        # 1. 选择本次调用的模型。测试已注入 self.model，直接复用才能离线运行。
+        #    仅当它为 None 时，使用 models/factory.py 的 create_model 和上面列出的两个参数。
+        #    这个类是冻结的 dataclass，用局部变量 model 接收选择结果，别给 self.model 重新赋值。
+
+        # 2. 用 self.settings.session 构造 SessionManager。准备进入两个上下文：
+        #    先按 run.session_id 打开会话，再用同一个 model 和 self.settings 打开 ContextManager。
+        #    修复步骤沿用原会话。例如 execute-2 仍打开 s17，才能读到 execute-1 留下的对话。
+        #    参考 engine.py 的 run_from_config，但这里需要直接访问会话，并复用传入的配置和工具。
+
+        # 3. 在 with 内先记录 start，即此刻的 session.message_count。随后只调用一次 engine.run。
+        #    形参 run 已代表工单，按模块名访问 engine.run 可避免与同名函数混淆。
+        #    前三个实参依次是 prompt、选好的 model、self.registry.tools() 返回的可执行函数映射。
+        #    关键字 max_steps 和 timeout 取自 self.settings.agent，session 和 context_manager
+        #    传入刚打开的两个对象。引擎自己追加 user、生成轮次号、循环调用模型和工具。
+
+        # 4. 把引擎返回的字符串留作 answer。仍在 with 内调用 _turn_id，按关键字传入 start。
+        #    断点：已有 2 条消息时，经历一次 Call 和一次 Answer 后应有 6 条，新增 4 条同属 t2。
+        #    引擎或轮次校验抛错就让异常传出，SessionManager 会跳过自动保存。
+
+        # 5. 退出整个 with 后再查候选。SQLite 开启 auto_save 时，退出会话才提交新增消息。
+        #    保存失败应直接传出异常。若把 find 放进 with 内的 return 表达式，它会先于保存执行。
+        #    有 self.candidates 时用 find(run, step) 查询本步骤的提交，否则 candidate 为 None。
+        #    最后按字段名组装 AgentResult，带回 turn_id、answer、candidate。由 Worker 决定事件。
         raise NotImplementedError("练习 14：将一次执行步骤接到 engine.run")
 
     @staticmethod
@@ -71,8 +87,11 @@ class EngineAgentExecutor:
         所有新增消息共用同一非空轮次号，并以最终回答结束。异常时明确报错。
         不能从整段历史的第一条消息取编号，也不能临时生成另一个 UUID。
         """
-        # 例如旧记录 2 条，本次新增 user、assistant 工具请求、tool、assistant 最终回答。
-        # start 为 2，snapshot(start) 应恰好拿到后 4 条。检查首尾、非空轮次号和
-        # 全段一致性。最后一条 assistant 如果仍带 call_id，就还在等待工具结果。
-        # 可复用 session/store.py 的 validate_turn 校验整段及工具配对，别重复写规则。
+        # 先跑 tests.workflow.executor_lab.TurnIdTests，这一步只需要内存会话。
+        # 1. session.snapshot(start) 从下标 start 取到末尾。start=2 表示跳过旧的两条消息。
+        #    用原始会话取新增片段，ContextManager.build 选择的模型输入可能已经裁剪过。
+        # 2. 先判断片段是否为空，再读首条消息的 turn_id。无消息或缺少编号时抛出 ValueError。
+        # 3. 复用 session/store.py 的 validate_turn，传入该编号和整个新增片段。
+        #    它检查问题、工具请求与结果的配对、最终回答和轮次一致性，异常时会抛出 ValueError。
+        #    校验通过后返回刚才读到的编号。不能固定取最后两条，否则会漏掉中间的工具消息。
         raise NotImplementedError("练习 14：识别本轮消息")

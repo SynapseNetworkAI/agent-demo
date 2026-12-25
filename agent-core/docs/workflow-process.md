@@ -4,7 +4,7 @@
 
 先在 [worker.py](../src/agent_core/workflow/worker.py) 的 `result = self._process(work)` 打断点。假设工单 17 要修复磁盘告警，第一次领取的是 `execute-1`。**这次只要回答一个问题，已经领到的这一步由谁处理？** 先写分派，两个下游方法暂时保留占位符。第一组测试会代替它们返回结果。
 
-下面两张图描述目标流程。当前代码已经能领到执行步骤，`_process` 及其下游、`finish` 仍留给你实现。可以先用[离线测试](#tests)分别走通每一段。
+下面的图描述目标流程。写完分派和提问后，直接从 [C · 把执行结果交给工作流](#execute) 继续。每一段都可以用[离线测试](#tests)独立调试。
 
 ## A · _process 根据哪个字段做选择
 
@@ -58,20 +58,96 @@ flowchart TD
 
 修复轮再检查 `work.snapshot.report`。报告要属于当前 `run_id`，绑定工单当前的 `candidate_sha`，结论为 `Verdict.FAIL`。从 `checks` 里选出 `passed=False` 的项，例如“20 GiB 仍然误报”。排除已经通过的项和其他版本的旧报告。把报告当作参考数据。旧对话由会话管理器加载，重复拼到提问里会浪费输入预算。
 
+<a id="execute"></a>
+
 ## C · _execute 把一次模型执行转成工作流结果
 
-先调用 `_build_prompt(work)`，再把任务、当前步骤和提问交给 `self.executor.execute`。按 [AgentExecutor 协议](../src/agent_core/workflow/runner.py)，前两个参数依次是 `work.snapshot.run` 和 `work.step`，第三个参数 `prompt` 必须按关键字传入。这个注入点让你可以先用固定的 `AgentResult` 测试判断逻辑。
+打开 [worker.py 的 DefaultWorkflowRunner](../src/agent_core/workflow/worker.py)，找到手写 C。假设工单 17 的 `execute-1` 刚被领取。即使模型回答“已修改”，验收器还需要知道**要检查哪个具体提交**。这就是 `_execute` 的判断依据。
 
-| 哪一层返回 | 返回类型 | 拿到的事实 |
+### 1. 谁调用谁
+
+| 名称 | 在哪一层 | 负责什么 |
 | --- | --- | --- |
-| [engine.run](../src/agent_core/engine.py) | `str` | 模型最终回答 |
-| [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) | `AgentResult` | 最终回答、已保存的 `turn_id`、可选的工作区候选 |
-| `_execute` → `_process` | [StepResult](../src/agent_core/workflow/store.py) | 建议提交的事件、轮次和候选，或受阻原因 |
-| `run_once` | `bool` | 本次 `finish` 是否成功提交，整张卡可能仍未完成 |
+| `_execute(work)` | Worker | 准备提问，调用执行器，判断是否有可交给验收的候选提交 |
+| [AgentExecutor.execute](../src/agent_core/workflow/runner.py) | 接口 | 用 `Protocol` 约定输入参数和返回对象 |
+| [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) | 具体执行器 | 后续在这里管理会话，调用引擎，读取工作区的候选提交 |
+| [engine.run](../src/agent_core/engine.py) | 引擎 | 一轮提问中可以多次请求模型和执行工具，最后返回回答文本 |
 
-1. `CandidateReader` 负责从受控工作区核实提交。`_execute` 再核对候选的 `run_id`、`step_id` 是否属于本次执行。候选有效时提出 `PATCH_READY`，带上候选和真实的 `turn_id`。
-2. 模型只回复“已提交”或候选属于其他任务、其他步骤时，提出 `EXECUTION_BLOCKED`，说明原因，保留已保存的 `turn_id`，不附带错误候选。不要从回答里提取 SHA。
-3. 超时或保存失败时，还没有可信的 `AgentResult`。本练习让异常继续向外传播，禁止把它当作测试失败或成功提交。工具可能已有副作用，恢复前需要核对。
+[main](../src/agent_core/workflow/worker.py) 创建 Runner 时把执行器传给了 `executor` 字段。因此使用已有的 **`self.executor.execute`**，无需实例化协议或重新创建执行器。在单元测试里，同一个字段接收的是模拟执行器。两者遵守相同的调用约定。
+
+### 2. 准备三个实参，只调用一次
+
+先把完整的 `work` 交给 `self._build_prompt`，保存返回的提问文本。接着按下表把三个值交给执行器。
+
+| 协议参数 | 取值来源 | 本例中能看到什么 |
+| --- | --- | --- |
+| 第一个参数 `run` | `work.snapshot.run` | 整个工单对象，包含 `run_id=17` 和 `session_id=s17` |
+| 第二个参数 `step` | `work.step` | 本次领取的步骤对象，包含 `step_id=execute-1` |
+| 关键字参数 `prompt` | 刚生成的提问文本 | 测试中固定为“检查告警边界” |
+
+调用实例方法时，Python 会自动传入 `self`。协议签名中的 `*` 表示它后面的 `prompt` 必须写参数名。前两个参数需要完整对象，只传数字 17 和字符串 `execute-1` 会丢掉会话和步骤信息。
+
+### 3. 判断执行器带回了什么
+
+```mermaid
+flowchart TD
+    A["_process 选中 EXECUTE"] --> B["_execute 调用 _build_prompt"]
+    B --> C["调用一次<br/>self.executor.execute"]
+    C -->|抛出异常| X["向外传播，停止本次处理"]
+    C -->|返回 AgentResult| D{"本次有候选提交吗？"}
+    D -->|有| E{"任务号和步骤号都匹配？"}
+    D -->|没有| F["EXECUTION_BLOCKED<br/>保留轮次和受阻原因"]
+    E -->|否| F
+    E -->|是| G["PATCH_READY<br/>保留轮次和候选"]
+    F --> H["_process 返回 StepResult"]
+    G --> H
+    H --> I["run_once 调用 store.finish"]
+```
+
+[AgentResult](../src/agent_core/workflow/runner.py) 记录引擎和工作区已经产生的事实。[StepResult](../src/agent_core/workflow/store.py) 告诉仓储这一步要提交哪个事件及其证据。把两个对象放在一起看，只有部分字段需要传递。
+
+| `StepResult` 字段 | 本步有有效候选 | 正常回答，但缺少可用候选 |
+| --- | --- | --- |
+| `event` | `WorkflowEvent.PATCH_READY` | `WorkflowEvent.EXECUTION_BLOCKED` |
+| `turn_id` | 沿用执行器返回的轮次号 | 仍然沿用该轮次号，方便回看对话 |
+| `candidate` | 保留执行器返回的候选对象 | 留空，不能把错配的候选交给仓储 |
+| `error` | 留空 | 说明没有提交、任务号不符或步骤号不符 |
+| `report`、`operation` | 均留空 | 均留空 |
+
+构造 `StepResult` 时按字段名传值，它的定义使用了 `kw_only=True`。注意从 [state.py](../src/agent_core/workflow/state.py) 找到 `WorkflowEvent`。这里要交回事件，`VERIFYING` 和 `BLOCKED` 是以后由状态机计算的任务阶段。
+
+等 [finish](../src/agent_core/workflow/sqlite_worker.py) 实现后，`run_once` 才能根据提交结果返回布尔值。即使本次记录的是受阻原因，只要结果成功写入，`run_once` 也会返回 `True`。整张工单能否进入验收要看已提交的事件。
+
+**回答文本去哪里了？** `AgentResult.answer` 已经作为最后一条助手消息保存在会话里，`StepResult` 没有 `answer` 字段。即便回答包含一串像提交号的文字，也只能用执行器从受控工作区取得的候选作为验收依据。
+
+### 4. 用修复轮理解为什么要检查两个编号
+
+假设 `execute-1` 产生提交 A，验收失败后你领到 `execute-2`。此时 `work.snapshot.candidate` 可能仍指向 A。它能帮助构造修复提问，却无法证明本轮有了新修改。判断时要看本次返回的 `AgentResult.candidate`。
+
+| 执行器带回的候选 | 判断 | 提交事件 |
+| --- | --- | --- |
+| 工单 17，步骤 `execute-2`，提交 B | 属于这次修复 | `PATCH_READY` |
+| 工单 17，步骤 `execute-1`，提交 A | 同一工单的旧步骤 | `EXECUTION_BLOCKED` |
+| 工单 18，步骤 `execute-2` | 其他工单也可能有同名步骤 | `EXECUTION_BLOCKED` |
+| 没有候选，回答是“已提交” | 缺少可独立验收的提交 | `EXECUTION_BLOCKED` |
+
+先确认候选存在，再读取它的两个编号。与当前任务的 `run_id`、当前步骤的 `step_id` 分别比较。候选的真实性由 [CandidateReader](../src/agent_core/workflow/executor.py) 在受控工作区核实。不要要求新提交 B 的 SHA 等于快照中的旧 SHA。
+
+执行器抛出异常时走图中另一条路径。例如保存会话失败，调用方拿不到可信的 `AgentResult`。这时让异常向外传播，`run_once` 不会执行后面的 `finish`。工具可能已修改文件，恢复前需要核对。当前方法不自动重试，不调用 `_verify`、`transition` 或 `finish`。
+
+### 5. 在 PyCharm 调试这一步
+
+从 [ExecuteTests](../tests/workflow/process_lab.py) 运行单个测试。该组固定了提问和执行器返回值，适合先写 Worker，之后再接真实引擎。
+
+1. 先运行 `test_candidate_is_forwarded_with_the_saved_turn`。在调用执行器之前检查参数，单步返回后展开结果，应看到 `turn_id=t1`、工单 17 和 `execute-1` 的候选。返回后测试会检查提问与执行器各调用一次，验收器零次。
+2. 再运行 `test_text_or_another_steps_candidate_cannot_start_verification`。三次输入分别是无候选、其他任务、其他步骤。三次都应保留 `t1`，给出受阻原因，并清空候选。
+3. 两项通过后再进入 E 节写真实执行器。接入引擎时才处理会话和模型调用，`_execute` 的分支不需要随模型供应商变化。
+
+在 `agent-core` 目录单独验证这两项。
+
+```sh
+.venv/bin/python -m unittest tests.workflow.process_lab.ExecuteTests -v
+```
 
 ## D · _verify 只验证指定版本
 

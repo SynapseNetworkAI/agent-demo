@@ -127,9 +127,14 @@ class ProcessTests(RunnerCase):
 
 class PromptTests(RunnerCase):
     def test_prompt_includes_the_task_and_target(self):
-        prompt = self.runner._build_prompt(claimed())
-        for fact in (RUN.title, RUN.criteria, RUN.repository, RUN.target_branch):
-            self.assertIn(fact, prompt)
+        # 换一张内容不同的工单，防止把磁盘告警示例写死也能通过测试。
+        other = replace(RUN, title="修复导出文件名", criteria="中文文件名可正常下载",
+                        repository="report-service", target_branch="release")
+        for run in (RUN, other):
+            with self.subTest(title=run.title):
+                prompt = self.runner._build_prompt(claimed(run))
+                for fact in (run.title, run.criteria, run.repository, run.target_branch):
+                    self.assertIn(fact, prompt)
 
     def test_repair_uses_only_failures_for_this_candidate(self):
         run = replace(RUN, version=6, candidate_sha=CANDIDATE.candidate_sha)
@@ -137,9 +142,18 @@ class PromptTests(RunnerCase):
         prompt = self.runner._build_prompt(claimed(run, step, candidate=CANDIDATE, report=FAILED))
         self.assertIn("20 GiB 仍然误报", prompt)
         self.assertNotIn("19 GiB 正常告警", prompt)
-        stale = replace(FAILED, candidate_sha="b" * 40)
-        prompt = self.runner._build_prompt(claimed(run, step, candidate=CANDIDATE, report=stale))
-        self.assertNotIn("20 GiB 仍然误报", prompt)
+
+    def test_unrelated_or_inconclusive_report_keeps_the_base_prompt(self):
+        run = replace(RUN, version=6, candidate_sha=CANDIDATE.candidate_sha)
+        step = replace(EXECUTE, step_id="execute-2")
+        base = self.runner._build_prompt(claimed(run, step, candidate=CANDIDATE))
+        # 每次只改变一个条件，确认旧版本、其他任务和未得出结论的报告均被忽略。
+        for report in (replace(FAILED, candidate_sha="b" * 40),
+                       replace(FAILED, run_id=18),
+                       replace(FAILED, verdict=Verdict.INCONCLUSIVE)):
+            with self.subTest(report=report):
+                work = claimed(run, step, candidate=CANDIDATE, report=report)
+                self.assertEqual(self.runner._build_prompt(work), base)
 
 
 class ExecuteTests(RunnerCase):
