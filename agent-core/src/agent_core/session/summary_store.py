@@ -19,6 +19,7 @@ class SummaryConflict(RuntimeError):
     """
 
 
+# 对应 context_summaries 的四个内容字段。联合主键由调用方的 sid 和存储实例的 policy 提供。
 @dataclass(frozen=True)
 class Checkpoint:
     """一次成功摘要留下的不可变记录，位置、正文和校验信息属于同一版本。"""
@@ -28,7 +29,7 @@ class Checkpoint:
     # 这个位置必须落在整轮边界上，不能落在工具请求与结果之间。
     stop: int
 
-    # 已合并的摘要正文。请求中用于标明背景的提示文字不写入这个字段。
+    # 对应 summary 列，保存已合并的摘要正文。请求中用于标明背景的提示文字不写入这个字段。
     text: str
 
     # 原始快照中 stop 之前所有消息的内容指纹，包含保留在请求中的系统头。
@@ -100,9 +101,9 @@ class MemorySummaryStore:
 class SummaryStore:
     """SQLite 检查点按会话 ID 和摘要策略隔离，每组只保留一份生效记录。"""
 
-    db: sqlite3.Connection
-    policy: str
-    check_saved: bool
+    db: sqlite3.Connection  # 读写 context_summaries 的连接，由创建它的调用方负责关闭。
+    policy: str  # 摘要策略标识，同一 session_id 可以按不同 policy 分别维护检查点。
+    check_saved: bool  # 保存前是否核对消息已落库。仅控制存储行为，不写入摘要表。
 
     def __init__(self, db: sqlite3.Connection, policy: str, *,
                  check_saved: bool = True) -> None:

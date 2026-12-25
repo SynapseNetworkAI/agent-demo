@@ -10,8 +10,9 @@ class InMemorySession(Session):
     """引擎运行时的消息列表。memory 和 sqlite 两种配置都用它来接收新消息。"""
 
     def __init__(self, session_id: str | None = None) -> None:
-        # 新会话自动生成 ID，恢复会话时复用原来的 ID。
+        # 新会话自动生成 ID。恢复已有会话时复用 sessions.session_id，修复任务沿用原会话。
         self.session_id = str(uuid4()) if session_id is None else session_id
+        # 按追加顺序保存完整原文，列表下标对应 messages.position，跨轮次连续计数。
         self._messages: list[Message] = []
 
     @property

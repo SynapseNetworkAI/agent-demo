@@ -18,11 +18,11 @@ from .state import WorkflowEvent, WorkflowState
 class Lease:
     """领取成功后拿到的票据。finish 时要和数据库中最新的持有人、代次和版本核对。"""
 
-    run_id: int
-    step_id: str
-    owner: str
-    epoch: int
-    lease_until: int
+    run_id: int  # 领到的工单编号，与 step_id 共同定位 workflow_steps 中的一行。
+    step_id: str  # 本次有权处理的步骤编号，接管同一步时编号不变。
+    owner: str  # 领取成功的 Worker 标识，续租和提交都要核对。
+    epoch: int  # 领取时取得的代次，防止同名 Worker 持旧票据提交结果。
+    lease_until: int  # 票据的 UTC 毫秒截止时间，到达该时刻即过期。
     run_version: int  # 领取事务提交后的任务版本。
 
 
@@ -30,12 +30,12 @@ class Lease:
 class RunSnapshot:
     """同一次读取中的任务、步骤和当前候选证据，避免把新候选与旧报告拼在一起。"""
 
-    run: WorkflowRun
-    steps: tuple[WorkflowStep, ...]
-    candidate: Candidate | None
-    report: VerificationReport | None
-    approval: Approval | None
-    operation: DeliveryOperation | None
+    run: WorkflowRun  # 本次读取的任务主记录，包含阶段、版本和当前候选指针。
+    steps: tuple[WorkflowStep, ...]  # 按创建顺序列出的全部步骤，领取后按票据中的 step_id 找当前步骤。
+    candidate: Candidate | None  # run.candidate_sha 指向的候选。首次执行前为空，修复时可能仍是旧提交。
+    report: VerificationReport | None  # 当前候选最近的报告，审批后固定为审批所引用的那份。未验收时为空。
+    approval: Approval | None  # 当前候选的人工决定，未审批时为空。
+    operation: DeliveryOperation | None  # 当前候选的交付记录，尚未登记交付意图时为空。
     last_seq: int  # 看板从这个位置之后拉取增量事件。
 
 
@@ -48,12 +48,12 @@ class StepResult:
     缺失，此时应记录错误、结束本次领取并暂停处理，不得冒充 TEST_FAILED。
     """
 
-    event: WorkflowEvent | None
-    turn_id: str | None = None
-    candidate: Candidate | None = None
-    report: VerificationReport | None = None
-    operation: DeliveryOperation | None = None
-    error: str | None = None
+    event: WorkflowEvent | None  # 交给状态机的事件，缺少足够证据时可留空并记录暂停原因。
+    turn_id: str | None = None  # 已保存的执行轮次。即使未生成候选，也可凭它查看回答。
+    candidate: Candidate | None = None  # 仅携带属于本任务、本步骤的有效提交，供后续验收。
+    report: VerificationReport | None = None  # 独立验收产生的报告，必须对应被检查的候选。
+    operation: DeliveryOperation | None = None  # 交付或核对远端的结果，沿用原 operation_id。
+    error: str | None = None  # 供看板展示的受阻或暂停原因，写入前应脱敏。
 
 
 class WorkerStore(Protocol):

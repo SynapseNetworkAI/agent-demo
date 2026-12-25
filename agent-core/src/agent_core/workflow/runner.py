@@ -10,9 +10,9 @@ from .entities import Candidate, DeliveryOperation, VerificationReport, Workflow
 class AgentResult:
     """一次引擎调用的结果。answer 来自 run 返回值，turn_id 来自本轮消息，候选来自工作区。"""
 
-    turn_id: str
-    answer: str
-    candidate: Candidate | None  # 模型正常回答也可能没有生成任何修改。
+    turn_id: str  # 从已完成的本轮消息提取，供 Worker 把执行步骤关联到真实对话。
+    answer: str  # engine.run 返回的最终回答，原文保存在会话中。
+    candidate: Candidate | None  # 工作区核实的本步提交。只有文本回答时可为空。
 
 
 class AgentExecutor(Protocol):

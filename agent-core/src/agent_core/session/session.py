@@ -6,7 +6,7 @@ from ..contracts import Message
 class Session(Protocol):
     """管理一次会话的原始消息，和模型本轮可见的上下文分开。"""
 
-    session_id: str  # 一段对话共用一个 ID，可以包含多次用户提问。
+    session_id: str  # 对应 sessions 的主键。同一会话下的多个 turn_id 共用这一个编号。
 
     @property
     def message_count(self) -> int:

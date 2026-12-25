@@ -29,35 +29,35 @@ class StepKind(StrEnum):
 class StepStatus(StrEnum):
     """单步执行进度。例如验收器正常跑完并发现缺陷，步骤成功，报告仍是 FAIL。"""
 
-    PENDING = "PENDING"
-    RUNNING = "RUNNING"
-    SUCCEEDED = "SUCCEEDED"
-    FAILED = "FAILED"
+    PENDING = "PENDING"  # 已入队，等待符合条件的 Worker 领取。
+    RUNNING = "RUNNING"  # 已分配租约，判断是否还能提交要再核对持有人、代次和期限。
+    SUCCEEDED = "SUCCEEDED"  # 这一步已按预期完成，任务可能还需要验收或审批。
+    FAILED = "FAILED"  # 这一步未能正常完成，查看 WorkflowStep.error 了解原因。
 
 
 class Verdict(StrEnum):
     """只有确定的 PASS 才能进入人工审批。环境不完整时保留证据，别猜测结果。"""
 
-    PASS = "PASS"
-    FAIL = "FAIL"
-    INCONCLUSIVE = "INCONCLUSIVE"
+    PASS = "PASS"  # 必测项齐全且通过，可提交人工审批。
+    FAIL = "FAIL"  # 确认候选存在问题，失败项可用于下一轮修复。
+    INCONCLUSIVE = "INCONCLUSIVE"  # 例如测试环境不可用，暂时无法判定候选是否合格。
 
 
 class Decision(StrEnum):
     """人的意图。服务端验证权限、版本和证据后才能产生 APPROVED 或 REJECTED。"""
 
-    APPROVE = "APPROVE"
-    REJECT = "REJECT"
+    APPROVE = "APPROVE"  # 允许为已审阅的提交创建草稿 PR。
+    REJECT = "REJECT"  # 拒绝交付本次候选，工作流进入取消状态。
 
 
 class DeliveryStatus(StrEnum):
     """单次交付的状态。远端写入响应丢失时要保留同一个 operation_id。"""
 
-    PENDING = "PENDING"
-    SENDING = "SENDING"
-    UNKNOWN = "UNKNOWN"
-    CONFIRMED = "CONFIRMED"
-    CONFLICT = "CONFLICT"
+    PENDING = "PENDING"  # 已登记交付意图，等待发送请求。
+    SENDING = "SENDING"  # 正在向远端请求创建草稿 PR。
+    UNKNOWN = "UNKNOWN"  # 写入可能已经生效，先核对同一个操作，避免重复创建。
+    CONFIRMED = "CONFIRMED"  # 已核对远端草稿 PR，提交号与获批版本一致。
+    CONFLICT = "CONFLICT"  # 远端事实与交付意图冲突，需要人工核实。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -68,13 +68,13 @@ class TaskSpec:
     还需由服务端校验允许范围，不能直接拼接进命令或文件路径。
     """
 
-    title: str
-    criteria: str  # 可供独立核对的验收条件，如三个磁盘边界值。
-    kind: TaskKind
-    priority: Priority
-    agent: AgentRole
-    repository: str
-    target_branch: str
+    title: str  # 看板卡片标题，Worker 构造提问时用作任务名称。
+    criteria: str  # 可独立检查的验收条件，例如“剩余 20 GiB 时不告警”。
+    kind: TaskKind  # 工单的业务分类，例如缺陷修复。实际分派由 WorkflowStep.kind 决定。
+    priority: Priority  # 看板优先级。当前 Worker 按可领取步骤的入队时间排序。
+    agent: AgentRole  # 执行任务所选的角色，角色名本身不授予工具权限。
+    repository: str  # 服务端登记的仓库别名，由受控配置解析到具体工作区。
+    target_branch: str  # 草稿 PR 的合入目标，如 main。候选的源分支见 Candidate.source_branch。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,76 +85,76 @@ class WorkflowRun(TaskSpec):
     session_id: str  # 唯一主会话。修复继续使用它，完整原文由 Session 管理。
     submitted_by: str  # 由服务端确认的用户身份。
     request_id: str  # 同一提交人重发相同创建请求时复用，避免一键生成两张卡。
-    status: WorkflowState
-    version: int  # 并发更新时用于检查界面读到的快照是否仍有效。
-    retries_left: int  # 剩余修复机会，与引擎 max_steps 分开计数。
-    candidate_sha: str | None  # 当前候选的完整提交 SHA，首次执行前为空。
-    created_at: int
-    updated_at: int
+    status: WorkflowState  # 整张工单所处的阶段。可在同一阶段内领取多个不同步骤。
+    version: int  # 从 1 开始的工单版本，写入前用它判断快照是否已过期。
+    retries_left: int  # 验收失败后剩余的修复机会，独立于租约接管次数和模型 max_steps。
+    candidate_sha: str | None  # 当前候选的完整提交号。首次生成前为空，修复时可能仍指向旧提交。
+    created_at: int  # 工单首次提交时间，重复提交同一请求时保持不变。
+    updated_at: int  # 工单最近更新时间，用于看板排序。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WorkflowStep:
     """workflow_steps 记录一次可领取的工作，主键为 (run_id, step_id)。"""
 
-    run_id: int
+    run_id: int  # 所属工单编号，不同工单可以拥有相同的 step_id。
     step_id: str  # execute-1 和 execute-2 是两次工作。接管 execute-1 时沿用其编号。
-    kind: StepKind
-    status: StepStatus
-    owner: str | None  # 仅 RUNNING 期间有持有人。
-    epoch: int  # 每次领取递增。即使 Worker 同名，旧票据也不能提交。
-    lease_until: int | None  # 到这个时刻就已过期。
-    turn_id: str | None  # 执行步骤完成后，用任务的 session_id 配合它查询本轮消息。
-    error: str | None  # 可展示的错误摘要。
-    created_at: int
-    updated_at: int
+    kind: StepKind  # Worker 根据它选择执行、验收、交付或远端核对。
+    status: StepStatus  # 仅描述本步骤的进度，独立于工单阶段和验收结论。
+    owner: str | None  # 仅 RUNNING 时记录持有租约的 Worker 标识，其余状态为空。
+    epoch: int  # 首次领取从 0 变为 1，接管同一步时加 1，正常续租不增加。
+    lease_until: int | None  # 租约截止时间，当前时间达到此值即过期。未持有租约时为空。
+    turn_id: str | None  # EXECUTE 关联的已保存轮次，配合工单的 session_id 查原文。无轮次时为空。
+    error: str | None  # 可展示的失败或暂停原因，需脱敏。正常完成时可为空。
+    created_at: int  # 步骤首次入队时间，同一步被接管后仍保留。
+    updated_at: int  # 本步骤最近变更时间，例如领取或提交执行结果的时刻。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Candidate:
     """workflow_candidates 记录受控工作区实际生成的候选，每次修复保留旧版本。"""
 
-    run_id: int
-    candidate_sha: str  # 不使用前端演示中的 12 位缩写作为审批依据。
-    step_id: str  # 哪一个 EXECUTE 步骤产出了它。
-    source_branch: str
+    run_id: int  # 产出此提交的工单编号，与 candidate_sha 一起定位候选。
+    candidate_sha: str  # 完整的 Git 提交号，验收、审批和交付都绑定该值，不能用展示用的缩写。
+    step_id: str  # 产出候选的 EXECUTE 步骤编号，验收时仍指向该执行步骤。
+    source_branch: str  # 候选所在的源分支，如 agent/17，提交 PR 时由此分支发起。
     diff_ref: str  # 由服务端解析的差异引用，详情接口只返回允许查看的内容。
-    created_at: int
+    created_at: int  # 该候选登记到工作流的时间。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CheckResult:
     """一项确定的检查结果。多项一起编码为 checks_json 数组，便于看板逐条显示。"""
 
-    label: str
-    passed: bool
+    label: str  # 检查项说明，修复提问只引用当前报告中未通过的项。
+    passed: bool  # 这一项是否通过，整份报告的结论另见 VerificationReport.verdict。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VerificationReport:
     """workflow_reports 的验收证据。只有必测项齐全且全部通过才能判定 PASS。"""
 
-    report_id: str
-    run_id: int
-    candidate_sha: str
-    verdict: Verdict
-    checks: tuple[CheckResult, ...]  # 仓储负责与 checks_json 互转。
+    report_id: str  # 本次验收的唯一编号，对同一提交复测会产生新报告。
+    run_id: int  # 报告所属工单，防止引用其他任务对同一提交的检查结果。
+    candidate_sha: str  # 验收器实际检查的完整提交号，修复后的新提交需要重新验证。
+    verdict: Verdict  # 综合结论，明确区分通过、确认失败和证据不足。
+    checks: tuple[CheckResult, ...]  # 逐项检查结果，由仓储与 checks_json 数组互转。
     evidence_ref: str  # 原始测试报告的受控引用。
-    created_at: int
+    created_at: int  # 报告生成时间，审批前用于查找当前候选最近的一份报告。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Approval:
     """workflow_approvals 记录针对一份通过报告的最终决定，包括人工拒绝。"""
 
-    run_id: int
-    candidate_sha: str
-    report_id: str
-    request_id: str
+    run_id: int  # 人工决定所属的工单编号。
+    candidate_sha: str  # 审批人审阅的完整提交号，决定只对这个版本有效。
+    report_id: str  # 作出决定时查看的通过报告，后续复测不改变这份审批依据。
+    request_id: str  # 同一次审批重发时沿用的请求编号，在工单内去重。
     reviewer: str  # 从服务端身份上下文取得，不能由表单冒充。
-    decision: Decision
-    comment: str | None
-    created_at: int
+    decision: Decision  # 人工批准或拒绝。即使测试通过，审批人仍可拒绝交付。
+    comment: str | None  # 可选的补充意见或拒绝理由。
+    created_at: int  # 本次人工决定的记录时间。
     report_verdict: Literal["PASS"] = "PASS"  # 配合复合外键，禁止使用未通过的报告。
 
 
@@ -162,15 +162,15 @@ class Approval:
 class DeliveryOperation:
     """workflow_operations 保留写入意图和核对结果，UNKNOWN 时不生成第二个操作。"""
 
-    operation_id: str
-    run_id: int
-    candidate_sha: str
-    status: DeliveryStatus
-    pr_number: int | None
-    pr_url: str | None
+    operation_id: str  # 一次交付的唯一标识，超时后用同一编号核对远端结果。
+    run_id: int  # 交付所属工单，由此取得目标仓库和目标分支。
+    candidate_sha: str  # 已获批准、准备交付的完整提交号。
+    status: DeliveryStatus  # 本次远端操作的进度，结果未知时需先核对再决定后续动作。
+    pr_number: int | None  # 目标仓库中的草稿 PR 编号，尚未取得时可为空。
+    pr_url: str | None  # 远端草稿 PR 的访问链接，确认交付时必须提供。
     remote_sha: str | None  # 远端实读的 head。确认前还要核对目标仓库、分支和草稿属性。
-    created_at: int
-    updated_at: int
+    created_at: int  # 首次登记交付意图的时间。
+    updated_at: int  # 最近一次更新交付记录的时间，例如写回远端核对结果。
     decision: Literal["APPROVE"] = "APPROVE"  # 只允许关联已经批准的候选。
 
 
@@ -178,12 +178,12 @@ class DeliveryOperation:
 class OutboxEvent:
     """workflow_outbox 的持久事件。看板按 seq 增量拉取，消费者按 event_id 去重。"""
 
-    event_id: str
-    run_id: int
+    event_id: str  # 全局事件编号，重复收到同一事件时用于消费去重。
+    run_id: int  # 时间线所属工单编号。
     seq: int  # 每个任务从 1 递增，与 Session 内 position 没有对应关系。
     event_type: str  # 既有 WorkflowEvent，也有 SUBMITTED 等无需迁移的通知。
-    run_version: int
-    request_id: str | None
+    run_version: int  # 事件发生时的工单版本，和时间线游标 seq 独立变化。
+    request_id: str | None  # 触发事件的用户命令编号，Worker 内部事件可为空。
     detail: str  # 可公开的简要说明，原始模型请求留在会话内部。
-    created_at: int
+    created_at: int  # 业务变更和事件一起写入的时间，待投递队列据此排序。
     dispatched_at: int | None  # 投递成功才填写，仍保留该行供时间线查询。
