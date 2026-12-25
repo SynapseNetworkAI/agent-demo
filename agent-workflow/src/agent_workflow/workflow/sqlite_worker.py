@@ -6,6 +6,7 @@
 """
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -176,13 +177,119 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                      lease_until=deadline, run_version=updated_run["version"])
 
     def renew(self, ticket: Lease, *, now: int, ttl: int) -> Lease | None:
-        """短事务续租，返回更新了截止时间的票据。到期或被接管后返回 None。
+        """给当前 Worker 已经持有的步骤续租。每次调用只尝试一次。
 
-        核对执行中的步骤、持有人、代次、任务版本和有效期。续租只延长执行权，
-        不推进任务状态，不增加 epoch 或任务版本，不消耗修复次数，也不刷屏时间线。
-        在独立线程续租时，每次使用自己的数据库连接。
+        未来的调用方是 LeaseHeartbeat._renew_loop。主线程可能还在等待 Agent，
+        心跳线程定期带着最新的 Lease 来延长期限。首次票据由 claim 返回。
+
+        ticket 是不可变的领取快照。now 为本次检查的 Unix 毫秒时间，ttl 是从
+        now 开始计算的有效时长（正整数毫秒）。例如原票据在 31_125 到期，
+        在 11_456 续租 30_000 毫秒后，新截止点应为 41_456。
+
+        成功后返回最新票据，交给下一次 renew 或最终的 finish。票据不匹配、
+        到期或被接管时返回 None，调用方须停止续租和提交。非法 ttl 抛出
+        ValueError。数据库异常向外传播，不能误报成功或当成普通竞争失败。
+
+        单独调试 tests.workflow.renew_lab.RenewTests。设计见 docs/workflow-recovery.md。
         """
-        raise NotImplementedError("练习 06：给仍有效的租约续期")
+        # 1. 校验租约时长。
+        # Python 中 bool 是 int 的子类，因此这里使用 type 严格判断。
+        # 避免 True 被当作 1 毫秒。
+        if type(ttl) is not int or ttl <= 0:
+            raise ValueError("ttl 必须是正整数毫秒")
+
+        # 2. 检查当前票据是否已经过期。
+        # 到期瞬间即失效，即使暂时没有其他 Worker 接管，
+        # 当前 Worker 也不能通过 renew 恢复执行权。
+        if now >= ticket.lease_until:
+            return None
+
+        # 3. 计算新的租约截止时间。
+        # 从当前时间开始计算，避免不断累加剩余租期。
+        deadline = now + ttl
+
+        # 4. 开启写事务。
+        # _transaction(write=True) 内部使用 BEGIN IMMEDIATE。
+        # 先取得 SQLite 写锁，再进行检查和更新。
+        # 防止其他 Worker 在检查与更新之间接管当前步骤。
+        with self._transaction(write=True) as db:
+
+            # 5. 检查数据库中是否仍然存在符合当前票据的记录。
+            #
+            # workflow_steps 校验步骤执行权。
+            # workflow_runs 校验任务阶段、版本和执行配置。
+            #
+            # SELECT 1 只判断记录是否存在，不需要加载完整实体。
+            match = db.execute("""
+                               SELECT 1
+                               FROM workflow_steps AS s
+                                        JOIN workflow_runs AS r
+                                             ON r.run_id = s.run_id
+
+                               WHERE s.run_id = ?
+                                 AND s.step_id = ?
+                                 -- 当前只支持执行类型的步骤
+                                 AND s.kind = 'EXECUTE'
+                                 -- 步骤必须仍在执行中
+                                 AND s.status = 'RUNNING'
+                                 -- 必须属于当前 Worker
+                                 AND s.owner = ?
+                                 -- 必须属于当前领取代次
+                                 AND s.epoch = ?
+                                 -- 必须使用最新票据，防止过时的心跳覆盖新租约
+                                 AND (s.lease_until, s.lease_fraction) = (?, ?)
+                                 -- 任务仍处于执行阶段
+                                 AND r.status = 'EXECUTING'
+                                 -- 任务版本不能发生变化
+                                 AND r.version = ?
+                                 -- 执行配置仍然匹配
+                                 AND r.harness_profile = ?
+                               """, (
+                                   ticket.run_id,
+                                   ticket.step_id,
+                                   ticket.owner,
+                                   ticket.epoch,
+                                   *lease_parts(ticket.lease_until),
+                                   ticket.run_version,
+                                   self.profile,
+                               )).fetchone()
+
+            # 6. 找不到匹配记录，说明票据已经失效。
+            # 可能被其他 Worker 接管，或者任务已经结束。
+            if match is None:
+                return None
+
+            # 7. 续租只能延长租约，不能缩短租约。
+            # 必须先完成数据库校验，才能返回原票据。
+            if deadline <= ticket.lease_until:
+                return ticket
+
+            # 8. 更新租约截止时间。
+            # 当前事务仍然持有写锁，其他 Worker 无法插入接管操作。
+            #
+            # 不修改 owner、epoch、任务版本、修复次数。
+            # 不触发状态机，不产生业务事件。
+            cursor = db.execute("""
+                                UPDATE workflow_steps
+                                SET lease_until    = ?,
+                                    lease_fraction = ?
+                                WHERE run_id = ?
+                                  AND step_id = ?
+                                """, (
+                                    *lease_parts(deadline),
+                                    ticket.run_id,
+                                    ticket.step_id,
+                                ))
+
+            # 9. 确认恰好更新了一条记录。
+            if cursor.rowcount != 1:
+                return None
+
+        # 10. 离开 with 后，事务已经成功提交。
+        # 如果数据库写入或提交失败，异常会向外传播。
+        #
+        # Lease 是不可变对象，创建新的票据返回。
+        return replace(ticket, lease_until=deadline)
 
     def finish(self, ticket: Lease, *, now: int, result: StepResult) -> bool:
         """提交一次 EXECUTE 的结果。返回 True 表示本步骤已落库，整张工单可能仍在等待验收。

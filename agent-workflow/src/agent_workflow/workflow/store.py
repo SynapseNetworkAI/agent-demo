@@ -81,7 +81,11 @@ class WorkerStore(Protocol):
         ...
 
     def renew(self, ticket: Lease, *, now: int, ttl: int) -> Lease | None:
-        """长任务续租。同一持有人和代次在到期前才能延长租约，失效后停止提交。"""
+        """有效的最新票据才能续租。ttl 为正整数毫秒，新的有效期从 now 起算。
+
+        只延长，不缩短。有效期无需延长时返回仍有效的票据。失效时返回 None，
+        调用方停止提交。当数据库不可用时保留异常，由心跳线程报告并停止提交。
+        """
         ...
 
     def finish(self, ticket: Lease, *, now: int, result: StepResult) -> bool:

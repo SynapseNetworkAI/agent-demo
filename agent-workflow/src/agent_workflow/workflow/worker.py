@@ -9,9 +9,9 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import time_ns
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
@@ -31,10 +31,17 @@ ClockMs = Callable[[], int]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LeasePolicy:
-    """示例时间参数，尚未接入 application.toml。启动时应检查 0 < 续期间隔 < 租期。"""
+    """在领取任务前校验时间参数，避免领到步骤后才发现无法启动心跳。"""
 
     ttl_ms: int = 30_000  # 一张票据能持有执行权多久，和引擎超时分开。
     renew_interval_ms: int = 10_000  # 有耗时工作时才需要心跳，空闲期间没有票据。
+
+    def __post_init__(self) -> None:
+        # dataclass 在构造对象时自动调用。严格检查类型，避免把 True 当成 1 毫秒。
+        if type(self.ttl_ms) is not int or type(self.renew_interval_ms) is not int:
+            raise ValueError("租期和续租间隔必须为整数毫秒")
+        if not 0 < self.renew_interval_ms < self.ttl_ms:
+            raise ValueError("续租间隔必须大于零且小于租期")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -48,40 +55,78 @@ class ClaimedStep:
 
 @dataclass(kw_only=True)
 class LeaseHeartbeat:
-    """每次领取独立使用一个心跳对象，不能在多个任务之间复用运行中的线程。
+    """第 06 题 · 在一次领取期间，由独立线程定期延长同一张租约。
 
-    这是长任务阶段的练习。短任务可以先用固定时钟测试领取和提交。
-    引擎是同步调用，若在同一线程等它返回后才续期，租约可能已经过期。
+    run_once 是唯一的启动者和停止者。主线程执行 _process 时，SDK 可能长时间
+    没有返回。心跳线程只负责续租，每次领取都用一个新对象，空队列不创建心跳。
+
+    测试入口见 tests/workflow/heartbeat_lab.py，双线程时序见 docs/workflow-recovery.md。
     """
 
-    store: WorkerStore
-    ticket: Lease
-    policy: LeasePolicy
-    now_ms: ClockMs
+    store: WorkerStore  # 与 Runner 共用仓储对象。每轮 renew 会自己打开并关闭连接。
+    ticket: Lease  # 初始来自 claim。运行时只有心跳线程替换它，不能修改冻结的 Lease。
+    policy: LeasePolicy  # 续期间隔和租期都用毫秒。传入 Runner 的实际配置，不能写死 30 秒。
+    now_ms: ClockMs  # 可调用的时钟，每次续租前重新取值。测试可以控制时间前进。
+    # 两种情况都要退出循环。正常停止仍可提交，失租后必须放弃提交。
+    _stop_event: Event = field(init=False, repr=False)
+    _thread: Thread | None = field(init=False, default=None, repr=False)
+    _lost: bool = field(init=False, default=False)
 
     def start(self) -> None:
-        """开始独立续租。后续手写时在此创建本次专用的停止信号和后台线程。
+        """主线程为本次领取启动一个心跳线程，然后继续执行 _process。"""
+        if self._thread is not None:
+            raise RuntimeError("同一次领取不能重复启动心跳")
 
-        主线程在执行模型请求或验收时仍可能长时间阻塞。续租线程只能调用
-        store.renew，不能替主线程执行模型、切换状态或提交结果。
-        """
-        raise NotImplementedError("进阶练习：启动续租心跳")
+        # 先准备停止信号，再启动线程。target 传方法本身，由子线程调用。
+        self._stop_event = Event()
+        self._thread = Thread(target=self._renew_loop, daemon=True)
+        self._thread.start()
+
+    def _mark_lost(self, reason: str) -> None:
+        """保守地放弃提交。只记录步骤标识和原因类型，不输出 SDK 或数据库原文。"""
+        self._lost = True
+        logger.warning("停止续租 | run_id=%s，步骤=%s，epoch=%s，原因=%s",
+                       self.ticket.run_id, self.ticket.step_id, self.ticket.epoch, reason)
 
     def _renew_loop(self) -> None:
-        """按间隔等待并用最新票据续租。被要求停止时应及时退出。
+        """只在心跳线程运行。每次等待结束，最多发起一次 renew。"""
+        # 只有 Event.wait 使用秒。等待超时返回 False，收到停止信号则正常退出。
+        interval = self.policy.renew_interval_ms / 1000
+        try:
+            while not self._stop_event.wait(timeout=interval):
+                # 每次重新读取毫秒时钟，用上一次返回的最新票据申请续租。
+                latest = self.store.renew(self.ticket, now=self.now_ms(), ttl=self.policy.ttl_ms)
+                if latest is None:
+                    self._mark_lost("票据已失效")
+                    return
 
-        更新成功后保留新截止时间。返回 None 表示失去执行权，不能重新领取
-        来掩盖失效。若数据库异常导致无法确认所有权，保守地停止结果提交。
-        """
-        raise NotImplementedError("进阶练习：定期续租与识别失租")
+                # 即使写入期间收到了停止信号，也要保存已经提交的新截止时间。
+                self.ticket = latest
+        except Exception as exc:
+            # join 不会把线程异常抛给主线程，必须显式记录租约已不可信。
+            self._mark_lost(type(exc).__name__)
 
     def stop(self) -> Lease | None:
-        """发出停止信号，等待续租线程结束，再返回最后的有效票据或 None。
+        """主线程收尾。短任务可返回原票据，长任务必须拿到最后一次续租的结果。"""
+        if self._thread is None:
+            return None
 
-        每条退出路径都要清理心跳。即使这里取得票据，finish 仍需用最新时间
-        在事务内再次校验。停止心跳本身不写任务完成状态。
-        """
-        raise NotImplementedError("进阶练习：停止心跳并交还最新票据")
+        # 先唤醒等待中的线程，再等正在进行的续租完成。此后票据不会再被替换。
+        self._stop_event.set()
+        self._thread.join()
+        if self._lost:
+            return None
+
+        # 停止期间也可能过期。时钟异常时无法证明仍持有租约，也不能掩盖业务异常。
+        try:
+            now = self.now_ms()
+        except Exception as exc:
+            self._mark_lost(type(exc).__name__)
+            return None
+        if now >= self.ticket.lease_until:
+            self._mark_lost("停止心跳时租约已过期")
+            return None
+        return self.ticket
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,22 +167,23 @@ class DefaultWorkflowRunner:
                     work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
                     work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
         # 断点 7。调用前展开 work.step.kind、work.ticket.epoch 和 work.snapshot.run。
-        # 调用后看 result.event。此时还没有提交步骤结果，下一行 finish 才进入写事务。
-        # 模型、工具和验收都在领取事务之外运行，耗时步骤还要接入心跳。
+        # 传入时钟函数，由每次续租自行取时。空队列和领取失败不会启动线程。
+        heartbeat = LeaseHeartbeat(store=self.store, ticket=work.ticket,
+                                   policy=self.policy, now_ms=self.now_ms)
+        heartbeat.start()
         try:
             result = self._process(work)
         except ExecutionInterrupted as exc:
-            # 只收敛适配器明确标出的中断。不吞掉编程错误和手写练习中的 NotImplementedError。
-            # 外部进程可能已执行过工具，先落暂停记录，不能自动重跑或切换回自研循环。
+            # SDK 可能已执行过工具，先请求暂停，不自动重发。其他异常继续向外传播。
             result = StepResult(event=None, error=str(exc))
+        finally:
+            # 无论正常完成、业务中断还是意外异常，都要收回线程。这里不能 return。
+            ticket = heartbeat.stop()
 
-        # finish 负责在新的短事务里核验票据并保存结果。返回值表示本步是否
-        # 成功提交，不能用模型是否返回文本来判断，也不能据此认定整张工单完成。
-        return self.store.finish(
-            work.ticket,
-            now=self.now_ms(),
-            result=result,
-        )
+        if ticket is None:
+            return False
+        # 续租后 work.ticket 已过时。使用最后一张票据并重新取时，最终由数据库复核。
+        return self.store.finish(ticket, now=self.now_ms(), result=result)
 
     def _claim_one(self, worker: str) -> ClaimedStep | None:
         """调用 next_step 找候选，调用 claim 竞争，再用 get 取领取后的新快照。
@@ -361,7 +407,7 @@ def main(argv: list[str] | None = None) -> None:
     executor = create_executor(settings, profile, now_ms)
     store = SQLiteWorkerStore(settings.database, profile=profile.name)
 
-    # 现阶段还没有常驻心跳。外部进程的租期覆盖常规启动和请求，仍以写入时的租约为准。
+    # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
     policy = LeasePolicy()
     if isinstance(profile, DeepSeekProfile):
         policy = replace(policy, ttl_ms=(profile.request_timeout_seconds + 60) * 1000)

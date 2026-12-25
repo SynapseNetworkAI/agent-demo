@@ -75,7 +75,9 @@ ORDER BY ordinal_position;
 
 [测试脚本](infra/test.sh) 运行所有常规用例和 [官方运行时联调](tests/workflow/runtime_lab.py)。后者在本机回放模型响应，使用临时库和真实 SDK 子进程，覆盖任务提交、领取、只读执行、受阻和会话恢复。无需付费密钥。
 
-`--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器和独立验收练习。尚未完成的练习会返回非零退出码。`finish` 已支持登记候选并创建待验收步骤。续租、领取验收步骤和 `_verify` 的练习见[学习计划](docs/next-steps.md)。
+`--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器、续租、心跳和独立验收练习。尚未完成的练习会返回非零退出码。`finish` 已支持登记候选并创建待验收步骤。
+
+**下一步**　[单次续租](tests/workflow/renew_lab.py)已通过测试，[心跳](docs/workflow-recovery.md#heartbeat)已接入 `run_once`，可运行[心跳测试](tests/workflow/heartbeat_lab.py)。接管后仍会请求暂停，后续按[学习计划](docs/next-steps.md)练习执行记录与恢复。
 
 ## 独立安装
 

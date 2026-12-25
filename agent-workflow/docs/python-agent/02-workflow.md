@@ -162,13 +162,20 @@ flowchart TD
     C -->|找到候选| E["claim 在写事务内复查"]
     E -->|已被领取或已不符合条件| D
     E -->|符合首次领取条件| F["任务进入 EXECUTING<br/>步骤进入 RUNNING<br/>写入租约和领取事件"]
+    E -->|接管已过期的 RUNNING| F2["保留任务阶段，更新持有人与租约<br/>增加 epoch 和任务版本，记录接管"]
     F -->|提交成功| G["返回 Lease<br/>重读并核对快照"]
+    F2 -->|提交成功| G
+    F2 -->|写入失败| H
     F -->|写入失败| H["整批回滚，不执行任务"]
-    G -->|票据有效| I["离开写事务后才可调用引擎"]
+    G -->|票据有效| I{"本步 epoch 大于 1 吗"}
+    I -->|否| J["事务外调用执行器"]
+    I -->|是| K["当前请求暂停，禁止重发"]
+    J --> S["finish 重新校验票据并尝试提交"]
+    K --> S
     G -->|票据失效| D
 ```
 
-这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。先练习到拿到 `Lease` 为止，后面的执行和完成流程见 [Worker 手写指南](../workflow-worker.md)。
+这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`，之后再考虑[中断重试](../workflow-recovery.md#recovery)。
 
 ### 进阶推演 · 过期后谁能提交
 
@@ -185,12 +192,12 @@ flowchart TD
 
 [WorkerStore 协议](../../src/agent_workflow/workflow/store.py) 已定义 `Lease`。`claim(run_id, step_id, worker, *, now, ttl)` 返回票据或 `None`。`finish(ticket, *, now, result)` 返回 `bool`。票据包含任务、步骤、持有人、代次、截止时间和领取后的任务版本。
 
-- 领取时同时检查可领取状态、过期时间与原代次。授予时递增 `epoch`。约定 `now >= lease_until` 已过期，补一条 t=30 的边界测试。
+- 领取时同时检查可领取状态、过期时间与原代次。授予时递增 `epoch`。当 `now >= lease_until` 时 A 不可续租，B 可以竞争领取。若 A 在 t=29 续租 30 秒，B 到 t=59 才可以接管。
 - 完成更新必须同时匹配任务、步骤、执行中状态、当前持有人、代次、任务版本和未过期条件。以受影响行数判断成功。工作流状态与步骤租约状态分开存。
 - 事务只包住数据库检查和更新。不要持有写锁等待模型、远端查询或人工决定。模拟时共用一条时间轴，接入多机再统一时间来源。
 - `epoch` 能拒绝本地旧写入。若 A 仍能独自调用外部平台，就可能重复创建。交付入口还要核对当前执行权、业务操作标识以及远端已有记录。
 
-**测试目标**　在[已有的领取测试](../../tests/workflow/test_workflow_lease.py)中追加 `claim` 用例，使用同一个临时 SQLite 文件和两条独立连接。两个 Worker 争抢同一步只能有一个赢家，不同任务可各自领取，同一任务首版按顺序处理。先按上表顺序推演，再参考[已有并发测试](../../../agent-harness/tests/session/sqllite/test_turn_store.py)用 `threading.Barrier` 同时发起领取。详细断言见[竞争测试清单](../workflow-claim.md#claim-tests)。
+**测试目标**　先复习[领取测试](../../tests/workflow/test_workflow_lease.py)，再单独调试 [RenewTests](../../tests/workflow/renew_lab.py)。用同一个临时库和两个独立连接，通过 `threading.Barrier` 同时放行 A 的续租和 B 的接管。两种顺序各自能留下哪一张有效票据？对照[并发时序图](../workflow-recovery.md#takeover)解释为什么不会有两个赢家。
 
 <a id="task07"></a>
 

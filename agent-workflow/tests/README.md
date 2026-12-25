@@ -43,6 +43,24 @@
 
 [process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。默认脚本包含 SDK 与执行器回归。独立验收用例仍需显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
 
+## 第 06 题怎样测试续租
+
+在 `agent-workflow/` 目录运行以下命令。[12 个续租用例](workflow/renew_lab.py)使用临时 SQLite、固定毫秒时间和独立连接，不启动模型。默认回归不包含此练习，`--all` 会发现它。可按[调试路线](../docs/workflow-recovery.md#renew)逐个检查。
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.renew_lab.RenewTests.test_renew_extends_only_the_deadline -v
+../.venv/bin/python -m unittest tests.workflow.renew_lab.RenewTests -v
+```
+
+## 第 06 题怎样测试心跳
+
+按[心跳练习](../docs/workflow-recovery.md#heartbeat-tests)先运行 11 个线程用例，再运行 6 个调度用例。`TickSignal` 只替换 `worker.Event` 来控制等待节拍，测试不用真实密钥。调度用例会核对 `run_once` 清理线程、取回最新票据和提交结果的顺序。
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.heartbeat_lab.LeaseHeartbeatTests -v
+../.venv/bin/python -m unittest tests.workflow.heartbeat_lab.RunnerHeartbeatTests -v
+```
+
 ## 自研 Harness SDK 从哪里开始
 
 [接口测试](../../agent-harness/tests/harness/test_sdk.py) 和 [Worker 装配测试](workflow/test_workflow_worker.py) 随默认回归运行，无需填写密钥。手写方法按下表逐组调试。
@@ -66,6 +84,8 @@
 | [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
 | [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
+| [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/renew_lab.py](workflow/renew_lab.py) | 续租边界、最新票据、并发续租与接管、失败回滚 |
+| [LeaseHeartbeat / run_once](../src/agent_workflow/workflow/worker.py) | [workflow/heartbeat_lab.py](workflow/heartbeat_lab.py) | 独立续租、停止与写入并发、失租后跳过提交、异常清理 |
 | [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_finish.py](workflow/test_workflow_finish.py) | 执行凭据、候选登记、验收入队、重复提交与整批回滚 |
 | [工作流表](../sql/schema.sql) | [workflow/test_workflow_schema.py](workflow/test_workflow_schema.py) | 任务、逻辑会话编号和步骤的数据库约束 |
 | [FastAPI 路由和请求模型](../src/agent_workflow/api/main.py) | [api/test_task_api.py](api/test_task_api.py) | 接口参数和响应协议 |

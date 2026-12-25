@@ -2,13 +2,13 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**现在从[拆分后手写路线](next-steps.md)开始。** 已完成提交、领取、分派和官方 DeepSeek 只读路径。先跑 `ExecuteTests` 修复错误候选的返回值，再写自研适配器和 SDK，最后接入有效候选的提交与验收。下面保留面试题的完整顺序，便于复习。
+**当前进度为第 06 题的[独立心跳](workflow-recovery.md#heartbeat)。** 自研和 DeepSeek 两条 SDK 路径都已接入，`renew` 和 `finish` 可单独调试。`LeaseHeartbeat` 已接入 `run_once`，可用[短任务用例](next-steps.md)复习。后续练习按尝试记录错误和安全恢复。
 
 <a id="worker-path"></a>
 
 ## 按调用顺序手写 Worker
 
-下面的序号表示动手顺序，后面的 14 道题仍按面试知识点编号。每次只往下走一个方法，先在调用处预测返回值，补完后再回到同一断点核对。第 1～5 步可直接调试，第 6 步开始接入执行器。
+下面的序号表示动手顺序，后面的 14 道题仍按面试知识点编号。第 1～10 步可调试现有代码，第 11 步起按顺序练习。每次只往下走一个方法，先在调用处预测返回值，补完后再回到同一断点核对。
 
 | 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
 | --- | --- | --- |
@@ -20,10 +20,14 @@
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
 | 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
-| 9 | `PollingWorker.run_forever` | 单轮可靠后才接多轮。空闲会等，收到停止信号能退出 |
-| 10 | `renew`、`LeaseHeartbeat`、[接管与恢复](python-agent/03-delivery.md) | 先用可控时钟和双连接测试。过期接管后，旧持有人的提交被拒绝 |
-| 11 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
-| 12 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
+| 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
+| 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
+| 11 | [执行记录与失败原因](workflow-recovery.md#recovery) | 分开记录每次尝试，复现 SDK 已完成而工作流缺少回执。旧代次只能补充诊断 |
+| 12 | [并发接管](workflow-recovery.md#takeover) → 恢复与有限重试 | B 先赢得领取，再决定恢复、暂停或重试。恢复成功和结果未知时均不重发。技术重试与验收修复分开计数 |
+| 13 | `PollingWorker.run_forever` | 退避到期后重新竞争。等待时不持写锁，收到停止信号能退出 |
+| 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
+| 15 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
+| 16 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
 
 **自测**　按[逐步自测命令](workflow-worker.md#worker-tests)运行入口测试，再用 [ClaimTests](../tests/workflow/test_workflow_lease.py) 验证并发、接管和回滚。
 
@@ -47,10 +51,20 @@
 
 ## 一张图串起两个循环
 
+下图是目标流程，展示自研 SDK 作为内层循环的情况。当前接管后先暂停。心跳、恢复和延迟重试的并发细节见[第 06 题](workflow-recovery.md#recovery)。
+
 ```mermaid
 flowchart TD
-    U["DISK-17 · 需求和验收条件"] --> W["外层工作流 · 创建任务并领取步骤"]
-    W --> J["首次创建 SDK 会话，后续按 external_session_id 恢复"]
+    U["DISK-17 · 提交任务和验收条件"] --> W["竞争领取已入队的执行步骤"]
+    W -->|未领到| Idle["结束本轮，等待调度"]
+    W -->|领取并核对成功| Lease["启动心跳"]
+    Lease -->|首次领取| Budget{"还有执行尝试预算吗"}
+    Lease -->|接管或重试| Recover{"核对上次尝试"}
+    Recover -->|已完成且证据匹配| N
+    Recover -->|可以安全重做| Budget
+    Recover -->|结果不明| Pause["准备暂停"]
+    Budget -->|否| Block["准备受阻"]
+    Budget -->|是| J["创建或恢复 SDK 会话，复核执行权并登记尝试"]
     J --> K["HarnessSession.run 打开会话和上下文"]
     K --> A
     subgraph inner["已有内层 · engine.run 每次处理一个提问"]
@@ -62,11 +76,20 @@ flowchart TD
         C -->|Answer| F["追加最终回答，返回 EngineResult"]
     end
     F --> L["SDK 核对并保存本轮，返回 RunResult"]
-    L --> R["确认本轮，首次绑定 SDK 返回的会话号"]
-    R --> N{"执行器查到本步候选？"}
-    N -->|否| X
-    N -->|是| V{"独立验收候选 v1"}
-    V -->|可修复且仍有预算| W
+    L --> Receipt["确认本轮，首次绑定 SDK 返回的会话号"]
+    Receipt --> N{"查到本步可信候选吗"}
+    K -->|调用结果不明| Pause
+    K -->|已证实可安全重试且有余额| Retry["准备延迟重试"]
+    N -->|否| Block
+    N -->|是| Commit["停止心跳，用最新票据复核并提交决定"]
+    Pause --> Commit
+    Block --> Commit
+    Retry --> Commit
+    Commit -->|失租| Lost["只留诊断，退出本轮"]
+    Commit -->|已暂停或受阻| X
+    Commit -->|重试已入队，到期后| W
+    Commit -->|已登记候选| V{"独立验收候选 v1"}
+    V -->|可修复且仍有修复预算，创建新步骤| W
     V -->|通过| H{"批准的版本是 v1 吗"}
     V -->|无证据或耗尽预算| X["暂停或交给人"]
     H -->|否| X
