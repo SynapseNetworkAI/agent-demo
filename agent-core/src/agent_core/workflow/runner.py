@@ -8,24 +8,21 @@ from .entities import Candidate, DeliveryOperation, VerificationReport, Workflow
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgentResult:
-    """一次引擎调用的结果。answer 来自 run 返回值，turn_id 来自本轮消息，候选来自工作区。"""
+    """一次执行的结果。回答和轮次来自执行器，候选来自受控工作区。"""
 
     turn_id: str  # 从已完成的本轮消息提取，供 Worker 把执行步骤关联到真实对话。
-    answer: str  # engine.run 返回的最终回答，原文保存在会话中。
+    answer: str  # 本次执行返回的最终回答，不作为提交证明。
     candidate: Candidate | None  # 工作区核实的本步提交。只有文本回答时可为空。
 
 
 class AgentExecutor(Protocol):
-    """只有这个适配器需要了解 engine.run 的入参、会话生命周期和工具注册方式。"""
+    """Worker 的执行接口。每种适配器自行处理所用 SDK 的输入与结果。"""
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
-        """一个 EXECUTE 步骤调用一次 engine.run，未来可参考 engine.run_from_config。
+        """处理一次 EXECUTE。复用任务绑定的会话，保留真实轮次和最终回答。
 
-        1. 读取配置并选取受控工具和 Model，按 run.session_id 打开 Session。
-        2. 记下 session.message_count，打开 ContextManager，将它和 Session 传入引擎。
-        3. 引擎只返回回答字符串。从新增消息中的首条 user 消息读取真正的 turn_id。
-        4. 正常退出会话上下文且保存成功后，核对该步骤工作区实际产生的候选。
-        5. 回传结果给 Worker。没有候选时不得从自然语言猜测提交 SHA。
+        执行成功后由适配器另行核对本步骤的候选，不能从自然语言中猜测提交 SHA。
+        本地执行器使用 Harness.run。Worker 不需要知道引擎参数或 SDK 内部如何保存会话。
 
         本协议不持有数据库写锁，也不负责把任务状态改成 VERIFYING。
         """

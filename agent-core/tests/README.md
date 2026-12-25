@@ -24,7 +24,18 @@ uv run --locked python -m unittest discover -s tests -t . -v
 
 ## 领取完成后，怎样单独测试 _process
 
-[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[executor_lab.py](workflow/executor_lab.py) 检查轮次、会话保存和真实引擎调用。两份手写练习使用 `*_lab.py` 命名，需显式运行，默认的回归测试不会收集它们。保留占位符时会报 `NotImplementedError`。按[分组自测顺序](../docs/workflow-process.md#tests)先跑第一组。
+[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。`*_lab.py` 需要显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
+
+## 自研 Harness SDK 从哪里开始
+
+[接口测试](harness/test_sdk.py) 和 [Worker 装配测试](workflow/test_workflow_worker.py) 随默认回归运行，无需填写密钥。手写方法按下表逐组调试。
+
+| 顺序 | 方法 | 测试类 |
+| --- | --- | --- |
+| E1 | `AgentHarness._turn_id` | `tests.harness.harness_lab.TurnIdTests` |
+| E2 | `AgentHarness.run` | `tests.harness.harness_lab.HarnessRunTests` |
+| E3 | `EngineAgentExecutor.execute` | `tests.workflow.executor_lab.AdapterTests` |
+| 串联 | 真实引擎、会话与候选核验 | `tests.workflow.executor_lab.EngineExecutorTests` 和 `ProcessEngineTests` |
 
 ```sh
 .venv/bin/python -m unittest tests.workflow.process_lab.ProcessTests -v

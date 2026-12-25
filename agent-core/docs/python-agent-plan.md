@@ -18,7 +18,7 @@
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
-| 7 | [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) → [engine.run](../src/agent_core/engine.py) | 在测试中换上引擎适配器和离线模型，核对 `session_id`、`turn_id` 和候选证据 |
+| 7 | [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) → [AgentHarness.run](../src/agent_core/harness/sdk.py) → [engine.run](../src/agent_core/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
 | 9 | `PollingWorker.run_forever` | 单轮可靠后才接多轮。空闲会等，收到停止信号能退出 |
 | 10 | `renew`、`LeaseHeartbeat`、[接管与恢复](python-agent/03-delivery.md) | 先用可控时钟和双连接测试。过期接管后，旧持有人的提交被拒绝 |
@@ -50,16 +50,21 @@
 ```mermaid
 flowchart TD
     U["DISK-17 · 需求和验收条件"] --> W["外层工作流 · 创建任务并领取步骤"]
-    W --> A
+    W --> J["执行器传入提问和会话号"]
+    J --> K["AgentHarness.run 打开会话和上下文"]
+    K --> A
     subgraph inner["已有内层 · engine.run 每次处理一个提问"]
         A["Session 追加 user，生成 turn_id"] --> B["ContextManager.build 选择本次快照"]
         B --> C{"Model.decide"}
         C -->|Call| D["校验步数、调用 ID、工具名和参数"]
         D --> E["执行受控工具，记录请求和结果"]
         E --> B
-        C -->|Answer| F["追加最终回答，正常退出后保存整轮"]
+        C -->|Answer| F["追加最终回答，返回文本"]
     end
-    F --> V{"独立验收候选 v1"}
+    F --> L["SDK 核对并保存本轮，返回 HarnessResult"]
+    L --> N{"执行器查到本步候选？"}
+    N -->|否| X
+    N -->|是| V{"独立验收候选 v1"}
     V -->|可修复且仍有预算| W
     V -->|通过| H{"批准的版本是 v1 吗"}
     V -->|无证据或耗尽预算| X["暂停或交给人"]
@@ -103,6 +108,7 @@ flowchart TD
 agent-core/
 ├── src/agent_core/
 │   ├── engine.py                    已有，继续负责单轮 Agent Loop
+│   ├── harness/sdk.py               14 · 自研 SDK 接口、结果和手写入口
 │   ├── api/                         已定义 FastAPI 路由、请求响应与服务协议
 │   ├── workflow/                    已创建，后续按题目补充模块
 │   │   ├── entities.py              已定义任务、步骤、候选、证据与交付实体
@@ -111,7 +117,7 @@ agent-core/
 │   │   ├── sqlite_tasks.py          看板的任务登记与读取已接通
 │   │   ├── sqlite_worker.py         06 · 已接入查询和领取，续租与结果提交待写
 │   │   ├── worker.py                06、14 · 可调试单轮入口，心跳和常驻轮询待写
-│   │   ├── executor.py              14 · engine.run 适配器骨架
+│   │   ├── executor.py              14 · 自研 SDK 的工作流适配器骨架
 │   │   ├── recovery.py              08、09 · 恢复预检和事件归并
 │   │   └── runner.py                14 · 已定义执行、验收和交付协议
 │   ├── tools/workspace.py           10 · 受限的练习工作区

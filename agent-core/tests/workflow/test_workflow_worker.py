@@ -11,9 +11,11 @@ from unittest.mock import Mock, call, create_autospec, patch
 from agent_core import engine
 from agent_core.config import SessionConfig
 from agent_core.contracts import Answer, Call, Model
+from agent_core.harness import AgentHarness
 from agent_core.session import SessionManager
 from agent_core.workflow import state
 from agent_core.workflow.entities import StepStatus, WorkflowStep
+from agent_core.workflow.executor import EngineAgentExecutor
 from agent_core.workflow.runner import AgentExecutor
 from agent_core.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_core.workflow.state import WorkflowEvent, WorkflowState
@@ -69,6 +71,21 @@ class WorkerEntryTests(unittest.TestCase):
             env={**os.environ, "PYTHONPATH": str(root / "src")},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         ).stdout
+
+    def test_entry_injects_harness_with_the_selected_database(self):
+        # 在真正调度前停下，检查 --database 的覆盖值也传给会话所在的 SDK。
+        # 启动阶段无需模型密钥，不能因为仅仅构造 Worker 就开始一轮对话。
+        with patch.object(DefaultWorkflowRunner, "run_once", autospec=True) as once, \
+                patch.object(AgentHarness, "run", autospec=True) as ask:
+            main(["--database", str(self.path)])
+        once.assert_called_once()
+        runner = once.call_args.args[0]
+        self.assertIsInstance(runner.executor, EngineAgentExecutor)
+        harness = runner.executor.harness
+        self.assertIsInstance(harness, AgentHarness)
+        self.assertEqual(harness.settings.session.database, self.path)
+        self.assertIsNone(runner.executor.workspace)
+        ask.assert_not_called()
 
     def test_add_enqueues_without_overriding_the_oldest_candidate(self):
         # 创建、查询、领取、状态机和 get 全部使用真实 SQLite。

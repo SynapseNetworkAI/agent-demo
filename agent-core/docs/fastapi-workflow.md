@@ -67,13 +67,16 @@ flowchart LR
     W["WorkflowRunner.run_once"] -->|领取与完成| Store
     Store -->|校验事件| ST["transition 纯状态机"]
     W -->|EXECUTE| X["AgentExecutor"]
-    X --> E["engine.run"]
+    X --> K["AgentHarness.run"]
+    K --> E["engine.run"]
     E --> C["ContextManager.build"]
     C --> M{"Model.decide"}
     M -->|Call| T["受控工具"]
     T -->|请求与结果追加到 Session| C
-    M -->|Answer| X
-    X <-->|恢复与保存| H[("同库的 sessions 与 messages")]
+    M -->|Answer| E
+    E -->|回答文本| K
+    K -->|HarnessResult| X
+    K <-->|恢复与保存| H[("同库的 sessions 与 messages")]
     W -->|VERIFY| V["Verifier 独立验收"]
     W -->|DELIVER 或 RECONCILE| G["DraftGateway 写入或核对"]
 ```
@@ -89,7 +92,8 @@ flowchart LR
 | [workflow/runner.py](../src/agent_core/workflow/runner.py) | 定义 `WorkflowRunner`、`AgentExecutor`、`Verifier` 与后续交付协议 |
 | [workflow/worker.py](../src/agent_core/workflow/worker.py) | `PollingWorker` 管外层轮询，`DefaultWorkflowRunner.run_once` 一次处理一步 |
 | [workflow/sqlite_worker.py](../src/agent_core/workflow/sqlite_worker.py) | 领取与完成分别使用短事务，在事务中核对票据并调用状态机 |
-| [workflow/executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor` 组装引擎参数，取得真实轮次和可选候选 |
+| [workflow/executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor` 调用 SDK，再核对可选候选 |
+| [harness/sdk.py](../src/agent_core/harness/sdk.py) | `AgentHarness` 组装引擎参数，核对真实轮次，按配置保存会话 |
 | [engine.py](../src/agent_core/engine.py) | 继续复用 `run` 同步循环。引擎不需要了解卡片、审批或 PR |
 
 `Protocol` 只声明调用方可依赖的方法。你可以先写满足签名的内存测试替身，再写 SQLite 实现。不要实例化协议本身。`dataclass` 负责保存数据，`BaseModel` 在 HTTP 边界校验格式，数据库约束负责最后一层数据关系。
@@ -130,7 +134,9 @@ sequenceDiagram
     A-->>UI: WAITING_APPROVAL、B、R2、version
 ```
 
-### 执行器要如何复用引擎
+### 执行器如何通过 SDK 复用引擎
+
+[执行器](../src/agent_core/workflow/executor.py) 调用一次 `self.harness.run`。第 1 至 4 步由 [SDK](../src/agent_core/harness/sdk.py) 管理，第 5 步回到执行器和 Worker，第 6 步属于后续验收。调用时序图见[练习 E](workflow-process.md#harness)。
 
 1. 参考 [run_from_config](../src/agent_core/engine.py) 的组装顺序。用统一配置建立工具注册表和模型，传入该任务允许使用的工具。现有默认工具只查询磁盘空间，代码编辑要另做受控工作区。可先用[离线回放](python-agent/replay.md)理解工具如何留下候选。
 2. 对照 [SessionManager.open](../src/agent_core/session/manager.py) 与 [ContextManager.open](../src/agent_core/context/manager.py)。第一轮和修复轮都传 `run.session_id`。持久任务使用 SQLite 且开启 `auto_save`，不能用默认 CLI 示例里固定的会话 ID。

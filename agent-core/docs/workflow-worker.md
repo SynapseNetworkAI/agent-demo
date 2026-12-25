@@ -94,9 +94,10 @@ flowchart LR
         Heart -->|renew| Store
     end
     Store <--> DB
-    Executor --> Engine["engine.run"]
+    Executor --> SDK["AgentHarness.run"]
+    SDK --> Engine["engine.run"]
     Engine --> Model["Model.decide 与受控工具"]
-    Executor --> Session["SessionManager"]
+    SDK --> Session["SessionManager"]
     Session <--> DB
 ```
 
@@ -113,7 +114,8 @@ flowchart LR
 | [runner.py](../src/agent_core/workflow/runner.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
 | [worker.py](../src/agent_core/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
 | [worker.py](../src/agent_core/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。常驻循环、停止、续租留作练习 |
-| [executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 打开会话，调用引擎，取得轮次号并核实候选 |
+| [executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
+| [harness/sdk.py](../src/agent_core/harness/sdk.py) | `Harness`、`AgentHarness`、`HarnessResult` | 管理会话与上下文，调用引擎，从本轮新增消息中取得真实编号 |
 | [engine.py](../src/agent_core/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
 
 **方法写在哪里？** 例如 `WorkflowRunner.run_once` 是约定，真正手写的位置是 `DefaultWorkflowRunner.run_once`。实现类只要满足协议签名即可。`SQLiteWorkerStore` 继承普通类 `SQLiteTaskStore` 是为了复用已有方法。它支持 Worker 所需的最小协议，当前不负责批准和远端写入。
@@ -127,6 +129,7 @@ flowchart LR
 | `get` | `RunSnapshot 或 None` | 实际任务版本等于票据版本，在步骤集合中找到刚领取的步骤 |
 | `_claim_one` | `ClaimedStep 或 None` | 将票据、最新快照和匹配的步骤交给调度器 |
 | `engine.run` | `str` | 仅当前轮回答，不含候选、审批或工作流状态 |
+| `AgentHarness.run` | `HarnessResult` | 会话、真实轮次与回答，不包含任务状态或 Git 候选 |
 | `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
 | `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
 | `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
@@ -171,6 +174,8 @@ classDiagram
     DefaultWorkflowRunner --> Verifier
     DefaultWorkflowRunner --> LeaseHeartbeat
     EngineAgentExecutor --> CandidateReader
+    EngineAgentExecutor --> Harness
+    Harness <|.. AgentHarness
 ```
 
 ## 3. 一次轮询到底做几件事
@@ -248,6 +253,7 @@ sequenceDiagram
     participant S as SQLiteWorkerStore
     participant T as transition
     participant A as EngineAgentExecutor
+    participant K as AgentHarness
     participant E as engine.run
     participant H as SessionManager
     W->>S: next_step 查到 execute-1
@@ -262,10 +268,12 @@ sequenceDiagram
     W->>S: get 重新读取快照
     S-->>W: RunSnapshot
     W->>A: execute，传入已领取的任务和步骤
-    A->>H: 打开主会话，记录原消息数
-    A->>E: 传入 prompt、model、tools、session 和上下文管理器
-    E-->>A: 最终回答 str
-    A->>H: 识别新增 turn_id，正常退出并保存
+    A->>K: run 提问、会话号、工作区
+    K->>H: 打开主会话，记录原消息数
+    K->>E: 传入模型、工具、会话和上下文
+    E-->>K: 最终回答 str
+    K->>H: 识别新增 turn_id，正常退出并保存
+    K-->>A: HarnessResult
     A->>A: 从受控工作区核对候选
     A-->>W: AgentResult
     W->>S: finish 提交票据和 StepResult
@@ -296,13 +304,13 @@ sequenceDiagram
 
 ### 两次事务之间 · 一次 Agent Loop
 
-[执行器骨架](../src/agent_core/workflow/executor.py) 将工作流输入转为 [引擎](../src/agent_core/engine.py) 已经接受的参数。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
+[执行器](../src/agent_core/workflow/executor.py) 只向 [SDK](../src/agent_core/harness/sdk.py) 传入提问、会话号和可选工作区。SDK 负责准备 [引擎](../src/agent_core/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
 
 | 输入或输出 | 从哪里取得 | 注意点 |
 | --- | --- | --- |
 | `prompt` | `_build_prompt` 读取标题、验收条件和任务目标 | 修复轮附上匹配候选的失败断言。历史由上下文管理器准备 |
-| `model` | 按统一配置由 [create_model](../src/agent_core/models/factory.py) 创建 | 执行器依赖 Model 协议，无需判断模型品牌 |
-| `tools` | [ToolRegistry.tools](../src/agent_core/tools/registry.py) | 模型声明的工具与实际可执行工具来自同一注册表。工作区按任务隔离 |
+| `model` | 按统一配置由 [create_model](../src/agent_core/models/factory.py) 创建 | SDK 优先使用注入的模型，未注入时才按配置选择 |
+| `tools` | [ToolRegistry.tools](../src/agent_core/tools/registry.py) | 模型声明的工具与可执行工具来自同一注册表。项目工作区隔离尚待接入 |
 | `session` | [SessionManager.open](../src/agent_core/session/manager.py) 使用 `run.session_id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
 | `context_manager` | [ContextManager.open](../src/agent_core/context/manager.py) | 每次模型请求前由引擎调用 `build` |
 | `max_steps / timeout` | `settings.agent` | 分别限制单轮模型决策次数和同步调用边界的时间预算 |

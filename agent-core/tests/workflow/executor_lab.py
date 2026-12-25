@@ -1,18 +1,18 @@
-"""手写练习 E。用真实引擎和临时 SQLite 检查执行器，不请求外部模型或操作 Git。
-
-先完成 TurnIdTests，再跑 EngineExecutorTests。两组都通过后再跑最后的串联测试。
-"""
+"""手写 E3。先用 SDK 替身验证适配器，再接上真实 SDK、引擎与临时 SQLite。"""
 
 import sqlite3
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, create_autospec, patch
 
 from agent_core.config import load_settings
 from agent_core.contracts import Answer, Call, Message, Model
+from agent_core.harness import AgentHarness, Harness, HarnessResult
 from agent_core.session import SessionManager
 from agent_core.session.sqllite import SQLiteSessionStore
 from agent_core.workflow.executor import CandidateReader, EngineAgentExecutor
+from agent_core.workflow.runner import AgentResult
 from agent_core.workflow.state import WorkflowEvent
 from agent_core.workflow.store import WorkerStore
 from agent_core.workflow.worker import DefaultWorkflowRunner
@@ -21,35 +21,46 @@ from tests.sqlite_fixture import prepare_database
 from tests.workflow.process_lab import CANDIDATE, EXECUTE, RUN, claimed
 
 
-class TurnIdTests(unittest.TestCase):
-    def test_only_the_new_turn_counts(self):
-        session = SessionManager.new(RUN.session_id)
-        session.append(Message("user", "旧问题", turn_id="t1"))
-        session.append(Message("assistant", "旧回答", turn_id="t1"))
-        start = session.message_count
-        session.append(Message("user", "检查边界", turn_id="t2"))
-        session.append(Message("assistant", "{}", call_id="c1", tool_name="read_limit", turn_id="t2"))
-        session.append(Message("tool", "20 GiB", call_id="c1", tool_name="read_limit", turn_id="t2"))
-        session.append(Message("assistant", "检查完毕", turn_id="t2"))
-        self.assertEqual(EngineAgentExecutor._turn_id(session, start=start), "t2")
+class AdapterTests(unittest.TestCase):
+    """只检验 execute 的输入输出和调用顺序。即使 E1、E2 还没写，也能独立练习。"""
 
-    def test_incomplete_or_mixed_messages_are_rejected(self):
-        # 读取轮次时就拒绝不完整的消息，不能靠生成新 UUID 填补缺失的证据。
-        user = Message("user", "问题", turn_id="t2")
-        answer = Message("assistant", "回答", turn_id="t2")
-        request = Message("assistant", "{}", call_id="c1", tool_name="read_limit", turn_id="t2")
-        for messages in (
-            (), (user,), (answer, answer), (user, request),
-            (replace(user, turn_id=None), replace(answer, turn_id=None)),
-            (user, replace(answer, turn_id="t3")),
-            (user, request, Message("tool", "20", call_id="c2", tool_name="read_limit", turn_id="t2"), answer),
-        ):
-            with self.subTest(messages=messages):
-                session = SessionManager.new(RUN.session_id)
-                for message in messages:
-                    session.append(message)
+    def setUp(self):
+        self.harness = create_autospec(Harness, instance=True, spec_set=True)
+        self.result = HarnessResult(session_id=RUN.session_id, turn_id="t2", answer="检查完毕")
+        self.harness.run.return_value = self.result
+        self.reader = create_autospec(CandidateReader, instance=True, spec_set=True)
+        self.reader.find.return_value = CANDIDATE
+        # 这里只核对路径是否原样传递，测试不会读写这个目录。
+        self.workspace = Path("/workspaces/s17")
+        self.executor = EngineAgentExecutor(harness=self.harness, workspace=self.workspace, candidates=self.reader)
+
+    def test_forwards_prompt_and_session_then_attaches_verified_candidate(self):
+        result = self.executor.execute(RUN, EXECUTE, prompt="检查边界")
+        self.harness.run.assert_called_once_with("检查边界", session_id=RUN.session_id, workspace=self.workspace)
+        self.reader.find.assert_called_once_with(RUN, EXECUTE)
+        self.assertEqual(result, AgentResult(turn_id="t2", answer="检查完毕", candidate=CANDIDATE))
+
+    def test_no_reader_or_workspace_does_not_turn_text_into_a_commit(self):
+        answer = "已提交 " + "a" * 40
+        self.harness.run.return_value = replace(self.result, answer=answer)
+        result = EngineAgentExecutor(harness=self.harness).execute(RUN, EXECUTE, prompt="修复")
+        self.harness.run.assert_called_once_with("修复", session_id=RUN.session_id, workspace=None)
+        self.assertEqual(result, AgentResult(turn_id="t2", answer=answer, candidate=None))
+
+    def test_wrong_session_or_blank_turn_stops_before_candidate_lookup(self):
+        for invalid in (replace(self.result, session_id="other"), replace(self.result, turn_id="  ")):
+            with self.subTest(result=invalid):
+                self.harness.run.return_value = invalid
                 with self.assertRaises(ValueError):
-                    EngineAgentExecutor._turn_id(session, start=0)
+                    self.executor.execute(RUN, EXECUTE, prompt="检查边界")
+                self.reader.find.assert_not_called()
+
+    def test_sdk_failure_is_not_retried_or_reported_as_a_candidate(self):
+        self.harness.run.side_effect = TimeoutError("模型超时")
+        with self.assertRaises(TimeoutError):
+            self.executor.execute(RUN, EXECUTE, prompt="检查边界")
+        self.harness.run.assert_called_once()
+        self.reader.find.assert_not_called()
 
 
 class ExecutorCase(ConfigTestCase):
@@ -62,8 +73,9 @@ class ExecutorCase(ConfigTestCase):
         self.tool = Mock(return_value="20 GiB")
         self.registry.register("read_limit", self.tool, description="读取告警边界",
                                parameters={"type": "object", "properties": {}})
-        self.executor = EngineAgentExecutor(settings=load_settings(self.path), registry=self.registry,
-                                            model=self.model, candidates=self.reader)
+        self.settings = load_settings(self.path)
+        harness = AgentHarness(settings=self.settings, registry=self.registry, model=self.model)
+        self.executor = EngineAgentExecutor(harness=harness, workspace=self.root, candidates=self.reader)
 
     def saved(self):
         # 另开连接读取，只看已经提交的轮次，不能读到尚在内存中的消息。
@@ -74,7 +86,7 @@ class ExecutorCase(ConfigTestCase):
 
 class EngineExecutorTests(ExecutorCase):
     def test_saved_before_candidate_lookup_and_reuses_history(self):
-        with SessionManager(self.executor.settings.session).open(RUN.session_id) as session:
+        with SessionManager(self.settings.session).open(RUN.session_id) as session:
             session.append(Message("user", "旧问题", turn_id="t1"))
             session.append(Message("assistant", "旧回答", turn_id="t1"))
         self.model.decide.side_effect = [Call("c1", "read_limit", "{}"), Answer("检查完毕")]

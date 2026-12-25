@@ -26,7 +26,7 @@ flowchart TD
     Tx -->|修复或接管| Commit
     Commit --> Get["get 重读并核验租约"]
     Get -->|租约有效| Work["_process · 待手写"]
-    Work -.->|EXECUTE| Engine["EngineAgentExecutor<br/>调用 engine.run"]
+    Work -.->|EXECUTE| Engine["EngineAgentExecutor<br/>通过 SDK 调用 engine.run"]
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
@@ -65,7 +65,7 @@ worker.main()
         │   ├── store.claim()              返回租约 Lease，竞争失败则停止
         │   └── store.get()                领取提交后，重读快照并核对票据
         ├── _process()                     在写事务外处理，长任务需要续租
-        │   ├── EXECUTE → _execute() → EngineAgentExecutor.execute() → engine.run()
+        │   ├── EXECUTE → _execute() → EngineAgentExecutor.execute() → AgentHarness.run() → engine.run()
         │   └── VERIFY  → _verify()  → Verifier.verify()
         └── store.finish()                 保存本步结果，必要时登记下一步
 ```
@@ -145,14 +145,14 @@ sequenceDiagram
 
 ### engine.run 在哪一层？
 
-[EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py#L39) 将来会用 `run.session_id` 打开主会话，构造上下文管理器，再调用 [engine.run](../src/agent_core/engine.py#L14)。这里有两层循环。
+[EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) 将提问和 `run.session_id` 交给 [AgentHarness.run](../src/agent_core/harness/sdk.py)。按[手写练习 E](workflow-process.md#harness)，SDK 打开主会话，构造上下文管理器，再调用 [engine.run](../src/agent_core/engine.py#L14)。这里有两层循环。
 
 | 循环 | 每次处理的单位 | 什么时候结束这一次？ |
 | --- | --- | --- |
 | Worker 外层 | 一个工作流步骤，例如 `execute-1` | 提交结果、没有可做的工作或失去执行权 |
 | Agent 内层 | 一次模型决策 | `Call` 触发工具执行并追加历史，继续请求模型。`Answer` 结束本轮，超时或步数耗尽则中断 |
 
-`engine.run` 返回回答字符串。执行器还要从新增消息识别真实的 `turn_id`，核对当前步骤产生的候选。模型即使回答“已经修好”，没有有效候选也不能触发 `PATCH_READY`。此时应走 `EXECUTION_BLOCKED → BLOCKED`。验收步骤检查具体候选和测试报告，不生成新的模型轮次。
+`engine.run` 返回回答字符串。SDK 从新增消息识别真实的 `turn_id` 并按配置保存会话，执行器再核对当前步骤产生的候选。模型即使回答“已经修好”，没有有效候选也不能触发 `PATCH_READY`。此时应走 `EXECUTION_BLOCKED → BLOCKED`。验收步骤检查具体候选和测试报告，不生成新的模型轮次。
 
 <a id="trace"></a>
 

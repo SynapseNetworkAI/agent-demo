@@ -10,6 +10,10 @@
 
 [第 05 题状态流转图](docs/python-agent/02-workflow.md#task05) · [第 06 题并发领取](docs/workflow-claim.md) · [Worker 全流程](docs/workflow-worker.md) · [手写 _process 与引擎调用](docs/workflow-process.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
 
+[手写自研 Harness SDK 与执行器 · 时序图](docs/workflow-process.md#harness) · [SDK 接口](src/agent_core/harness/sdk.py) · [离线练习](tests/harness/harness_lab.py)
+
+[架构方案｜按配置切换自研 Agent、DeepSeek Harness 和 Codex SDK](docs/workflow-harness.md)
+
 [动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
 
 [进阶阅读｜DeepSeek Harness 的工具路由与按需加载](docs/deepseek-harness-tool-routing.md)

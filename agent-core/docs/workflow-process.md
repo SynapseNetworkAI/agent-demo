@@ -70,7 +70,8 @@ flowchart TD
 | --- | --- | --- |
 | `_execute(work)` | Worker | 准备提问，调用执行器，判断是否有可交给验收的候选提交 |
 | [AgentExecutor.execute](../src/agent_core/workflow/runner.py) | 接口 | 用 `Protocol` 约定输入参数和返回对象 |
-| [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) | 具体执行器 | 后续在这里管理会话，调用引擎，读取工作区的候选提交 |
+| [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) | 具体执行器 | 调用本地 SDK，核对返回值并读取候选提交 |
+| [AgentHarness.run](../src/agent_core/harness/sdk.py) | 自研 SDK | 打开会话和上下文，调用引擎，识别真实轮次并按配置保存 |
 | [engine.run](../src/agent_core/engine.py) | 引擎 | 一轮提问中可以多次请求模型和执行工具，最后返回回答文本 |
 
 [main](../src/agent_core/workflow/worker.py) 创建 Runner 时把执行器传给了 `executor` 字段。因此使用已有的 **`self.executor.execute`**，无需实例化协议或重新创建执行器。在单元测试里，同一个字段接收的是模拟执行器。两者遵守相同的调用约定。
@@ -164,22 +165,34 @@ flowchart TD
 
 `_verify` 不生成 `turn_id`，也不修改 `retries_left`。`TEST_FAILED` 描述检查事实，是否还能修复由提交事务中的[状态机](../src/agent_core/workflow/state.py)决定。验收通过之后还要等人批准。
 
-## E · 在 EngineAgentExecutor.execute 里接通引擎
+<a id="harness"></a>
 
-打开 [executor.py](../src/agent_core/workflow/executor.py)，对照 [run_from_config](../src/agent_core/engine.py) 的装配顺序。这里需要保留对当前会话的访问，才能拿到刚生成的 `turn_id`。方法参数 `run` 已经是工单对象，可以按模块名使用 `engine.run`，避免同名冲突。
+## E · EngineAgentExecutor 如何调用自研 SDK
+
+[main](../src/agent_core/workflow/worker.py) 已用同一份配置构造 `AgentHarness`，再把它交给 `EngineAgentExecutor`。Worker 仍按 `AgentExecutor` 协议工作。下图描述三个手写方法完成后的调用顺序，示例使用 SQLite 并开启自动保存。
+
+**先看调用点。** 在 [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) 中，`run` 是当前工单，`self.harness.run` 是方法。把 `_build_prompt` 已经拼好的提问原样交给它。
+
+```python
+result = self.harness.run(prompt, session_id=run.session_id, workspace=self.workspace)
+```
+
+[SDK 公开入口](../src/agent_core/harness/__init__.py) 导出三个类型。`Harness` 用 Protocol 约定调用方式，`AgentHarness` 是要手写的本地实现，`HarnessResult` 只带回会话号、轮次号和回答。`workspace` 预留给受控工具，当前入口未绑定项目目录，默认传 `None`。路径本身不提供隔离，不能把仓库别名当成本地路径，也无需把它传给 `engine.run`。
 
 ```mermaid
 sequenceDiagram
     participant W as _execute
     participant A as 执行器
+    participant H as AgentHarness
     participant S as 会话
     participant E as engine.run
     participant M as 模型
     participant C as 候选读取器
     W->>A: execute 传入任务、步骤、提问
-    A->>S: open 恢复 s17，记录 start=2
-    A->>A: 打开 ContextManager
-    A->>E: 传入同一会话、上下文和工具
+    A->>H: run 传入提问、s17、工作区
+    H->>S: open 恢复 s17
+    H->>H: 打开上下文，记录 start=2
+    H->>E: 传入会话、上下文和工具
     E->>S: 生成 t2，追加 user
     E->>M: build 后第一次 decide
     M-->>E: Call，编号 c1
@@ -187,10 +200,12 @@ sequenceDiagram
     E->>M: 再次 build 和 decide
     M-->>E: Answer
     E->>S: 追加最终回答
-    E-->>A: 返回回答文本
-    A->>S: snapshot 从下标 2 开始，核对 t2
-    A->>S: 正常退出 with，保存本轮
-    S-->>A: 保存成功
+    E-->>H: 回答文本
+    H->>S: snapshot 从下标 2 开始，核对 t2
+    H->>S: 正常退出 with，保存本轮
+    S-->>H: 保存成功
+    H-->>A: HarnessResult 含 s17、t2、回答
+    A->>A: 校验会话号和轮次号
     opt 配置了候选读取器
         A->>C: find 核实本步骤的提交
         C-->>A: 候选或 None
@@ -198,7 +213,9 @@ sequenceDiagram
     A-->>W: AgentResult
 ```
 
-### 1. 调用之前，把引擎的入参逐一对应好
+### 1. SDK 如何准备引擎入参
+
+下面的 `self` 指 [AgentHarness](../src/agent_core/harness/sdk.py)。参考 [run_from_config](../src/agent_core/engine.py) 的装配顺序。SDK 已经拿到了配置，直接使用它，保留会话对象以定位本次追加的消息。
 
 | `engine.run` 参数 | 从哪里取 | 原因 |
 | --- | --- | --- |
@@ -206,7 +223,7 @@ sequenceDiagram
 | `model` | 优先复用 `self.model`，否则用 [create_model](../src/agent_core/models/factory.py) 和 `self.registry`、`self.settings.model` | 保持模型适配器和工具描述一致 |
 | `tools` | `self.registry.tools()` | 执行需要可调用的函数，`schemas()` 只描述名称与参数 |
 | `max_steps`、`timeout` | `self.settings.agent` 下的同名字段 | 限制一次引擎运行中的模型决策次数和时间 |
-| `session` | [SessionManager](../src/agent_core/session/manager.py) 使用 `self.settings.session`，按 `run.session_id` 打开 | 修复轮沿用工单会话 |
+| `session` | [SessionManager](../src/agent_core/session/manager.py) 使用 `self.settings.session`，按本次传入的 `session_id` 打开 | 修复轮沿用工单会话 |
 | `context_manager` | [ContextManager.open](../src/agent_core/context/manager.py) 使用同一个 `model` 和 `self.settings` | 每次模型决策前重新选择输入消息 |
 
 每个执行步骤只调一次 `engine.run`。上图示例中的两次 `decide` 发生在同一次引擎调用中。模型直接回答时只有一次 `decide`，本轮仍有独立的 `turn_id`。
@@ -226,7 +243,18 @@ sequenceDiagram
 
 `_turn_id` 只看 `session.snapshot(start)`，这里正好取出下标 2 到 5。先排除空片段和缺失的轮次号，然后复用 [validate_turn](../src/agent_core/session/store.py) 检查首尾、轮次一致性和工具配对。最后一条 `assistant` 若带有 `call_id`，说明工具流程还没结束。测试约定无效片段抛出 `ValueError`。
 
-### 3. 退出会话后，确认保存和提交的边界
+### 3. 执行器如何处理 SDK 的返回值
+
+| 读取什么 | 用在哪里 | 异常或缺失时怎么办 |
+| --- | --- | --- |
+| `result.session_id` | 与 `run.session_id` 比对 | 不一致就抛出 `ValueError`，不查询候选 |
+| `result.turn_id` | 原样交给 `AgentResult.turn_id` | 空串或纯空白也抛出 `ValueError` |
+| `result.answer` | 原样交给 `AgentResult.answer` | 只作为回答，不能从中提取 Git 提交 |
+| `self.candidates.find(run, step)` | 独立取得 `AgentResult.candidate` | 未配置读取器或未查到提交时保留 `None`，仍返回本轮回答 |
+
+SDK 抛错时直接传播，不查候选、不重复调用。成功时由 `_execute` 继续核对候选的任务号与步骤号，并选择事件。举例来说，模型说“已修复”但没有提交，仍然有 `t2`，事件应为 `EXECUTION_BLOCKED`，候选为空。
+
+### 4. 会话保存与工作流提交的边界
 
 1. **领取事务 A** 已经结束。任务为 `EXECUTING`，步骤为 `RUNNING`。调用模型期间不持有该写锁。
 2. **会话保存** 依赖 SQLite 和 `auto_save=true`。正常退出 `SessionManager.open` 才会保存新增轮次。此时另一条连接能读到 `t2`，工作流步骤的 `turn_id` 仍可能为空。退出失败就停止，不查询候选。
@@ -244,7 +272,7 @@ sequenceDiagram
 .venv/bin/python -m unittest tests.workflow.test_workflow_worker.WorkerEntryTests.test_engine_turn_can_be_saved_before_workflow_finish -v
 ```
 
-再打开 [process_lab.py](../tests/workflow/process_lab.py) 和 [executor_lab.py](../tests/workflow/executor_lab.py)。这两个文件需要显式指定，默认 `unittest discover` 不会运行它们。直接在 PyCharm 里 Debug 单个方法也可以。占位符会报 `NotImplementedError`，写完当前方法再跑同一组，不用先补全整个 Worker。
+再打开 [process_lab.py](../tests/workflow/process_lab.py)、[harness_lab.py](../tests/harness/harness_lab.py) 和 [executor_lab.py](../tests/workflow/executor_lab.py)。这三个文件需要显式指定，默认 `unittest discover` 不会运行它们。直接在 PyCharm 里 Debug 单个方法也可以。占位符会报 `NotImplementedError`，写完当前方法再跑同一组，不用先补全整个 Worker。
 
 ```sh
 # A · 先让这 5 个分派测试通过，两个下游已替换
@@ -253,8 +281,13 @@ sequenceDiagram
 .venv/bin/python -m unittest tests.workflow.process_lab.PromptTests -v
 .venv/bin/python -m unittest tests.workflow.process_lab.ExecuteTests -v
 .venv/bin/python -m unittest tests.workflow.process_lab.VerifyTests -v
-# E · 先测新增消息，再测真实引擎、会话提交顺序和异常路径
-.venv/bin/python -m unittest tests.workflow.executor_lab.TurnIdTests -v
+# E1 · 只用内存，手写 AgentHarness._turn_id
+.venv/bin/python -m unittest tests.harness.harness_lab.TurnIdTests -v
+# E2 · 手写 AgentHarness.run，调试真实引擎与临时数据库
+.venv/bin/python -m unittest tests.harness.harness_lab.HarnessRunTests -v
+# E3 · 用 SDK 替身单独调试 EngineAgentExecutor.execute，可先于 E1、E2
+.venv/bin/python -m unittest tests.workflow.executor_lab.AdapterTests -v
+# 集成 · 真实 SDK 保存成功后才能核查候选
 .venv/bin/python -m unittest tests.workflow.executor_lab.EngineExecutorTests -v
 # 串联 · 从 _process 到真实 engine.run，检查只有回答、没有候选时的结果
 .venv/bin/python -m unittest tests.workflow.executor_lab.ProcessEngineTests -v

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_core.config import get_settings
-from agent_core.tools.bootstrap import create_default_registry
+from agent_core.harness import AgentHarness
 from agent_core.workflow.entities import StepKind, StepStatus, TaskSpec, Verdict, WorkflowStep
 from agent_core.workflow.executor import EngineAgentExecutor
 from agent_core.workflow.runner import AgentExecutor, Verifier, WorkflowRunner, AgentResult
@@ -367,10 +367,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.add:
         add_task(store)
 
+    # 入口负责装配。复用上面解析好的配置，构造 SDK 时不打开会话或请求模型。
+    # 当前只使用默认工具，尚未分配项目工作区，也未接入候选提交读取器。
+    harness = AgentHarness(settings=settings)
     # 断点 1。无论任务来自前端还是 add_task，都由 next_step 选择队首。
     runner = DefaultWorkflowRunner(
         store=store,
-        executor=EngineAgentExecutor(settings=settings, registry=create_default_registry()),
+        executor=EngineAgentExecutor(harness=harness),
         now_ms=now_ms,
     )
     runner.run_once("worker-01")
