@@ -2,58 +2,65 @@
 
 [项目首页](../readme.md) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
-**单步调试看一次真实领取。** [worker.py](../src/agent_core/workflow/worker.py) 每次启动都会登记一张新卡并尝试领取它的 `execute-1`，只操作这张新卡。默认写入 [application.toml](../config/application.toml) 的 `session.database`，记录会保留，使用看板的 `local` 身份可见。导入模块不会启动任务。
+**调试时只额外准备数据。** [worker.py](../src/agent_core/workflow/worker.py) 默认从 [application.toml](../config/application.toml) 指定的队列调度一次。需要测试数据时加 `--add`，它只在调度前调用一次 `add_task`。两种启动方式都执行 `runner.run_once("worker-01")`，由 `next_step` 选择最早入队且符合领取条件的步骤。
 
 <a id="debug"></a>
 
 ## 0. 在 PyCharm 跟踪任务的首次领取
 
-选择 `agent-core/.venv/bin/python` 解释器，工作目录设为 `agent-core`。打开 [worker.py](../src/agent_core/workflow/worker.py)，在 `task = tasks.create(...)` 打断点，直接 Debug 文件。清空旧的运行参数。已有看板任务不会被选中。等价命令如下。
-
-```sh
-.venv/bin/python -m agent_core.workflow.worker
-```
-
-希望反复练习又不在日常看板增加测试任务时，在 `agent-core` 下单独初始化一份练习库。PyCharm 参数填 `--database data/worker-practice.sqlite3`。Worker 本身只打开已建表的库。
+选择 `agent-core/.venv/bin/python` 解释器，工作目录设为 `agent-core`，在 [worker.py](../src/agent_core/workflow/worker.py) 的 `runner.run_once("worker-01")` 打断点。调试会实际更新队列里的任务，建议用独立练习库。第一次使用先执行离线建表脚本。
 
 ```sh
 mkdir -p data
 sqlite3 -bail data/worker-practice.sqlite3 < sql/schema.sql
-.venv/bin/python src/agent_core/workflow/worker.py --database data/worker-practice.sqlite3
 ```
+
+| PyCharm 运行参数 | 调度前做什么 |
+| --- | --- |
+| 留空 | 直接使用配置中的看板队列。没有候选时返回 `False` |
+| `--add` | 先向看板队列添加一张测试卡 |
+| `--database data/worker-practice.sqlite3 --add` | 先向独立练习库添加一张测试卡，再从该库调度 |
+| `--database data/worker-practice.sqlite3` | 直接使用已有练习库 |
+
+**观察顺序。** 如果队列中已有可领取的任务 17，加 `--add` 创建任务 18，日志会先显示“创建成功，run_id=18”，再显示“领取成功，run_id=17”。新卡保留 `PENDING`。用 `work.ticket.run_id` 查看实际领取的任务。
 
 ### 六个断点
 
 | 断点 | 方法与语句 | 步过后观察什么 |
 | --- | --- | --- |
-| 1 | [main](../src/agent_core/workflow/worker.py) 的 `tasks.create` | 写入会话、任务、步骤和 `SUBMITTED`。记录返回的 `task.run_id`，初始版本为 1 |
-| 2 | `run_once` 的 `work = self._claim_one(worker)` | 用“步入”进入领取流程。`only_run_id` 限定本次任务，`claim_only=True` 让程序在核验后停下 |
-| 3 | [next_step](../src/agent_core/workflow/sqlite_worker.py) 的 `_find_candidate` | 读事务返回 `execute-1`。观察 `PENDING`、`owner=None`、`epoch=0`。仅查询没有改变状态 |
+| 1 | [main](../src/agent_core/workflow/worker.py) 的 `runner.run_once("worker-01")` | 启动参数只影响数据准备。Worker 只接收自己的标识 |
+| 2 | `run_once` 的 `work = self._claim_one(worker)` | 步入领取流程。拿到有效的 `work` 后，程序继续进入 `_process` |
+| 3 | [next_step](../src/agent_core/workflow/sqlite_worker.py) 的 `_find_candidate` | 在整条队列里过滤，再按 `created_at、run_id、step_id` 排序。首次领取前为 `PENDING`，`owner=None`，`epoch=0` |
 | 4 | `claim` 的 `with self._transaction(write=True)` | 取得写锁后按复合主键重新查，防止另一个 Worker 已经领取。没有资格就返回 `None` |
 | 5 | `next_state = state.transition(...)` | 步入 [state.py](../src/agent_core/workflow/state.py)。`PENDING + CLAIMED` 算出 `EXECUTING`，还要由 `claim` 写入步骤、任务和事件并提交 |
 | 6 | `_claim_one` 的 `snapshot = self.store.get(...)` | 比较旧 `step` 和最新 `current`。新步骤为 `RUNNING`，持有人为 `worker-01`，代次为 1，任务版本为 2。核验通过后返回 `ClaimedStep` |
 
 ```mermaid
 flowchart TD
-    M["1 · main 提交一张新卡"] --> C["SQLiteTaskStore.create<br/>PENDING · SUBMITTED"]
-    C --> R["2 · run_once 调用 _claim_one"]
-    R --> Q["3 · next_step<br/>查询新卡的步骤"]
+    A["可选 · --add"] --> C["add_task 添加测试数据"]
+    C --> M["1 · main 调用 run_once"]
+    B["已有队列"] --> M
+    M --> R["2 · _claim_one"]
+    R --> Q["3 · next_step<br/>选最早可领取的步骤"]
     Q -->|有候选| L["4 · claim 取得写锁并复查"]
     Q -->|无候选| N["返回 False"]
     L -->|已被领取| N
     L -->|首次领取| T["5 · state.transition<br/>PENDING + CLAIMED → EXECUTING"]
-    T --> U["写入步骤 RUNNING、任务版本 2 和 CLAIMED 事件"]
+    T --> U["写入步骤、任务和事件"]
+    L -->|修复或过期接管| U
     U -->|写入失败| E["回滚并抛出错误"]
     U -->|提交成功| G["6 · get 重读并核对租约"]
     G -->|失效| N
-    G -->|有效| S["返回 ClaimedStep<br/>显示时间线，调试结束"]
+    G -->|有效| S["返回 ClaimedStep"]
+    S --> P["_process · 当前手写位置"]
+    P -.-> F["finish 提交执行结果"]
 ```
 
 ### 如何判断领取成功
 
-首次领取后应看到 `任务=EXECUTING，版本=2`、`状态=RUNNING，owner=worker-01，epoch=1` 和 `SUBMITTED → CLAIMED`。单步入口用 5 分钟租期，普通 Worker 默认 30 秒。断点停留超过租期会导致快照核验失败。长时间停在写事务内还会阻塞其他写入，建议用独立练习库。
+首次领取后应看到 `任务=EXECUTING，版本=2` 和 `状态=RUNNING，owner=worker-01，epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。租期统一使用 `LeasePolicy` 的 30 秒。断点停留太久可能导致核验时租约已过期。
 
-`claim_only=True` 的返回值只说明已经取得并核验租约。任务仍留在执行中，尚未生成 `turn_id`。到期后原步骤有资格被接管，数据库不会自动把它改回 `PENDING`。再次启动本入口会创建另一张卡。正常调度使用 `run_once(worker)`，需要装配执行器，最终由 `finish` 的提交结果决定返回值。
+**当前手写边界在 `_process`。** 领取事务提交后，`run_once` 会继续调用 `_process(work)`。这个方法仍保留 `NotImplementedError`，可在这里打断点观察 `work`。此时还没有调用模型或 `finish`，任务仍在执行中，租约到期后可能再次被选中。完整流程只有 `finish` 成功提交后才返回 `True`。
 
 **后续练习**　接通 `_process → _execute → engine.run` 和 `finish`，再接常驻循环与心跳。以下章节同时描述了这些设计目标。
 
@@ -405,4 +412,4 @@ sequenceDiagram
 | 7 | `renew` 与 `LeaseHeartbeat` | t=29 秒续租成功后旧截止点失效。恰好到期时拒绝续租，B 接管后 A 的迟到结果不能覆盖 |
 | 8 | `_verify` 与修复、审批分支 | 启用 `VERIFY`。复盘同一会话、两个 turn、两次验收、一次预算扣减。验证步骤不调用模型 |
 
-**后续完整调度的验证目标**是在同一个临时库里连续两次运行普通 `run_once(worker)`。首次提交受阻结果返回 `True`，第二次无工作可领返回 `False`。当前 `main` 每次创建新卡，只验证领取。
+**后续完整调度的验证目标**是在同一个临时库里连续两次运行普通 `run_once(worker)`。首次提交受阻结果返回 `True`，第二次无工作可领返回 `False`。第二次不要加 `--add`，保持队列不变。

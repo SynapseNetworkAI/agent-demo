@@ -2,7 +2,7 @@
 
 [项目首页](../readme.md) · [状态流转图](python-agent/02-workflow.md#task05) · [第 06 题领取练习](workflow-claim.md) · [Worker 详细设计](workflow-worker.md)
 
-> **两个入口共用同一个登记方法。** FastAPI 接收表单，[worker.main](workflow-worker.md#debug) 在本地直接调用 `SQLiteTaskStore.create`，再领取自己新建的任务。仓储在领取事务中调用 `state.transition` 计算下一状态，并将结果写回数据库。
+> **登记和领取相互独立。** FastAPI 接收表单并写入队列。[worker.main](workflow-worker.md#debug) 从整个队列选择符合条件的步骤。调试参数 `--add` 只负责先加一张测试卡。领取时由仓储调用 `state.transition` 计算首次领取后的任务阶段。
 
 假设用户提交工单 DISK-17，要求修复磁盘告警的边界条件。剩余空间恰好为 20 GiB 时不应告警。测试通过、用户批准后，创建一份草稿 PR。下面一直跟踪这张卡，示例用 `17` 表示任务编号，`s17` 表示主会话。
 
@@ -14,22 +14,23 @@ flowchart TD
     API --> Board["LocalTaskBoard.submit"]
     Board --> Create["SQLiteTaskStore.create"]
     Create --> DB[("SQLite<br/>任务 17 和步骤 execute-1")]
-    Create -->|提交成功| Reply["返回 202 和任务编号<br/>这次 HTTP 请求结束"]
-    Start["入口二 · worker.main"] -->|创建新卡| Create
-    Start -->|只领取本次新卡| Runner["run_once · claim_only=True"]
+    Board -->|提交成功| Reply["返回 202 和任务编号<br/>这次 HTTP 请求结束"]
+    Add["可选 · --add 准备数据"] --> Create
+    Start["入口二 · worker.main"] --> Runner["run_once"]
     Runner --> Claim["_claim_one"]
     Claim --> Store["next_step 只读候选"]
+    DB -->|队列数据| Store
     Store --> Tx["claim 写事务复查"]
     Tx -->|首次领取| State["state.transition"]
     State --> Commit["提交任务、步骤和事件"]
+    Tx -->|修复或接管| Commit
     Commit --> Get["get 重读并核验租约"]
-    Get --> End["打印领取结果，退出"]
-    Get -.->|后续完整调度| Work["执行一步工作"]
+    Get -->|租约有效| Work["_process · 待手写"]
     Work -.->|EXECUTE| Engine["EngineAgentExecutor<br/>调用 engine.run"]
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
-**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI，只会登记卡片。启动 `worker.py` 会在同一个配置库里新建并领取另一张卡。前端已有的 `PENDING` 卡片要等后续未限定任务编号的常驻 Worker 调度。
+**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI 只会登记卡片。启动 `worker.py` 会尝试领取当前最早可执行的一步。即使加了 `--add`，排在前面的可执行任务仍然优先。
 
 ### 入口一 · 一次 HTTP 请求登记工作
 
@@ -51,7 +52,7 @@ flowchart TD
 
 ### 入口二 · Worker 主动找工作
 
-打开 [worker.py](../src/agent_core/workflow/worker.py)，在 `task = tasks.create(...)` 处打断点。记录新卡编号，然后从 `run_once` 步入 `_claim_one`。`next_step` 返回待领取的原始步骤，`claim` 返回租约，`get` 读到已经提交的最新状态。具体操作见[六个断点](workflow-worker.md#debug)。
+打开 [worker.py](../src/agent_core/workflow/worker.py)，在 `runner.run_once("worker-01")` 打断点。步入 `_claim_one`，比较 `next_step` 返回的步骤、`claim` 返回的租约和 `get` 重读的快照。三者对应同一个 `run_id`，这个编号由队列顺序决定。具体操作见[六个断点](workflow-worker.md#debug)。
 
 下面是**完成练习后的常驻调用树**。调试入口目前直接调用第三行的 `run_once`。以后再加外层 `run_forever`，让它决定何时再试。常驻进程会使用与 API 相同的数据库文件，各自打开连接。
 

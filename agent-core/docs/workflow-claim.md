@@ -2,7 +2,7 @@
 
 [从一张卡读懂两个入口](workflow-walkthrough.md) · [第二天状态图](python-agent/02-workflow.md#task05) · [领取入口](python-agent/02-workflow.md#task06) · [完整 Worker 流程](workflow-worker.md) · [并发测试清单](#claim-tests)
 
-**从 [worker.main 的第 3 个断点](workflow-worker.md#debug) 进入 `next_step`。** 入口使用真实 SQLite，每次新建一张卡，只领取本次的 `execute-1`。在 `claim` 中跟进 `state.transition`，再检查持久化的任务版本、步骤代次和事件。双连接实验请使用 [ClaimTests](../tests/workflow/test_workflow_lease.py)，两次运行 `main` 会创建两张不同的卡。
+**从 [worker.main 的第 3 个断点](workflow-worker.md#debug) 进入 `next_step`。** 默认从 SQLite 队列中选择最早符合条件的步骤。可用 `--add` 提前登记一张测试卡，领取规则保持不变。在 `claim` 中跟进首次领取的 `state.transition`，再检查任务版本、步骤代次和事件。双连接竞争请使用 [ClaimTests](../tests/workflow/test_workflow_lease.py)。
 
 本文描述 [SQLiteWorkerStore](../src/agent_core/workflow/sqlite_worker.py) 要实现和验证的行为。若不确定 `next_step` 在整个调度流程中的位置，先看[任务与步骤的区别](workflow-walkthrough.md#state-and-step)和[查询检查表](workflow-walkthrough.md#next-step)。对照下面四处已有代码，可以直接找到每一步的输入和输出。
 

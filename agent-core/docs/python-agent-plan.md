@@ -2,7 +2,7 @@
 
 [项目首页](../readme.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**今天从 [worker.py 的 main](../src/agent_core/workflow/worker.py) 开始。** 按 [PyCharm 六个断点](workflow-worker.md#debug) 跟踪一次真实 SQLite 任务的登记、查询、领取、状态迁移和快照核验。每次运行都会新建一张卡，可指定独立练习库。
+**今天从 [worker.py 的 main](../src/agent_core/workflow/worker.py) 开始。** 按 [PyCharm 六个断点](workflow-worker.md#debug) 跟踪一次真实 SQLite 任务的登记、查询、领取、状态迁移和快照核验。已有任务时直接调度。需要数据时用 `--add`，可指定独立练习库。
 
 <a id="worker-path"></a>
 
@@ -12,10 +12,10 @@
 
 | 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
 | --- | --- | --- |
-| 1 | [main](workflow-worker.md#debug) | 新建一张任务卡，调用一次 `run_once("worker-01", claim_only=True)` |
+| 1 | [main](workflow-worker.md#debug) | 用 `--add` 可以先加一张卡。随后统一调用 `run_once("worker-01")` |
 | 2 | `DefaultWorkflowRunner.run_once` | `work is None` 时返回 `False`，不会执行或提交 |
 | 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
-| 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | `main` 限定新卡编号。独立测试还会检查整个队列的排序、同任务互斥和租约到期 |
+| 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | `_process → _execute → _build_prompt` | 只让已核验的执行步骤进入模型分支，能在断点看到本轮提问 |
 | 7 | [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) → [engine.run](../src/agent_core/engine.py) | 在测试中换上引擎适配器和离线模型，核对 `session_id`、`turn_id` 和候选证据 |

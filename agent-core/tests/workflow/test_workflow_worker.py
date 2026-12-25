@@ -1,4 +1,4 @@
-"""单步调度的提前返回，以及从 main 提交任务到状态机、SQLite 和时间线的完整领取。"""
+"""准备测试数据与实际领取分离，验证 Worker 在同一条调度链上处理整个队列。"""
 
 import os
 import subprocess
@@ -13,7 +13,7 @@ from agent_core.workflow.entities import StepStatus, WorkflowStep
 from agent_core.workflow.runner import AgentExecutor
 from agent_core.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_core.workflow.state import WorkflowEvent, WorkflowState
-from agent_core.workflow.store import WorkerStore
+from agent_core.workflow.store import StepResult, WorkerStore
 from agent_core.workflow.worker import DefaultWorkflowRunner, LeasePolicy, main
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
@@ -50,12 +50,13 @@ class WorkerTests(unittest.TestCase):
 
 class WorkerEntryTests(unittest.TestCase):
     def setUp(self):
-        # 交给 main 的是真实 SQLite 库。先放一张更早的卡，验证入口不会抢走别人的任务。
+        # 先放一张更早的卡。即使入口再添加数据，最早入队且可执行的步骤仍应排在前面。
         self.path = Path(self.enterContext(TemporaryDirectory())) / "练习 #1.sqlite3"
         prepare_database(self.path)
         self.store = SQLiteWorkerStore(self.path)
         self.old = submit_task(self.store, "earlier", now=1)
         self.before = self.store.get(self.old)
+        self.executor = create_autospec(AgentExecutor, instance=True, spec_set=True)
 
     def run_python(self, *args: str) -> str:
         root = Path(__file__).resolve().parents[2]
@@ -65,37 +66,63 @@ class WorkerEntryTests(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         ).stdout
 
-    def test_script_creates_and_claims_only_its_new_task(self):
-        output = self.run_python("src/agent_core/workflow/worker.py", "--database", str(self.path))
-        self.assertEqual(output.count("next_step 查询候选"), 1)
-        self.assertIn("SUBMITTED → CLAIMED", output)
-        self.assertEqual(self.store.get(self.old), self.before)
+    def test_add_enqueues_without_overriding_the_oldest_candidate(self):
+        # 创建、查询、领取、状态机和 get 全部使用真实 SQLite。
+        # 只替换后续尚待手写的两个方法，确保 run_once 确实走到处理和提交。
+        result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="没有产出候选")
+        with patch.object(DefaultWorkflowRunner, "_process", return_value=result) as process, \
+                patch.object(SQLiteWorkerStore, "finish", return_value=True) as finish:
+            main(["--database", str(self.path), "--add"])
+        process.assert_called_once()
+        work, = process.call_args.args
+        self.assertEqual(work.ticket.run_id, self.old)
+        finish.assert_called_once()
+        self.assertIs(finish.call_args.args[0], work.ticket)
+        self.assertIs(finish.call_args.kwargs["result"], result)
+
+        # 新卡留在队列中。它只有创建事件，不能把它的编号当作本轮领取结果。
         runs = self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0)
         self.assertEqual(len(runs), 1)
-        snapshot = self.store.get(runs[0].run_id)
+        self.assertIs(runs[0].status, WorkflowState.PENDING)
+        self.assertEqual(self.store.get(runs[0].run_id).last_seq, 1)
+        snapshot = self.store.get(self.old)
         self.assertIs(snapshot.run.status, WorkflowState.EXECUTING)
         self.assertEqual(snapshot.run.version, 2)
         step, = snapshot.steps
         self.assertIs(step.status, StepStatus.RUNNING)
         self.assertEqual((step.owner, step.epoch, step.turn_id), ("worker-01", 1, None))
+        self.assertEqual(step.lease_until - step.updated_at, LeasePolicy().ttl_ms)
 
-    def test_default_entry_really_calls_transition(self):
-        # 只替换配置路径。wraps 记录实参，同时执行真正的状态机，验证首次领取只触发一次。
+    def test_default_entry_consumes_the_queue_without_creating_a_task(self):
+        # 不加 --add 时，主入口只消费已有队列。wraps 会调用真实状态机。
         with patch("agent_core.workflow.worker.get_settings") as settings, \
-                patch.object(state, "transition", wraps=state.transition) as transition:
+                patch.object(state, "transition", wraps=state.transition) as transition, \
+                patch.object(DefaultWorkflowRunner, "_process", return_value=StepResult(event=None)), \
+                patch.object(SQLiteWorkerStore, "finish", return_value=True):
             settings.return_value.session.storage = "sqlite"
             settings.return_value.session.database = self.path
             main([])
         transition.assert_called_once_with(WorkflowState.PENDING, WorkflowEvent.CLAIMED, retries_left=1)
-        self.assertEqual(self.store.get(self.old), self.before)
+        self.assertIs(self.store.get(self.old).run.status, WorkflowState.EXECUTING)
+        self.assertEqual(self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0), ())
 
-    def test_module_creates_a_new_task_on_each_start(self):
-        for _ in range(2):
-            self.run_python("-m", "agent_core.workflow.worker", "--database", str(self.path))
-        runs = self.store.list_runs(submitted_by="local", status=WorkflowState.EXECUTING,
-                                    q=None, limit=10, offset=0)
-        self.assertEqual(len(runs), 2)
-        self.assertEqual(self.store.get(self.old), self.before)
+    def test_empty_queue_stays_empty_on_script_and_module_start(self):
+        empty = self.path.with_name("empty.sqlite3")
+        prepare_database(empty)
+        for args in (("src/agent_core/workflow/worker.py",), ("-m", "agent_core.workflow.worker")):
+            with self.subTest(args=args):
+                output = self.run_python(*args, "--database", str(empty))
+                self.assertIn("没有候选", output)
+                self.assertNotIn("创建成功", output)
+        self.assertIsNone(SQLiteWorkerStore(empty).next_step(now=1000))
+
+    def test_claim_success_alone_does_not_mean_finish_succeeded(self):
+        runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
+        with patch.object(DefaultWorkflowRunner, "_process", return_value=StepResult(event=None)), \
+                patch.object(self.store, "finish", return_value=False) as finish:
+            self.assertIs(runner.run_once("A"), False)
+        finish.assert_called_once()
+        self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
 
     def test_import_does_not_start_worker(self):
         self.assertEqual(self.run_python("-c", "import agent_core.workflow.worker"), "")
@@ -108,12 +135,12 @@ class WorkerEntryTests(unittest.TestCase):
 
     def test_expired_snapshot_is_not_dispatched(self):
         # 第三个时间点正好为领取截止时间。模拟断点停留太久，虽有票据也不能继续。
-        runner = DefaultWorkflowRunner(store=self.store, executor=None,
+        runner = DefaultWorkflowRunner(store=self.store, executor=self.executor,
                                        now_ms=Mock(side_effect=[10, 20, 30_020]))
-        self.assertIs(runner.run_once("A", claim_only=True), False)
+        self.assertIs(runner.run_once("A"), False)
 
     def test_claim_returns_the_committed_snapshot(self):
-        runner = DefaultWorkflowRunner(store=self.store, executor=None, now_ms=lambda: 100)
+        runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         work = runner._claim_one("A")
         self.assertEqual(work.snapshot, self.store.get(self.old))
         self.assertIs(work.step.status, StepStatus.RUNNING)

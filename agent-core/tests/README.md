@@ -27,7 +27,7 @@ uv run --locked python -m unittest discover -s tests -t . -v
 | 被测类或函数 | 测试文件 | 关注点 |
 | --- | --- | --- |
 | [transition / WorkflowState](../src/agent_core/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
-| [worker.main / DefaultWorkflowRunner](../src/agent_core/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、真实提交和领取、新旧任务隔离 |
+| [worker.main / DefaultWorkflowRunner](../src/agent_core/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
 | [SQLiteWorkerStore](../src/agent_core/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
 | [工作流表](../sql/schema.sql) | [workflow/test_workflow_schema.py](workflow/test_workflow_schema.py) | 任务与会话的数据库约束 |
 | [FastAPI 路由和请求模型](../src/agent_core/api/main.py) | [api/test_task_api.py](api/test_task_api.py) | 接口参数和响应协议 |

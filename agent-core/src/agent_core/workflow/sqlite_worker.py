@@ -29,12 +29,11 @@ class SQLiteWorkerStore(SQLiteTaskStore):
     supported_kinds: tuple[StepKind, ...]
 
     def __init__(self, path: Path, *,
-                 supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,),
-                 only_run_id: int | None = None) -> None:
+                 supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,)) -> None:
         """初始化父类的数据库路径，保存本进程能处理的步骤类型。
 
         path 使用统一配置中的 session.database。这里不建表、不启动线程。
-        默认扫描整个队列。main 指定 only_run_id，让单次调试只处理刚创建的任务。
+        从整个队列中按步骤入队时间选择可执行的工作。
         """
         # 调用父类构造方法，初始化 self.path
         super().__init__(path)
@@ -42,7 +41,6 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         if not supported_kinds or any(kind is not StepKind.EXECUTE for kind in supported_kinds):
             raise ValueError("当前 Worker 只支持 StepKind.EXECUTE，支持列表不能为空")
         self.supported_kinds = supported_kinds
-        self.only_run_id = only_run_id
 
     def next_step(self, *, now: int) -> WorkflowStep | None:
         """只读查找一个候选。没有可做的工作时返回 None，不在这里等待或休眠。
@@ -62,12 +60,10 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         # 每个问号绑定一个值。只拼接占位符和固定 SQL 片段，业务数据单独传入。
         placeholders = ", ".join("?" for _ in self.supported_kinds)
         params: list[object] = [*self.supported_kinds, now]
-        scope = ""
-        if self.only_run_id is not None:
-            scope += " AND s.run_id = ?"
-            params.append(self.only_run_id)
+        # next_step 不限定任务。只有 claim 复查已选中的步骤时才传入复合主键。
+        target_filter = ""
         if target is not None:
-            scope += " AND s.run_id = ? AND s.step_id = ?"
+            target_filter = "AND s.run_id = ? AND s.step_id = ?"
             params.extend(target)
 
         # 两张表都有 kind 和 status。s.kind 是要做的工作，r.status 是整张卡的阶段。
@@ -89,7 +85,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                     AND other.step_id <> s.step_id
                     AND other.status = 'RUNNING'
               )
-              {scope}
+              {target_filter}
             ORDER BY s.created_at ASC, s.run_id ASC, s.step_id ASC
             LIMIT 1
         """, params).fetchone()

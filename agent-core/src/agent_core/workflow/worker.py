@@ -1,15 +1,15 @@
 """在 PyCharm 直接 Debug 本文件，或运行 python -m agent_core.workflow.worker。
 
-每次启动会在配置的 SQLite 看板库中创建一张新卡，只领取它的第一个步骤。
+按正常顺序从 SQLite 队列领取一步。需要测试数据时，启动参数 --add 会先登记一张卡。
 沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
-导入模块不会写入数据库。调试停在领取成功，后续执行和提交见 docs/workflow-worker.md。
+导入模块不会写入数据库。后续执行和提交仍为手写练习，见 docs/workflow-worker.md。
 """
 
 import argparse
 import logging
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from time import time_ns
@@ -17,7 +17,9 @@ from uuid import uuid4
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_core.config import get_settings
+from agent_core.tools.bootstrap import create_default_registry
 from agent_core.workflow.entities import StepStatus, TaskSpec, WorkflowStep
+from agent_core.workflow.executor import EngineAgentExecutor
 from agent_core.workflow.runner import AgentExecutor, Verifier, WorkflowRunner
 from agent_core.workflow.sqlite_tasks import SQLiteTaskStore
 from agent_core.workflow.sqlite_worker import SQLiteWorkerStore
@@ -94,21 +96,20 @@ class DefaultWorkflowRunner:
     """
 
     store: WorkerStore
-    executor: AgentExecutor | None  # 只调试领取时，显式传 None，避免装配模型。
+    executor: AgentExecutor
     now_ms: ClockMs
     verifier: Verifier | None = None
     policy: LeasePolicy = LeasePolicy()
 
-    def run_once(self, worker: str, *, claim_only: bool = False) -> bool:
+    def run_once(self, worker: str) -> bool:
         """一次最多处理一个步骤。无候选或竞争失败立即返回 False，不在这里 sleep。
 
-        main 显式传 claim_only=True 时，只报告领取提交且新快照核验成功与否。
-        默认的完整调度仍以 finish 成功提交结果为 True，包括成功记录受阻的情况。
+        只有 finish 成功提交结果才返回 True，包括成功记录受阻的情况。
         失租或重复提交返回 False。数据库不可用等异常交给外层退避处理。
         下一次调度才能领取新步骤，禁止在本方法中递归调用自己。
         """
         # 常驻调度时缺少执行器应该在领取前暴露，避免占着任务却无法处理。
-        if not claim_only and self.executor is None:
+        if self.executor is None:
             raise ValueError("执行任务需要提供 AgentExecutor")
 
         # 断点 2。main 传来的 worker 是进程标识。按“步入”进入 _claim_one，
@@ -119,14 +120,10 @@ class DefaultWorkflowRunner:
         if work is None:
             return False
 
-        if claim_only:
-            # 领取成功时任务仍在 EXECUTING。此处没有运行模型，也不伪造完成结果。
-            logger.info("领取成功 | run_id=%s，任务=%s，版本=%s，步骤=%s，状态=%s，owner=%s，epoch=%s",
-                        work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
-                        work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
-            return True
-
-        # 后续练习。只有核验过的 ClaimedStep 才能交给 _process。
+        # 使用实际领到的步骤。它可能来自更早的提交，也可能是一条过期后重新领取的步骤。
+        logger.info("领取成功 | run_id=%s，任务=%s，版本=%s，步骤=%s，状态=%s，owner=%s，epoch=%s",
+                    work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
+                    work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
         # 模型、工具和验收都在领取事务之外运行，耗时步骤还要接入心跳。
         result = self._process(work)
 
@@ -247,24 +244,12 @@ class PollingWorker:
         raise NotImplementedError("最后练习：可停止的数据库轮询")
 
 
-def main(argv: list[str] | None = None) -> None:
-    """创建并领取一张新卡。默认使用看板数据库，可指定已离线建表的独立练习库。"""
-    parser = argparse.ArgumentParser(description="在 SQLite 中创建一个任务并真实领取它的第一个步骤")
-    parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
-    args = parser.parse_args(argv)
-    database = args.database
-    if database is None:
-        session = get_settings().session
-        if session.storage != "sqlite":
-            parser.error("请配置 SQLite 会话或通过 --database 指定练习库")
-        database = session.database
+def now_ms() -> int:
+    return time_ns() // 1_000_000
 
-    def now_ms() -> int:
-        return time_ns() // 1_000_000
 
-    # 断点 1。复用看板的真实登记事务，一次写入会话、任务、execute-1 和 SUBMITTED。
-    # request_id 每次不同，重复点击 Debug 会新增任务。local 与本机看板的提交人一致。
-    tasks = SQLiteTaskStore(database)
+def add_task(tasks: SQLiteTaskStore) -> None:
+    """只准备一条测试数据，和看板一样使用 create 入队。任务编号不传给 Worker。"""
     task = tasks.create(
         TaskSpec(title="【领取调试】修复磁盘告警边界", criteria="剩余空间恰好为 20 GiB 时不告警",
                  kind="缺陷修复", priority="中", agent="Code Agent",
@@ -273,19 +258,33 @@ def main(argv: list[str] | None = None) -> None:
     )
     logger.info("创建成功 | run_id=%s，任务=%s，版本=%s", task.run_id, task.status, task.version)
 
-    # 限定本次新建的 run_id，已有队列里更早的卡片不受影响。
-    # 单步调试可能长时间停在断点，给本次领取 5 分钟，普通 Worker 默认仍是 30 秒。
-    runner = DefaultWorkflowRunner(
-        store=SQLiteWorkerStore(database, only_run_id=task.run_id),
-        executor=None, now_ms=now_ms, policy=LeasePolicy(ttl_ms=300_000),
-    )
-    if not runner.run_once("worker-01", claim_only=True):
-        logger.info("本轮未取得有效租约，停止调试")
-        return
 
-    # 从新的连接读出真正提交的事件，验证状态变化没有只停留在 Python 对象里。
-    events = tasks.events(task.run_id, after_seq=0, limit=10)
-    logger.info("时间线 | %s", " → ".join(event.event_type for event in events))
+def main(argv: list[str] | None = None) -> None:
+    """运行一次正常调度。可选的 --add 只负责在调度前准备数据。"""
+    parser = argparse.ArgumentParser(description="从 SQLite 队列中调度一个步骤")
+    parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
+    parser.add_argument("--add", action="store_true", help="调度前额外提交一个测试任务")
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    if args.database is not None:
+        # 仓储和执行器必须使用同一份会话数据，不改动缓存中的项目配置。
+        session = replace(settings.session, storage="sqlite", database=args.database)
+        settings = replace(settings, session=session)
+    if settings.session.storage != "sqlite":
+        parser.error("请配置 SQLite 会话或通过 --database 指定练习库")
+
+    store = SQLiteWorkerStore(settings.session.database)
+    if args.add:
+        add_task(store)
+
+    # 断点 1。无论任务来自前端还是 add_task，都由 next_step 选择队首。
+    runner = DefaultWorkflowRunner(
+        store=store,
+        executor=EngineAgentExecutor(settings=settings, registry=create_default_registry()),
+        now_ms=now_ms,
+    )
+    runner.run_once("worker-01")
 
 
 if __name__ == "__main__":

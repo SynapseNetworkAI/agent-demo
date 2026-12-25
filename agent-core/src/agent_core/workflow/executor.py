@@ -32,13 +32,16 @@ class EngineAgentExecutor:
     """
 
     settings: Settings
-    model: Model
     registry: ToolRegistry
+    # 允许外部注入模型。未注入时在 execute 真正需要调用引擎时再按配置创建，
+    # 这样仅查询队列、领取和核对租约不会加载分词器或要求提供模型密钥。
+    model: Model | None = None
     candidates: CandidateReader | None = None
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
         """输入领取后的任务与执行步骤，输出回答、真实轮次编号和可选候选。
 
+        若 self.model 为空，调用 create_model(self.registry, self.settings.model)。
         参考 engine.run_from_config 的装配顺序，复用 run.session_id 打开主会话，
         再进入 ContextManager.open。调用 engine.run 前记录 session.message_count。
         引擎负责多轮模型决策与工具调用。它的返回值是 str，不能直接当作 AgentResult。
