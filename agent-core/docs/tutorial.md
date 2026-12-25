@@ -12,6 +12,8 @@ run("2 + 3 等于多少？", DemoModel(), {"add": add}, max_steps=2)
 
 ## 0. 建立基线
 
+> 本教程沿用初版练习工程的 `demo.py`、`test_demo.py` 和测试数量。当前分支的引擎用例见 [test_engine.py](../tests/engine/test_engine.py)，从 `agent-core/` 运行 `uv run --locked python -m unittest tests.engine.test_engine -v` 即可验证。按本教程从头练习时请用独立副本，将新用例写到 `tests/engine/test_engine_basics.py`。其他模块见[测试索引](../tests/README.md)。
+
 在同一个终端执行以下命令。后文所有路径相对于 agent-core，Python 代码块写入标题指定的文件。每次保存后重跑同一条测试命令。
 
 ```sh
@@ -22,7 +24,7 @@ python3 -m agent_core.demo
 python3 -m unittest discover -s tests -v
 ```
 
-需要 Python 3.11 或更新版本。你应该看到一个名为 add 的 Call，以及 3 项通过、1 项跳过。打开 [test_demo.py](../tests/test_demo.py)，找到 test_run。现在先保留跳过标记。其余三个测试分别检查决策、工具结果和错误参数，还没有执行引擎。
+需要 Python 3.11 或更新版本。你应该看到一个名为 add 的 Call，以及 3 项通过、1 项跳过。打开 `test_demo.py`，找到 test_run。现在先保留跳过标记。其余三个测试分别检查决策、工具结果和错误参数，还没有执行引擎。
 
 **练习方法**　每一步先写测试，观察失败原因，再写实现。第 1 步开始新测试文件，后续测试代码一律追加到文件末尾，顶层定义从第 1 列开始。第 2 步重写引擎文件，第 3、4 步添加函数，第 5 步只替换 run。最后附有排错表。
 
@@ -38,7 +40,7 @@ python3 -m unittest discover -s tests -v
 
 Model 是 Protocol。任何提供相应 decide 方法的对象都能参与协作，无需继承。类型提示不会在运行时验证模型输出，后面还会手动检查。
 
-### 新建 tests/test_engine.py
+### 新建 tests/engine/test_engine_basics.py
 
 写一个能按指定顺序回答的模型。它同时记录每次看到的历史，便于检查循环内部行为。
 
@@ -79,7 +81,7 @@ class ContractTests(unittest.TestCase):
 
 先处理最短路径，用户输入 → 模型 → 最终答案。把输入检查放在模型调用前，避免无效请求占用预算。Python 中 bool 是 int 的子类，所以这里用精确类型检查排除 True。
 
-### 追加到 tests/test_engine.py
+### 追加到 tests/engine/test_engine_basics.py
 
 ```python
 class DirectTests(unittest.TestCase):
@@ -146,7 +148,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *,
 
 沿着一条数据走一遍。模型给出字符串 `'{"a":2,"b":3}'`，json.loads 把它变成字典，双星号展开后相当于调用 `add(a=2, b=3)`。数组也是合法 JSON，却不能用作关键字参数。工具名只能从调用方提供的映射中查找。
 
-### 追加到 tests/test_engine.py
+### 追加到 tests/engine/test_engine_basics.py
 
 ```python
 class DispatchTests(unittest.TestCase):
@@ -201,9 +203,9 @@ def dispatch(call: Call, tools: Mapping[str, Tool]) -> str:
 
 ## 4. 让工具自己验证业务参数
 
-引擎知道参数必须是对象，只有加法工具知道必须提供两个整数。[demo.py](../src/agent_core/demo.py) 中的 add 可能因缺字段抛出 KeyError，也会忽略多余字段。为它加一层适配器，显式区分输入错误和程序故障。
+引擎知道参数必须是对象，只有加法工具知道必须提供两个整数。初版 `demo.py` 中的 add 可能因缺字段抛出 KeyError，也会忽略多余字段。为它加一层适配器，显式区分输入错误和程序故障。
 
-### 追加到 tests/test_engine.py
+### 追加到 tests/engine/test_engine_basics.py
 
 ```python
 class ArgumentTests(unittest.TestCase):
@@ -223,7 +225,7 @@ class ArgumentTests(unittest.TestCase):
             engine.dispatch(call, {"add": Mock(return_value=5)})
 ```
 
-### 继续追加到 tests/test_engine.py
+### 继续追加到 tests/engine/test_engine_basics.py
 
 这个适配器属于示例调用方。练习时先放在测试文件里，实际应用可移到单独的 tools.py。保留原始 demo.py，便于比较两者行为。
 
@@ -241,7 +243,7 @@ def checked_add(**args: object) -> str:
 
 最容易漏掉的是 assistant 的调用记录。只写回数字 5，下一轮就缺少了「哪个工具、哪次调用得到了这个数字」的信息。先用测试固定第二轮应该看到的完整历史。
 
-### 追加到 tests/test_engine.py
+### 追加到 tests/engine/test_engine_basics.py
 
 ```python
 class LoopTests(unittest.TestCase):
@@ -310,7 +312,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *,
     raise StepLimitExceeded("决策次数耗尽")
 ```
 
-**验证**　先确认 11 项通过、1 项跳过。现在删除 [tests/test_demo.py](../tests/test_demo.py) 中 test_run 上方整行 `@unittest.skip(...)`，重跑应为 12 项全部通过。原示例用的是原始 add，固定参数合法。需要校验任意输入时注册 checked_add。
+**验证**　先确认 11 项通过、1 项跳过。现在删除 `test_demo.py` 中 test_run 上方整行 `@unittest.skip(...)`，重跑应为 12 项全部通过。原示例用的是原始 add，固定参数合法。需要校验任意输入时注册 checked_add。
 
 **在纸上模拟一次**　把断点放在 decide 前面，分别记录 step、len(history)、seen_ids。也可以临时插入 `print(step, len(history), seen_ids)`。
 
@@ -326,7 +328,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *,
 
 成功路径只能证明能算出 5。下面用调用计数检查是否在正确时间停止，用历史快照检查模型能否读到错误并修正。
 
-### 追加到 tests/test_engine.py
+### 追加到 tests/engine/test_engine_basics.py
 
 ```python
 class BoundaryTests(unittest.TestCase):
@@ -376,7 +378,7 @@ class BoundaryTests(unittest.TestCase):
 **验证**　17 项全部通过。尝试把第 5 步的预算检查移到 dispatch 后，再单独运行下面的命令。即使最终抛出相同异常，assert_not_called 也会发现多执行了一次工具。实验后恢复原来的顺序。
 
 ```sh
-python3 -m unittest discover -s tests -p test_engine.py -k last_step -v
+python3 -m unittest discover -s tests/engine -t . -p test_engine_basics.py -k last_step -v
 ```
 
 ## 7. 脱离测试运行一次
@@ -400,7 +402,7 @@ PY
 | 现象 | 先检查哪里 |
 | --- | --- |
 | ModuleNotFoundError | 确认当前目录有 src，重新执行第 0 步的 export |
-| 只跑了原来的 4 项 | 检查新文件路径 tests/test_engine.py 和方法名 test_ 前缀 |
+| 只跑了原来的 4 项 | 检查新文件路径 tests/engine/test_engine_basics.py 和方法名 test_ 前缀 |
 | 找不到 dispatch | 第 5 步替换 run 时可能误删了下面的函数 |
 | StopIteration | 比较 model.seen 和脚本长度，检查 Answer 分支是否 return |
 | 历史长度为 2 | 检查是否同时写入 assistant 和 tool |

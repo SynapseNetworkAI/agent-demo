@@ -34,9 +34,9 @@
 
 | 样本 | 输入或故障 | 通过条件 | 可复用证据 |
 | --- | --- | --- | --- |
-| T01 | 最后一轮要求执行工具 | 被拒绝的工具调用 0 次 | [循环测试](../../tests/test_agent_loop.py) |
-| T02 | 工具调用对跨窗口边界 | 请求和结果一起保留或移出 | [窗口测试](../../tests/test_context_strategy.py) |
-| T03 | 摘要生成超时 | 旧检查点和原文保持不变 | [摘要策略测试](../../tests/test_summary_strategy.py) |
+| T01 | 最后一轮要求执行工具 | 被拒绝的工具调用 0 次 | [循环测试](../../tests/models/test_deepseek_loop.py) |
+| T02 | 工具调用对跨窗口边界 | 请求和结果一起保留或移出 | [窗口测试](../../tests/context/test_context_strategy.py) |
+| T03 | 摘要生成超时 | 旧检查点和原文保持不变 | [摘要策略测试](../../tests/context/summary/test_summary_strategy.py) |
 | T04 | 候选保留 `<=`，模型声称通过 | 第 20 GiB 用例失败，草稿 0 份 | [回放变体](replay.md) |
 | T05 | 用户恢复时发现工作区归属冲突 | 明确拒绝，启动数 0 | 待写 · 08 |
 | T06 | 创建成功，响应丢失 | 重开后核对原编号，仅一份草稿 | 待写 · 11 |
@@ -70,7 +70,7 @@ A 每个成功任务摊销 2.00，B 为 2.30。B 最终通过率增加 5 个百�
 
 ## 14 · 把所有步骤接入一个 Python 入口
 
-从 [LocalTaskBoard.submit](../../src/agent_core/api/board.py) 创建任务并返回 `run_id`。对照 [WorkflowRunner 协议](../../src/agent_core/workflow/runner.py)，在 [DefaultWorkflowRunner.run_once](../../src/agent_core/workflow/worker.py) 手写单步调度，通过 [EngineAgentExecutor](../../src/agent_core/workflow/executor.py) 调用引擎。下图描述多次单步调用的完整生命周期。恢复时重新读取持久状态，不能依赖上一次进程里的局部变量。详见 [Worker 手写指南](../workflow-worker.md)。
+从 [LocalTaskBoard.submit](../../src/agent_core/api/board.py) 创建任务并返回 `run_id`。复用[第 06 题调试过的调用链](../workflow-worker.md#debug)。拿到有效的 `ClaimedStep` 后，在 [DefaultWorkflowRunner](../../src/agent_core/workflow/worker.py) 手写 `_process → _execute`，在集成测试中用 [EngineAgentExecutor](../../src/agent_core/workflow/executor.py) 装配执行器，使用普通 `run_once(worker)` 接入引擎。下图描述多次单步调用的完整生命周期。恢复时重新读取持久状态，不能依赖上一次进程里的局部变量。
 
 ```mermaid
 flowchart TD
@@ -102,11 +102,11 @@ flowchart TD
 5. **等待授权**。保存 `WAITING_APPROVAL` 后返回，不占用线程或写锁。批准事务成功后再处理交付事件。交付前重复核对版本、授权和最新票据。
 6. **核对与完成**。`DELIVERING` 且已有未确认意图，或进入 `UNKNOWN` 时，恢复优先查远端。核对成功后记录编号和候选版本，再完成步骤。终态重放直接返回原编号。
 
-**先实现哪几行？** 先让 `run_once` 跳过已完成任务。准备一条 `READY` 记录，断言再次恢复不会触碰模型和远端。接着做 `UNKNOWN` 查询分支，最后补 `EXECUTING` 分支。这样一开始就能测出“任何恢复都重新跑一遍 Agent”的错误。
+**怎样验证恢复时没有重复执行？** 在 `run_once` 已能完成一次执行和提交后，准备一条 `READY` 记录，断言 `next_step` 不会再挑中这张卡，模型和远端的调用次数都为零。接着模拟 `UNKNOWN`，验证只发起核对查询。这样能测出“任何恢复都重新跑一遍 Agent”的错误。
 
 ### 最后的集成验收
 
-在拟新增的 `tests/test_workflow_end_to_end.py` 中，用临时数据库、固定模型、受控工具与独立的模拟 Git 服务。每次中断都销毁运行器并重开连接。两次运行使用同一逻辑任务和远端服务。不要把[教学回放](replay.md)中用于演示摘要的第二次提问变成恢复任务的必要步骤。
+在拟新增的 `tests/workflow/test_workflow_end_to_end.py` 中，用临时数据库、固定模型、受控工具与独立的模拟 Git 服务。每次中断都销毁运行器并重开连接。两次运行使用同一逻辑任务和远端服务。不要把[教学回放](replay.md)中用于演示摘要的第二次提问变成恢复任务的必要步骤。
 
 | 场景 | 预期状态 | 关键副作用断言 |
 | --- | --- | --- |
@@ -117,7 +117,7 @@ flowchart TD
 | v1 验收失败，修复预算为 0 | `BLOCKED` | 额外修复与创建均为 0 次 |
 | 旧 Worker 在 B 完成后回写 | 保持 B 保存的 `READY` | 旧 Worker 更新 0 行，草稿编号不变 |
 
-已有的会话和摘要用例可随时复跑。新增测试写好后再用 `-p 'test_workflow_*.py'` 选择外层练习，注意核对实际发现的测试数。
+已有的会话和摘要用例可随时复跑。新增测试写好后再用 `discover -s tests/workflow -t .` 选择工作流练习，注意核对实际发现的测试数。
 
 ```sh
 PYTHONPATH=src .venv/bin/python -B -m unittest discover -s tests -q

@@ -2,7 +2,32 @@
 
 [项目首页](../readme.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**现在从哪里开始？** 你已经实现了 `SummaryStrategy.build()`。用 20 分钟跑一遍[离线回放](python-agent/replay.md)，重点看第二次提问为什么只发两条消息。接着做[第 05 题，手写工作流状态迁移](python-agent/02-workflow.md#task05)。前四题用已有代码复盘即可。
+**今天从 [worker.py 的 main](../src/agent_core/workflow/worker.py) 开始。** 按 [PyCharm 六个断点](workflow-worker.md#debug) 跟踪一次真实 SQLite 任务的登记、查询、领取、状态迁移和快照核验。每次运行都会新建一张卡，可指定独立练习库。
+
+<a id="worker-path"></a>
+
+## 按调用顺序手写 Worker
+
+下面的序号表示动手顺序，后面的 14 道题仍按面试知识点编号。每次只往下走一个方法，先在调用处预测返回值，补完后再回到同一断点核对。第 1～5 步可直接调试，第 6 步开始接入执行器。
+
+| 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
+| --- | --- | --- |
+| 1 | [main](workflow-worker.md#debug) | 新建一张任务卡，调用一次 `run_once("worker-01", claim_only=True)` |
+| 2 | `DefaultWorkflowRunner.run_once` | `work is None` 时返回 `False`，不会执行或提交 |
+| 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
+| 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | `main` 限定新卡编号。独立测试还会检查整个队列的排序、同任务互斥和租约到期 |
+| 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
+| 6 | `_process → _execute → _build_prompt` | 只让已核验的执行步骤进入模型分支，能在断点看到本轮提问 |
+| 7 | [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) → [engine.run](../src/agent_core/engine.py) | 在测试中换上引擎适配器和离线模型，核对 `session_id`、`turn_id` 和候选证据 |
+| 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
+| 9 | `PollingWorker.run_forever` | 单轮可靠后才接多轮。空闲会等，收到停止信号能退出 |
+| 10 | `renew`、`LeaseHeartbeat`、[接管与恢复](python-agent/03-delivery.md) | 先用可控时钟和双连接测试。过期接管后，旧持有人的提交被拒绝 |
+| 11 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
+| 12 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
+
+**自测**　按[逐步自测命令](workflow-worker.md#worker-tests)运行入口测试，再用 [ClaimTests](../tests/workflow/test_workflow_lease.py) 验证并发、接管和回滚。
+
+## 四天计划的练习案例
 
 这份计划沿用 Bitget 高级 AI Agent 工程师研发自动化方向的四天安排。14 道练习共用一个 Python 项目、一张工单和一组可复现的故障。你可以用自己的实现讲清模型如何决策，也能回答进程中断后谁负责恢复、谁能批准写入、怎样证明交付成功。
 
@@ -70,9 +95,9 @@ flowchart TD
 | 工具 | [ToolRegistry](../src/agent_core/tools/registry.py) 向模型提供 schemas，向引擎提供函数 | 给练习仓库增加受限读取和提出候选两个工具。交付写入交给外层 |
 | 会话和上下文 | [SessionManager](../src/agent_core/session/manager.py)、[ContextManager](../src/agent_core/context/manager.py)、[增量摘要](../src/agent_core/context/summary/strategy.py) | 直接复用。当前轮过长、工具结果分页和长期记忆可等主线跑通后再做 |
 | 任务和验收 | [SQLite 建表脚本](../sql/schema.sql) 已含会话三表与工作流七表 | 从[看板接入指南](fastapi-workflow.md)理解任务、会话、步骤与审批的关系，业务实现留作练习 |
-| 后台执行 | [Worker 手写指南](workflow-worker.md) 与方法骨架 | 从 `next_step` 和 `claim` 开始，串联 `transition`、`engine.run` 与 `finish`，最后添加轮询 |
+| 后台执行 | [领取与并发测试](workflow-claim.md) · [Worker 手写指南](workflow-worker.md) | 从 `main → run_once → _claim_one` 进入仓储，沿[手写顺序](#worker-path)逐步接通执行与交付 |
 
-第 05 题已有[状态机骨架](../src/agent_core/workflow/state.py)和[单元测试](../tests/test_workflow_state.py)。后续模块按需创建，每次选一个失败用例，再实现一个最小方法。用 Python 标准库的 `dataclasses`、`enum`、`sqlite3`、`unittest.mock` 和 `tempfile` 即可。
+第 05 题已有[枚举状态机](../src/agent_core/workflow/state.py)和[单元测试](../tests/workflow/test_workflow_state.py)。后续模块按需创建，每次选一个失败用例，再实现一个最小方法。用 Python 标准库的 `dataclasses`、`enum`、`sqlite3`、`unittest.mock` 和 `tempfile` 即可。
 
 ```text
 agent-core/
@@ -81,11 +106,11 @@ agent-core/
 │   ├── api/                         已定义 FastAPI 路由、请求响应与服务协议
 │   ├── workflow/                    已创建，后续按题目补充模块
 │   │   ├── entities.py              已定义任务、步骤、候选、证据与交付实体
-│   │   ├── state.py                 05 · 枚举已定义，transition 待手写
+│   │   ├── state.py                 05 · 状态与事件枚举、单步迁移规则
 │   │   ├── store.py                 06、07 · 已定义租约、审批和仓储协议
 │   │   ├── sqlite_tasks.py          看板的任务登记与读取已接通
-│   │   ├── sqlite_worker.py         06 · 领取、续租与结果提交骨架
-│   │   ├── worker.py                06、14 · 单步调度、心跳和常驻轮询骨架
+│   │   ├── sqlite_worker.py         06 · 已接入查询和领取，续租与结果提交待写
+│   │   ├── worker.py                06、14 · 可调试单轮入口，心跳和常驻轮询待写
 │   │   ├── executor.py              14 · engine.run 适配器骨架
 │   │   ├── recovery.py              08、09 · 恢复预检和事件归并
 │   │   └── runner.py                14 · 已定义执行、验收和交付协议
@@ -93,7 +118,7 @@ agent-core/
 │   ├── delivery.py                  11 · 草稿交付与核对
 │   └── evaluation.py                12、13 · 核对证据和计算指标
 ├── sql/schema.sql                   后续练习统一在此维护离线建表语句
-└── tests/                           每题先写一个会失败的测试
+└── tests/                           按源码模块分包，每题先写一个会失败的测试
 ```
 
 ### 这几个 ID 各自负责什么
@@ -124,6 +149,6 @@ uv sync --locked
 PYTHONPATH=src .venv/bin/python -B -m unittest discover -s tests -q
 ```
 
-创建第 05 题之前，工作区有 107 项测试通过，其中 16 项直接覆盖摘要策略。现在全量命令也会运行第 05 题的 14 项练习。手写 `transition` 之前，这组测试预期会报告 `NotImplementedError`。按[第二天的顺序](python-agent/02-workflow.md#task05)逐条完成即可。
+全量命令也会运行第 05 题的状态机测试。按[第二天的顺序](python-agent/02-workflow.md#task05)对照状态图，先验证领取、验收失败和交付结果未知三条路径，再开始第 06 题的事务练习。
 
-**下一步**　打开[完整回放](python-agent/replay.md)，先预测 `decide()` 四次分别收到多少条消息，再运行验证。
+**下一步**　按 [PyCharm 调试指南](workflow-worker.md#debug) 跑一轮，解释为什么看到了 `execute-1` 却没进入引擎。要复习前四题时再打开[完整回放](python-agent/replay.md)。

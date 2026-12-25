@@ -2,11 +2,13 @@
 
 [仓库首页](../README.md) · [English](#english) · [预算与策略流程图](docs/context-manager.md#budget-flow) · [增量摘要流程图](docs/context-compressor.md#summary-flow)
 
-[Python Agent 四天面试与实战计划](docs/python-agent-plan.md) · [离线回放一张工单从提问到草稿核对的全过程](docs/python-agent/replay.md)
+[按类查找测试](tests/README.md) · [Python Agent 四天面试与实战计划](docs/python-agent-plan.md) · [离线回放一张工单从提问到草稿核对的全过程](docs/python-agent/replay.md)
 
-[从前端提交任务到 engine.run](docs/fastapi-workflow.md) · [FastAPI 路由](src/agent_core/api/main.py) · [任务实体](src/agent_core/workflow/entities.py) · [离线建表](sql/schema.sql)
+[在 PyCharm 单步调试 Worker](docs/workflow-worker.md#debug) · [跟着一张任务卡读懂 Worker 和状态机](docs/workflow-walkthrough.md) · [离线实验，为什么任务仍是 PENDING](docs/workflow-walkthrough.md#offline)
 
-[Worker 如何领取 PENDING 任务](docs/workflow-worker.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
+[看板接口与数据模型](docs/fastapi-workflow.md) · [FastAPI 路由](src/agent_core/api/main.py) · [任务实体](src/agent_core/workflow/entities.py) · [离线建表](sql/schema.sql)
+
+[第 05 题状态流转图](docs/python-agent/02-workflow.md#task05) · [第 06 题并发领取](docs/workflow-claim.md) · [Worker 全流程](docs/workflow-worker.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
 
 [动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
 
@@ -25,7 +27,7 @@
 ```sh
 # 安装锁定版本的依赖，然后离线测试，无需真实密钥
 uv sync --locked
-# 第 05 题的状态机测试在手写 transition 前会抛出 NotImplementedError
+# 全量测试包含第 05 题的枚举状态机，无需启动 Worker
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m agent_core.context.window
 
@@ -120,13 +122,13 @@ with sessions.open("study") as session:
 
 详见[按轮写入、并发冲突、失败恢复和本地性能对比](docs/python-session-manager.md#save-turn)。手工构造的会话快照仍可使用 `store.save(session)`，这个入口会核对历史前缀。
 
-[架构设计](docs/architecture.md) · [手写教程](docs/tutorial.md) · [两轮调用测试](tests/test_agent_loop.py)
+[架构设计](docs/architecture.md) · [手写教程](docs/tutorial.md) · [两轮调用测试](tests/models/test_deepseek_loop.py)
 
 ---
 
 ## English
 
-This package contains a synchronous Python agent loop. Follow [the repository walkthrough](../README.md#english) to replay a tool call, or run the following commands from `agent-core/` with Python 3.11+ and uv.
+This package contains a synchronous Python agent loop. Follow [the repository walkthrough](../README.md#english) to replay a tool call, or browse the [test index](tests/README.md). Run the following commands from `agent-core/` with Python 3.11+ and uv.
 
 ```sh
 uv sync --locked

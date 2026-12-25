@@ -4,8 +4,20 @@ engine.run() 负责一次用户提问，期间模型可以请求多次工具调�
 工作流负责整张工单。例如模型给出 Answer 时，候选修改可能还没有通过测试。
 外层程序先核对候选、报告或审批记录，再把已确认的事实作为事件交给 transition。
 
-这道题只需要手写文件末尾的 transition。领取任务、保存进度和调用外部服务
-属于调用方的职责，后续练习再接入。这里不持有某个任务的当前状态。
+读图时看箭头两端的状态和箭头上的事件。每个箭头代表一次 transition 调用。
+
+    当前状态              已确认的事件             下一状态
+    PENDING          -- CLAIMED ----------> EXECUTING
+    EXECUTING        -- PATCH_READY ------> VERIFYING
+    VERIFYING        -- VERIFIED ---------> WAITING_APPROVAL
+    WAITING_APPROVAL -- APPROVED ---------> DELIVERING
+    DELIVERING       -- REMOTE_CONFIRMED -> READY
+
+例如，工单进入 VERIFYING 后要等待验收结果。验收通过才能走上图的 VERIFIED
+路径，验收失败则由 TEST_FAILED 和剩余修复次数决定是回到 EXECUTING 还是进入 BLOCKED。
+
+transition 只计算下一状态。调用方负责核对事件、保存新状态并安排后续工作。
+一次调用不会自动跑完整张图，也不会启动 Worker 或调用 engine.run()。
 """
 
 from enum import StrEnum
@@ -14,8 +26,12 @@ from enum import StrEnum
 class WorkflowState(StrEnum):
     """任务现在处于哪个阶段。
 
+    WorkflowRun.status 保存这个值。任务可能在 WAITING_APPROVAL 停留很久，
+    直到收到 APPROVED 或 REJECTED。仅知道当前状态无法预测用户会做哪个决定。
+
     StrEnum 是 Python 3.11 提供的字符串枚举。每个成员都有一个固定的字符串值，
-    例如 WorkflowState.PENDING.value 是 "PENDING"。调用方也可以直接传字符串。
+    例如 WorkflowState.PENDING.value 是 "PENDING"。从数据库读取时用
+    WorkflowState(row["status"]) 还原枚举，交给 transition 后始终使用枚举。
     UNKNOWN 有明确的业务含义，不能用它代替拼错或无法识别的状态名。
     """
 
@@ -37,12 +53,14 @@ class WorkflowState(StrEnum):
 class WorkflowEvent(StrEnum):
     """调用方刚刚确认了什么事实。
 
-    事件描述已经发生的事。模型在回答里写出 "APPROVED" 不代表有人批准，
-    调用方必须先核对真实的审批记录和候选版本。这个函数只接收核对后的事件。
+    例如 APPROVED 表示审批人已经同意交付。模型在回答里写出 "APPROVED"
+    并不能证明这一点，调用方要先核对真实的审批记录和候选版本。
+    即使事件本身有效，仍要看当前状态是否允许接收它，防止迟到的审批重启已取消的任务。
     """
 
-    # 执行阶段的事件由工作流执行器产生。
+    # 仅首次从 PENDING 领取任务时提交 CLAIMED。接管过期步骤、领取修复步骤都不重复提交。
     CLAIMED = "CLAIMED"  # 执行者已取得本次任务的执行权。
+    # 执行器检查实际产物后，再报告本轮是否有可验收的候选修改。
     PATCH_READY = "PATCH_READY"  # 已找到可供验收的候选修改。
     EXECUTION_BLOCKED = "EXECUTION_BLOCKED"  # 缺少候选或执行受阻，需要人工处理。
 
@@ -59,25 +77,71 @@ class WorkflowEvent(StrEnum):
     RECONCILIATION_FAILED = "RECONCILIATION_FAILED"
 
 
-def transition(state: str, event: str, *, retries_left: int) -> str:
-    """根据当前状态和一个事件，返回迁移后的状态。每次调用只走状态图中的一条边。
+# 这张表把两个枚举关联起来。字典的键是 (当前状态, 事件) 组成的元组，值是下一状态。
+# 不能简单地把一个事件绑定到一个状态，因为两者是多对多关系。
+#   同一状态可以接收不同事件，例如 WAITING_APPROVAL 可以收到 APPROVED 或 REJECTED。
+#   同一事件可以来自不同状态，例如立即确认交付和超时后核对成功都产生 REMOTE_CONFIRMED。
+# 表中只列结果固定的组合。VERIFYING + TEST_FAILED 还要看修复次数，在函数里单独处理。
+_TRANSITIONS: dict[tuple[WorkflowState, WorkflowEvent], WorkflowState] = {
+    # 首次领取不消耗修复次数，执行完成后必须先验证候选。
+    (WorkflowState.PENDING, WorkflowEvent.CLAIMED): WorkflowState.EXECUTING,
+    (WorkflowState.EXECUTING, WorkflowEvent.PATCH_READY): WorkflowState.VERIFYING,
+    (WorkflowState.EXECUTING, WorkflowEvent.EXECUTION_BLOCKED): WorkflowState.BLOCKED,
+    # 验收通过后还需要人工授权。
+    (WorkflowState.VERIFYING, WorkflowEvent.VERIFIED): WorkflowState.WAITING_APPROVAL,
+    (WorkflowState.WAITING_APPROVAL, WorkflowEvent.APPROVED): WorkflowState.DELIVERING,
+    (WorkflowState.WAITING_APPROVAL, WorkflowEvent.REJECTED): WorkflowState.CANCELLED,
+    # 交付时直接确认草稿就进入 READY。请求超时则进入 UNKNOWN，避免重复创建草稿。
+    (WorkflowState.DELIVERING, WorkflowEvent.WRITE_UNCERTAIN): WorkflowState.UNKNOWN,
+    (WorkflowState.DELIVERING, WorkflowEvent.REMOTE_CONFIRMED): WorkflowState.READY,
+    # UNKNOWN 只允许核对原操作。核对成功可进入 READY，冲突或核对次数耗尽则暂停。
+    (WorkflowState.UNKNOWN, WorkflowEvent.REMOTE_CONFIRMED): WorkflowState.READY,
+    (WorkflowState.UNKNOWN, WorkflowEvent.RECONCILIATION_FAILED): WorkflowState.BLOCKED,
+}
 
-    参数
-        state 是当前状态名，取值见 WorkflowState。
-        event 是一个已确认的事件名，取值见 WorkflowEvent。
-        retries_left 是还可以修复候选的次数，必须按关键字传入。0 表示用完，
-        仍可正常验收或交付。它与模型决策步数、网络重试和远端核对次数相互独立。
 
-    返回
-        一个状态字符串。调用方负责保存它。即使收到同一组参数多次，返回结果
-        也应一致。需要消耗修复次数时，由调用方在提交状态变更的事务中扣减。
+def transition(
+    state: WorkflowState,
+    event: WorkflowEvent,
+    *,
+    retries_left: int,
+) -> WorkflowState:
+    """根据当前状态和已确认的事件，返回下一状态枚举。每次只走一条边。
 
-    异常
-        未知状态、未知事件、负数预算，或当前状态不允许接收该事件时抛出
-        ValueError。合法进入 BLOCKED 和收到非法事件是两种不同的情况。
+    state 是本次处理前的 WorkflowState，event 是触发本次判断的 WorkflowEvent。
+    返回的 WorkflowState 可以作为下次调用的 state，此时还需要一个新事件。
+    下面模拟先领取工单，再由执行器确认候选已经就绪。
 
-    练习
-        从 tests/test_workflow_state.py 的 test_claim 开始。对照第二天的状态图，
-        再考虑修复预算、人工审批和响应丢失。这里不读写数据库、不调用模型或工具。
+    >>> state = WorkflowState.PENDING
+    >>> state = transition(state, WorkflowEvent.CLAIMED, retries_left=0)
+    >>> state is WorkflowState.EXECUTING
+    True
+    >>> state = transition(state, WorkflowEvent.PATCH_READY, retries_left=0)
+    >>> state is WorkflowState.VERIFYING
+    True
+
+    retries_left 是剩余修复次数。用完后仍可首次领取、验收、审批和交付。
+    本函数只做判断。由调用方在保存修复决定的同一事务中扣减次数。
+    传入非枚举值、无效预算或当前状态不允许的事件时抛出 ValueError。
     """
-    raise NotImplementedError("第 05 题：请手写 transition()，先运行 test_claim")
+    # 1. 校验输入。StrEnum 成员与同值字符串相等，显式检查可防止字符串命中迁移表。
+    if not isinstance(state, WorkflowState):
+        raise ValueError(f"state 必须是 WorkflowState 枚举，收到 {state!r}")
+    if not isinstance(event, WorkflowEvent):
+        raise ValueError(f"event 必须是 WorkflowEvent 枚举，收到 {event!r}")
+    if type(retries_left) is not int or retries_left < 0:
+        raise ValueError("retries_left 必须是非负整数")
+
+    # 2. 处理有条件的迁移。必须同时匹配状态和事件，避免尚未验收就触发修复。
+    # 例如还剩 1 次时返回 EXECUTING。调用方在保存这次迁移时把次数扣到 0，
+    # 修复后再次提交候选，若下一次验收仍然失败，才会返回 BLOCKED。
+    if state is WorkflowState.VERIFYING and event is WorkflowEvent.TEST_FAILED:
+        return WorkflowState.EXECUTING if retries_left > 0 else WorkflowState.BLOCKED
+
+    # 3. 处理固定迁移。内层括号把 state 和 event 组成一个键，get 一次取出目标状态。
+    # 例如 (PENDING, CLAIMED) 命中 EXECUTING，而 (READY, CLAIMED) 查不到，返回 None。
+    next_state = _TRANSITIONS.get((state, event))
+    if next_state is None:
+        # 非法组合要拒绝并让调用方保留原状态。BLOCKED 专用于规则明确要求暂停的情况。
+        raise ValueError(f"状态 {state} 不允许接收事件 {event}")
+    return next_state

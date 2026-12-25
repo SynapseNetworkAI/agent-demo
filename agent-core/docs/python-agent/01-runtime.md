@@ -96,7 +96,7 @@ sequenceDiagram
 
 把断点放在 [SummaryStrategy.build](../../src/agent_core/context/summary/strategy.py) 的 `pending`、`older` 和 `store.save`。在回放的第二轮，`current_start=6`，此前没有检查点，`stop=0`。摘要覆盖位置 0～5，`new_stop=6`，第 6 个下标指向新问题。最终回复追加后，数据库保存 8 条消息。
 
-再用[现有 15 条测试](../../tests/test_summary_strategy.py)练一次真正的增量。S1 已覆盖 M1～M8，`pending` 为 M9～M14，当前轮为 M15。在该测试的预算下，新摘要只读 S1、M9、M10。最终发 S2、M11～M15，`stop=10`。重复构建时检查 `generate_text` 的总调用次数仍为 1。对照[摘要流程图](../context-compressor.md#summary-flow)。
+再用[现有 15 条测试](../../tests/context/summary/test_summary_strategy.py)练一次真正的增量。S1 已覆盖 M1～M8，`pending` 为 M9～M14，当前轮为 M15。在该测试的预算下，新摘要只读 S1、M9、M10。最终发 S2、M11～M15，`stop=10`。重复构建时检查 `generate_text` 的总调用次数仍为 1。对照[摘要流程图](../context-compressor.md#summary-flow)。
 
 **已知边界**　当前实现用固定 `retain_tokens` 切分。按每条 1 个单位计算，阈值 8、工具 3、当前问题 1、摘要 1、保留原文 4，合计 9，会拒绝发送并保留旧检查点。把保留原文减为一轮 2 条后总计 7。动态缩小窗口可以留给面试后的优化。
 
@@ -106,13 +106,13 @@ sequenceDiagram
 
 ```sh
 PYTHONPATH=src .venv/bin/python -B -m unittest -v \
-  tests.test_agent_loop.DeepSeekLoopTests.test_disk_round_trip \
-  tests.test_agent_loop.DeepSeekLoopTests.test_last_step_does_not_execute_tool \
-  tests.test_agent_loop.EngineTests.test_duplicate_id_executes_only_once \
-  tests.test_context_strategy.ContextStrategyTests.test_large_output_reservation_lowers_threshold_once \
-  tests.test_boundaries.BoundariesTests.test_15_messages_with_and_without_system \
-  tests.test_summary_strategy.SummaryStrategyTests.test_incremental_summary_and_reuse \
-  tests.test_summary_strategy.SummaryStrategyTests.test_summary_timeout_keeps_old_checkpoint
+  tests.models.test_deepseek_loop.DeepSeekLoopTests.test_disk_round_trip \
+  tests.models.test_deepseek_loop.DeepSeekLoopTests.test_last_step_does_not_execute_tool \
+  tests.engine.test_engine.EngineTests.test_duplicate_id_executes_only_once \
+  tests.context.test_context_strategy.ContextStrategyTests.test_large_output_reservation_lowers_threshold_once \
+  tests.context.test_boundaries.BoundariesTests.test_15_messages_with_and_without_system \
+  tests.context.summary.test_summary_strategy.SummaryStrategyTests.test_incremental_summary_and_reuse \
+  tests.context.summary.test_summary_strategy.SummaryStrategyTests.test_summary_timeout_keeps_old_checkpoint
 ```
 
 这 7 项分别使用已有的磁盘工具样本和模拟消息。DISK-17 的完整回放单独执行。断言至少要能证明最后一步没有多做写入、重复 ID 没有重复执行，以及失败没有覆盖旧摘要。

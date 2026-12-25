@@ -8,7 +8,7 @@
 
 **留给你手写**　状态迁移、租约、Worker、模型执行、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
 
-**卡片停在 PENDING 后读什么？** 打开 [Worker 领取、状态迁移与引擎调用](workflow-worker.md)，先在 `run_once` 中跟踪 `next_step → claim → get → execute → finish`，最后再手写常驻轮询。
+**卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。调试入口会创建并领取一张新卡，不消费已有卡片。常驻轮询留到后续练习。
 
 ## 1. 一张任务卡，首轮执行和一次修复
 
@@ -264,16 +264,16 @@ uv sync --locked
 mkdir -p data
 sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
 sqlite3 data/sessions-v2.sqlite3 ".tables"
-uv run --locked python -m unittest tests.test_task_api tests.test_task_board tests.test_workflow_schema -v
+uv run --locked python -m unittest tests.api.test_task_api tests.api.test_task_board tests.workflow.test_workflow_schema -v
 uv run --locked uvicorn agent_core.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-打开 [Swagger 交互文档](http://127.0.0.1:8000/docs) 或 [OpenAPI JSON](http://127.0.0.1:8000/openapi.json)。创建请求格式正确时会持久化任务并返回 `202`，加上 `"status": "READY"` 应得到 `422`。这两个请求都不会调用真实模型。接口测试见 [test_task_api.py](../tests/test_task_api.py)，临时数据库样例见 [test_workflow_schema.py](../tests/test_workflow_schema.py)。
+打开 [Swagger 交互文档](http://127.0.0.1:8000/docs) 或 [OpenAPI JSON](http://127.0.0.1:8000/openapi.json)。创建请求格式正确时会持久化任务并返回 `202`，加上 `"status": "READY"` 应得到 `422`。这两个请求都不会调用真实模型。接口测试见 [test_task_api.py](../tests/api/test_task_api.py)，临时数据库样例见 [test_workflow_schema.py](../tests/workflow/test_workflow_schema.py)。
 
 | 练习顺序 | 先做什么 | 如何证明完成 |
 | --- | --- | --- |
-| 1 | 完成[第 05 题 transition](../src/agent_core/workflow/state.py) | 先跑 `tests.test_workflow_state.WorkflowStateTests.test_claim`，再跑整组 |
-| 2 | 阅读已接通的[任务登记与查询测试](../tests/test_task_board.py) | 在临时库重复提交同一表单，只出现一张卡、一个空会话和一个待执行步骤 |
+| 1 | 验证[第 05 题 transition](../src/agent_core/workflow/state.py) | 先跑 `tests.workflow.test_workflow_state.WorkflowStateTests.test_claim`，再跑整组 |
+| 2 | 阅读已接通的[任务登记与查询测试](../tests/api/test_task_board.py) | 在临时库重复提交同一表单，只出现一张卡、一个空会话和一个待执行步骤 |
 | 3 | 实现 `claim/finish`，注入固定模型、内存工具和 `AgentExecutor` | 一次领取执行一次引擎，详情能按轮次查到工具对。旧租约不能提交 |
 | 4 | 接入独立验收，模拟第一次失败、第二次通过 | 同一个 session 出现 t1、t2，修复余额仅减一次。新候选拒绝旧审批 |
 | 5 | 接审批和独立的交付测试环境，验证前端授权操作 | 双击批准只登记一次，模拟响应丢失后核对原草稿。没有明确授权不接真实 PR 写入 |

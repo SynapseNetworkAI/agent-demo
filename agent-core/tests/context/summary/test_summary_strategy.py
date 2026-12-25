@@ -1,6 +1,6 @@
 """SummaryStrategy.build 的离线练习。直接运行 build，不访问模型服务和真实数据库。
 
-在 agent-core 目录运行 python -m unittest tests.test_summary_strategy -v。
+在 agent-core 目录运行 python -m unittest tests.context.summary.test_summary_strategy -v。
 默认每条消息计 1 个 Token，便于对照 docs/context-compressor.md 手算。
 """
 

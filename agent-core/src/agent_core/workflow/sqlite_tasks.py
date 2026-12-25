@@ -31,6 +31,14 @@ def _run(row: sqlite3.Row) -> WorkflowRun:
     return WorkflowRun(**(dict(row) | {"status": WorkflowState(row["status"])}))
 
 
+def _step(row: sqlite3.Row) -> WorkflowStep:
+    """候选查询和详情共用一个转换入口。dataclass 不会把数据库字符串自动转成枚举。"""
+    data = dict(row)
+    data["kind"] = StepKind(data["kind"])
+    data["status"] = StepStatus(data["status"])
+    return WorkflowStep(**data)
+
+
 class SQLiteTaskStore:
     """实现 WorkflowStore 的任务登记和读取部分。实例只保存路径，不在线程间共用连接。"""
 
@@ -105,9 +113,7 @@ class SQLiteTaskStore:
                 return None
             run = _run(row)
             steps = tuple(
-                WorkflowStep(**(dict(step) | {
-                    "kind": StepKind(step["kind"]), "status": StepStatus(step["status"]),
-                }))
+                _step(step)
                 for step in db.execute(
                     "SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at, rowid",
                     (run_id,),

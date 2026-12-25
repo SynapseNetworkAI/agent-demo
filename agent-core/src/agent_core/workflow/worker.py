@@ -1,16 +1,30 @@
-"""独立 Worker 的手写入口。先完成一次 run_once，再实现连续轮询与长任务续租。
+"""在 PyCharm 直接 Debug 本文件，或运行 python -m agent_core.workflow.worker。
 
-本文件只定义对象、依赖和方法契约，导入时不会启动 Worker 或改动待执行任务。
-流程和练习顺序见 docs/workflow-worker.md。
+每次启动会在配置的 SQLite 看板库中创建一张新卡，只领取它的第一个步骤。
+沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
+导入模块不会写入数据库。调试停在领取成功，后续执行和提交见 docs/workflow-worker.md。
 """
 
+import argparse
+import logging
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event
+from time import time_ns
+from uuid import uuid4
 
-from .entities import WorkflowStep
-from .runner import AgentExecutor, Verifier, WorkflowRunner
-from .store import Lease, RunSnapshot, StepResult, WorkerStore
+# 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
+from agent_core.config import get_settings
+from agent_core.workflow.entities import StepStatus, TaskSpec, WorkflowStep
+from agent_core.workflow.runner import AgentExecutor, Verifier, WorkflowRunner
+from agent_core.workflow.sqlite_tasks import SQLiteTaskStore
+from agent_core.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_core.workflow.state import WorkflowState
+from agent_core.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
+
+logger = logging.getLogger(__name__)
 
 # 持久化的租约使用 UTC Unix 毫秒。测试传入可控时钟，避免真的等待几十秒。
 ClockMs = Callable[[], int]
@@ -73,27 +87,56 @@ class LeaseHeartbeat:
 
 @dataclass(frozen=True, kw_only=True)
 class DefaultWorkflowRunner:
-    """WorkflowRunner 协议的手写骨架，负责一次领取、处理和提交。
+    """WorkflowRunner 的单步入口。先跑通领取分支，再补处理和提交。
 
     store 管事务与状态迁移，executor 管一次 Agent Loop，verifier 管独立验收。
     没接 verifier 时仓储只应开放 EXECUTE。审批和远端交付留给后续练习。
     """
 
     store: WorkerStore
-    executor: AgentExecutor
+    executor: AgentExecutor | None  # 只调试领取时，显式传 None，避免装配模型。
     now_ms: ClockMs
     verifier: Verifier | None = None
     policy: LeasePolicy = LeasePolicy()
 
-    def run_once(self, worker: str) -> bool:
+    def run_once(self, worker: str, *, claim_only: bool = False) -> bool:
         """一次最多处理一个步骤。无候选或竞争失败立即返回 False，不在这里 sleep。
 
-        领取后用新快照执行，事务外工作期间管理心跳，完成后用最新票据提交结果。
-        只有 finish 成功落库才返回 True，包括成功记录受阻或失败的情况。失租、
-        过期提交或重复提交返回 False。数据库不可用等异常交给外层退避处理。
+        main 显式传 claim_only=True 时，只报告领取提交且新快照核验成功与否。
+        默认的完整调度仍以 finish 成功提交结果为 True，包括成功记录受阻的情况。
+        失租或重复提交返回 False。数据库不可用等异常交给外层退避处理。
         下一次调度才能领取新步骤，禁止在本方法中递归调用自己。
         """
-        raise NotImplementedError("主练习：串联一次领取、执行与提交")
+        # 常驻调度时缺少执行器应该在领取前暴露，避免占着任务却无法处理。
+        if not claim_only and self.executor is None:
+            raise ValueError("执行任务需要提供 AgentExecutor")
+
+        # 断点 2。main 传来的 worker 是进程标识。按“步入”进入 _claim_one，
+        # 观察它如何把一次数据库查询变成“拿到执行权”或“本轮结束”。
+        logger.info("run_once | worker=%s，尝试处理一个步骤", worker)
+        work = self._claim_one(worker)
+        # 队列为空和竞争失败都走这里。不应调用执行器、提交结果或在这里等待。
+        if work is None:
+            return False
+
+        if claim_only:
+            # 领取成功时任务仍在 EXECUTING。此处没有运行模型，也不伪造完成结果。
+            logger.info("领取成功 | run_id=%s，任务=%s，版本=%s，步骤=%s，状态=%s，owner=%s，epoch=%s",
+                        work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
+                        work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
+            return True
+
+        # 后续练习。只有核验过的 ClaimedStep 才能交给 _process。
+        # 模型、工具和验收都在领取事务之外运行，耗时步骤还要接入心跳。
+        result = self._process(work)
+
+        # finish 负责在新的短事务里核验票据并保存结果。返回值表示本步是否
+        # 成功提交，不能用模型是否返回文本来判断，也不能据此认定整张工单完成。
+        return self.store.finish(
+            work.ticket,
+            now=self.now_ms(),
+            result=result,
+        )
 
     def _claim_one(self, worker: str) -> ClaimedStep | None:
         """调用 next_step 找候选，调用 claim 竞争，再用 get 取领取后的新快照。
@@ -102,7 +145,52 @@ class DefaultWorkflowRunner:
         代次、状态和期限。若已不属于本 Worker 就停止，不能继续使用旧查询结果。
         同一步再次被领取时要先做恢复核对，不能自动重复有副作用的工具调用。
         """
-        raise NotImplementedError("练习 06：领取并核对快照")
+        # 在 next_step 内查看查询结果。此时只读到候选，尚未获得执行权。
+        logger.info("_claim_one | next_step 查询候选")
+        step = self.store.next_step(now=self.now_ms())
+        if step is None:
+            logger.info("_claim_one | 没有候选，跳过 claim")
+            return None
+
+        # 只有拿到候选才能确定要领哪个 (run_id, step_id)。
+        # 查询和领取之间可能有另一个 Worker 抢先提交，所以重新读时钟、申请租约。
+        logger.info("_claim_one | claim 申请领取 run_id=%s，step_id=%s", step.run_id, step.step_id)
+        ticket = self.store.claim(
+            step.run_id,
+            step.step_id,
+            worker,
+            now=self.now_ms(),
+            ttl=self.policy.ttl_ms,
+        )
+        # 竞争失败时正常返回。数据库异常会照常抛出，不能当成竞争失败。
+        if ticket is None:
+            logger.info("_claim_one | 未获得租约，跳过执行和提交")
+            return None
+
+        # 断点 6。claim 的写事务已经提交。重新查询后看旧 step 和最新步骤的区别，
+        # 首次领取前的对象仍为 PENDING。若是过期接管，注意观察 epoch 的变化。
+        snapshot = self.store.get(ticket.run_id)
+        if snapshot is None:
+            return None
+        current = next((item for item in snapshot.steps
+                        if item.run_id == ticket.run_id and item.step_id == ticket.step_id), None)
+        if (
+            current is None
+            or snapshot.run.run_id != ticket.run_id
+            or ticket.run_id != step.run_id
+            or ticket.step_id != step.step_id
+            or snapshot.run.version != ticket.run_version
+            or snapshot.run.status is not WorkflowState.EXECUTING
+            or current.status is not StepStatus.RUNNING
+            or current.owner != ticket.owner
+            or ticket.owner != worker
+            or current.epoch != ticket.epoch
+            or current.lease_until != ticket.lease_until
+            or ticket.lease_until <= self.now_ms()
+        ):
+            logger.info("_claim_one | 快照与租约不匹配或已过期，停止执行")
+            return None
+        return ClaimedStep(ticket=ticket, snapshot=snapshot, step=current)
 
     def _process(self, work: ClaimedStep) -> StepResult:
         """按 StepKind 分派工作。执行调用 _execute，验收调用 _verify。
@@ -159,11 +247,48 @@ class PollingWorker:
         raise NotImplementedError("最后练习：可停止的数据库轮询")
 
 
-def main() -> None:
-    """未来的独立进程装配入口。当前没有自动运行的入口调用。
+def main(argv: list[str] | None = None) -> None:
+    """创建并领取一张新卡。默认使用看板数据库，可指定已离线建表的独立练习库。"""
+    parser = argparse.ArgumentParser(description="在 SQLite 中创建一个任务并真实领取它的第一个步骤")
+    parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
+    args = parser.parse_args(argv)
+    database = args.database
+    if database is None:
+        session = get_settings().session
+        if session.storage != "sqlite":
+            parser.error("请配置 SQLite 会话或通过 --database 指定练习库")
+        database = session.database
 
-    复用项目配置和数据库路径，准备 Worker 身份、时钟、租约策略、受控工具、
-    模型与执行器，按能力选择可领取步骤，再组合 Runner 和 PollingWorker。
-    将进程停止信号交给 Event。不要在 FastAPI 路由、模块导入或建表时启动循环。
-    """
-    raise NotImplementedError("最后练习：装配 Worker 进程")
+    def now_ms() -> int:
+        return time_ns() // 1_000_000
+
+    # 断点 1。复用看板的真实登记事务，一次写入会话、任务、execute-1 和 SUBMITTED。
+    # request_id 每次不同，重复点击 Debug 会新增任务。local 与本机看板的提交人一致。
+    tasks = SQLiteTaskStore(database)
+    task = tasks.create(
+        TaskSpec(title="【领取调试】修复磁盘告警边界", criteria="剩余空间恰好为 20 GiB 时不告警",
+                 kind="缺陷修复", priority="中", agent="Code Agent",
+                 repository="agent-demo", target_branch="main"),
+        submitted_by="local", request_id=str(uuid4()), now=now_ms(),
+    )
+    logger.info("创建成功 | run_id=%s，任务=%s，版本=%s", task.run_id, task.status, task.version)
+
+    # 限定本次新建的 run_id，已有队列里更早的卡片不受影响。
+    # 单步调试可能长时间停在断点，给本次领取 5 分钟，普通 Worker 默认仍是 30 秒。
+    runner = DefaultWorkflowRunner(
+        store=SQLiteWorkerStore(database, only_run_id=task.run_id),
+        executor=None, now_ms=now_ms, policy=LeasePolicy(ttl_ms=300_000),
+    )
+    if not runner.run_once("worker-01", claim_only=True):
+        logger.info("本轮未取得有效租约，停止调试")
+        return
+
+    # 从新的连接读出真正提交的事件，验证状态变化没有只停留在 Python 对象里。
+    events = tasks.events(task.run_id, after_seq=0, limit=10)
+    logger.info("时间线 | %s", " → ".join(event.event_type for event in events))
+
+
+if __name__ == "__main__":
+    # 仅直接运行时设置输出，让 PyCharm 按调用顺序显示调试提示。导入时不改应用日志。
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    main()

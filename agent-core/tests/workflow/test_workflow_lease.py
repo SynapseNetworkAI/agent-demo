@@ -1,18 +1,21 @@
-"""第 06 题 · 先实现 SQLiteWorkerStore.__init__，再实现只读的 next_step。
+"""第 06 题 · 从只读候选查询到提交领取事务。
 
-在 agent-core 目录分两组运行，先让第一组通过，再调试候选查询。
+在 agent-core 目录逐组运行。
 
     python -m unittest tests.workflow.test_workflow_lease.WorkerStoreInitTests -v
     python -m unittest tests.workflow.test_workflow_lease.NextStepTests -v
+    python -m unittest tests.workflow.test_workflow_lease.ClaimTests -v
 
-两个方法还在抛出 NotImplementedError 时，测试会如实报错。这里不替换待手写的
-方法，也不依赖 claim、renew、finish。所有数据都放在每个用例独享的临时文件中。
+所有数据都放在每个用例独享的临时文件中。不需要启动模型或真实等待租约到期。
 """
 
+import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 
 from agent_core.session.sqllite.database import open_database
 from agent_core.workflow.entities import StepKind, StepStatus, TaskSpec, WorkflowStep
@@ -105,7 +108,7 @@ class NextStepTests(unittest.TestCase):
             """, (run_id, step_id, StepKind.EXECUTE, created_at, created_at))
 
     def mark_running(self, run_id: int, step_id: str = "execute-1"):
-        """模拟已有租约，截止点固定为 30000 毫秒。无需实现 claim 或真的等待。"""
+        """模拟已有租约，截止点固定为 30000 毫秒。查询测试与 claim 测试相互独立。"""
         # 两个表都有 status。任务进入 EXECUTING，正在执行的具体步骤才是 RUNNING。
         # with 正常退出时提交，之后 Worker 在另一条连接上可以读到这组测试数据。
         with self.db:
@@ -261,3 +264,107 @@ class NextStepTests(unittest.TestCase):
         self.add_pending_step(first, "execute-3", created_at=20)
         self.add_pending_step(first, "execute-2", created_at=20)
         self.assert_candidate(first, "execute-2")
+
+
+class ClaimTests(unittest.TestCase):
+    """通过多条真实连接验证互斥、状态迁移和事务回滚。"""
+
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "claim.sqlite3"
+        prepare_database(self.path)
+        self.store = SQLiteWorkerStore(self.path)
+        self.run_id = submit_task(self.store, "new", now=1)
+        self.db = self.enterContext(closing(open_database(self.path)))
+
+    def events(self):
+        return self.store.events(self.run_id, after_seq=0, limit=10)
+
+    def test_two_workers_read_one_candidate_but_only_one_gets_a_lease(self):
+        # 让两个线程先查到同一条 PENDING，再同时尝试写入。等待点不能放在写锁内部。
+        ready = Barrier(2, timeout=5)
+
+        def compete(name):
+            store = SQLiteWorkerStore(self.path)
+            step = store.next_step(now=10)
+            ready.wait()
+            return store.claim(step.run_id, step.step_id, name, now=20, ttl=100)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tickets = list(pool.map(compete, ("A", "B")))
+        self.assertEqual(tickets.count(None), 1)
+        ticket = next(item for item in tickets if item is not None)
+        saved = self.store.get(self.run_id)
+        self.assertIs(saved.run.status, WorkflowState.EXECUTING)
+        self.assertEqual((saved.run.version, saved.run.retries_left), (2, 1))
+        self.assertEqual((ticket.epoch, ticket.lease_until, ticket.run_version), (1, 120, 2))
+        self.assertEqual(saved.steps[0].owner, ticket.owner)
+        self.assertEqual([(e.seq, e.event_type, e.run_version) for e in self.events()],
+                         [(1, "SUBMITTED", 1), (2, "CLAIMED", 2)])
+
+    def test_only_expired_original_can_be_reclaimed(self):
+        self.store.claim(self.run_id, "execute-1", "A", now=10, ttl=100)
+        with self.db:
+            self.db.execute("""
+                INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
+                VALUES (?, 'execute-2', 'EXECUTE', 30, 30)
+            """, (self.run_id,))
+        self.assertIsNone(self.store.claim(self.run_id, "execute-1", "B", now=109, ttl=100))
+        self.assertIsNone(self.store.claim(self.run_id, "execute-2", "B", now=110, ttl=100))
+        ticket = self.store.claim(self.run_id, "execute-1", "B", now=110, ttl=100)
+        self.assertEqual((ticket.owner, ticket.epoch, ticket.run_version), ("B", 2, 3))
+        self.assertEqual([e.event_type for e in self.events()], ["SUBMITTED", "CLAIMED", "STEP_RECLAIMED"])
+
+    def test_repair_keeps_executing_without_repeating_claimed(self):
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET status='EXECUTING', retries_left=0 WHERE run_id=?",
+                            (self.run_id,))
+            self.db.execute("UPDATE workflow_steps SET status='SUCCEEDED' WHERE run_id=?", (self.run_id,))
+            self.db.execute("""
+                INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
+                VALUES (?, 'execute-2', 'EXECUTE', 30, 30)
+            """, (self.run_id,))
+        ticket = self.store.claim(self.run_id, "execute-2", "A", now=50, ttl=100)
+        self.assertEqual(ticket.step_id, "execute-2")
+        run = self.store.get(self.run_id).run
+        self.assertIs(run.status, WorkflowState.EXECUTING)
+        self.assertEqual(run.retries_left, 0)
+        self.assertEqual(self.events()[-1].event_type, "STEP_CLAIMED")
+
+    def test_claim_checks_eligibility_again_after_query(self):
+        step = self.store.next_step(now=10)
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET status='BLOCKED' WHERE run_id=?", (self.run_id,))
+        before = self.store.get(self.run_id)
+        self.assertIsNone(self.store.claim(step.run_id, step.step_id, "A", now=11, ttl=100))
+        self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_invalid_owner_or_duration_cannot_claim(self):
+        for owner, ttl in ((" ", 10), ("A", 0), ("A", -1)):
+            with self.subTest(owner=owner, ttl=ttl), self.assertRaises(ValueError):
+                self.store.claim(self.run_id, "execute-1", owner, now=10, ttl=ttl)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_missed_run_update_rolls_back_the_step(self):
+        # 让第二次 UPDATE 命中零行。返回 None 之前必须撤销已写入的步骤租约。
+        before = self.store.get(self.run_id)
+        with self.db:
+            self.db.execute("""
+                CREATE TRIGGER skip_run BEFORE UPDATE ON workflow_runs
+                BEGIN SELECT RAISE(IGNORE); END
+            """)
+        self.assertIsNone(self.store.claim(self.run_id, "execute-1", "A", now=10, ttl=100))
+        self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_failed_event_insert_rolls_back_step_and_task(self):
+        before = self.store.get(self.run_id)
+        # 人为让第三次写入失败。前两次 UPDATE 必须一起回滚，并向上抛出真实数据库异常。
+        with self.db:
+            self.db.execute("""
+                CREATE TRIGGER reject_claim BEFORE INSERT ON workflow_outbox
+                WHEN NEW.event_type = 'CLAIMED'
+                BEGIN SELECT RAISE(ABORT, 'event rejected'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "event rejected"):
+            self.store.claim(self.run_id, "execute-1", "A", now=10, ttl=100)
+        self.assertEqual(self.store.get(self.run_id), before)
+        self.assertEqual([event.event_type for event in self.events()], ["SUBMITTED"])

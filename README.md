@@ -10,7 +10,7 @@
 
 ### 从一次磁盘查询读懂循环
 
-在[离线回放](agent-core/tests/test_agent_loop.py)里，用户只问了一次“磁盘还剩多少？”，模型收到了两次请求。
+在[离线回放](agent-core/tests/models/test_deepseek_loop.py)里，用户只问了一次“磁盘还剩多少？”，模型收到了两次请求。
 
 | 步骤 | 模型收到的消息 | 返回值与引擎动作 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 
 ### 先跑离线示例
 
-准备 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。从仓库根目录执行以下命令。首次同步可能需要下载依赖，后面的测试无需 API 密钥。
+准备 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。从仓库根目录执行以下命令。首次同步可能需要下载依赖，后面的测试无需 API 密钥。可在[测试索引](agent-core/tests/README.md)按类名查找用例。
 
 ```sh
 cd agent-core
@@ -72,7 +72,7 @@ uv run --locked python -m agent_core.engine --session-id demo-01 "我的项目�
 
 ### Trace a disk space query
 
-In the [offline replay](agent-core/tests/test_agent_loop.py), a single question about free disk space leads to two model requests.
+In the [offline replay](agent-core/tests/models/test_deepseek_loop.py), a single question about free disk space leads to two model requests.
 
 | Step | What the model receives | What happens next |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ All four messages share a `turn_id`. A follow-up question gets a new `turn_id` u
 
 ### Run the offline examples
 
-Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Start at the repository root. The initial sync may download dependencies. The tests run without an API key.
+Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Start at the repository root. The initial sync may download dependencies. The tests run without an API key. Use the [test index](agent-core/tests/README.md) to find a class or run a single package.
 
 ```sh
 cd agent-core

@@ -13,10 +13,7 @@ from agent_core.contracts import Answer, Call, Message
 from agent_core.engine import run
 from agent_core.session import Session, SessionManager
 
-if __package__:  # python -m unittest tests.test_...
-    from .sqlite_fixture import prepare_database
-else:  # unittest discover -s tests
-    from sqlite_fixture import prepare_database
+from tests.sqlite_fixture import prepare_database
 
 
 class SessionManagerTests(unittest.TestCase):

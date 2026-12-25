@@ -13,10 +13,7 @@ from agent_core.api.main import app, database_path, local_actor
 from agent_core.api.schemas import TaskDetail, TaskPage, TaskReceipt
 from agent_core.workflow.state import WorkflowState
 
-if __package__:
-    from .sqlite_fixture import prepare_database
-else:
-    from sqlite_fixture import prepare_database
+from tests.sqlite_fixture import prepare_database
 
 
 class TaskBoardTests(unittest.TestCase):

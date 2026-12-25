@@ -1,15 +1,22 @@
 """第 06 题的手写位置。复用 sqlite_tasks.py 的连接、短事务与 get，不修改看板写入。
 
-本模块只有方法定义。每个写方法独占一次短事务，不要把耗时的引擎或测试放进来。
+查询和领取共用一套筛选条件。每次领取只占用一次短写事务，模型和测试留在事务外。
 任务级状态在 workflow_runs，单步执行权在 workflow_steps，时间线在 workflow_outbox。
 设计、字段示例和故障推演见 docs/workflow-worker.md。
 """
-
+import sqlite3
 from pathlib import Path
+from uuid import uuid4
 
-from .entities import StepKind, WorkflowStep
-from .sqlite_tasks import SQLiteTaskStore
+from . import state
+from .entities import StepKind, StepStatus, WorkflowStep
+from .sqlite_tasks import SQLiteTaskStore, _step
+from .state import WorkflowEvent, WorkflowState
 from .store import Lease, StepResult
+
+
+class _ClaimConflict(Exception):
+    """条件更新没有命中。让异常穿过事务触发回滚，在事务外再返回 None。"""
 
 
 class SQLiteWorkerStore(SQLiteTaskStore):
@@ -22,13 +29,20 @@ class SQLiteWorkerStore(SQLiteTaskStore):
     supported_kinds: tuple[StepKind, ...]
 
     def __init__(self, path: Path, *,
-                 supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,)) -> None:
+                 supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,),
+                 only_run_id: int | None = None) -> None:
         """初始化父类的数据库路径，保存本进程能处理的步骤类型。
 
         path 使用统一配置中的 session.database。这里不建表、不启动线程。
-        后续实现应拒绝空集合以及当前执行器不支持的步骤类型。
+        默认扫描整个队列。main 指定 only_run_id，让单次调试只处理刚创建的任务。
         """
-        raise NotImplementedError("练习 06：初始化 Worker 仓储")
+        # 调用父类构造方法，初始化 self.path
+        super().__init__(path)
+        # VERIFY 等步骤还没有对应的执行器，启动时直接指出错误配置。
+        if not supported_kinds or any(kind is not StepKind.EXECUTE for kind in supported_kinds):
+            raise ValueError("当前 Worker 只支持 StepKind.EXECUTE，支持列表不能为空")
+        self.supported_kinds = supported_kinds
+        self.only_run_id = only_run_id
 
     def next_step(self, *, now: int) -> WorkflowStep | None:
         """只读查找一个候选。没有可做的工作时返回 None，不在这里等待或休眠。
@@ -38,7 +52,48 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         RUNNING 步骤。到期条件包含等号，now 与 lease_until 都是 UTC 毫秒。
         这里得到的只是某一时刻的快照。即使只有一个 Worker，仍要经过 claim。
         """
-        raise NotImplementedError("练习 06：查找候选步骤")
+        # 断点 3。只读事务结束后，其他 Worker 仍可能先领走这一步。
+        with self._transaction(write=False) as db:
+            return self._find_candidate(db, now=now)
+
+    def _find_candidate(self, db: sqlite3.Connection, *, now: int,
+                        target: tuple[int, str] | None = None) -> WorkflowStep | None:
+        """next_step 找队首，claim 在持有写锁的同一连接上复查指定的复合主键。"""
+        # 每个问号绑定一个值。只拼接占位符和固定 SQL 片段，业务数据单独传入。
+        placeholders = ", ".join("?" for _ in self.supported_kinds)
+        params: list[object] = [*self.supported_kinds, now]
+        scope = ""
+        if self.only_run_id is not None:
+            scope += " AND s.run_id = ?"
+            params.append(self.only_run_id)
+        if target is not None:
+            scope += " AND s.run_id = ? AND s.step_id = ?"
+            params.extend(target)
+
+        # 两张表都有 kind 和 status。s.kind 是要做的工作，r.status 是整张卡的阶段。
+        # PENDING 的 lease_until 为空。只有接管 RUNNING 原步骤时才检查到期时间。
+        # 同任务若另有 RUNNING，哪怕已到期也要先恢复那一步，不能跳到新的修复步骤。
+        row = db.execute(f"""
+            SELECT s.*
+            FROM workflow_steps AS s
+            INNER JOIN workflow_runs AS r ON r.run_id = s.run_id
+            WHERE s.kind IN ({placeholders})
+              AND r.status IN ('PENDING', 'EXECUTING')
+              AND (
+                  s.status = 'PENDING'
+                  OR (r.status = 'EXECUTING' AND s.status = 'RUNNING' AND s.lease_until <= ?)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM workflow_steps AS other
+                  WHERE other.run_id = s.run_id
+                    AND other.step_id <> s.step_id
+                    AND other.status = 'RUNNING'
+              )
+              {scope}
+            ORDER BY s.created_at ASC, s.run_id ASC, s.step_id ASC
+            LIMIT 1
+        """, params).fetchone()
+        return None if row is None else _step(row)
 
     def claim(self, run_id: int, step_id: str, worker: str, *,
               now: int, ttl: int) -> Lease | None:
@@ -52,7 +107,68 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         同时更新任务版本并追加事件。票据中的 run_version 必须是提交后的版本。
         任一条件写入失败都要撤销整个事务。不要在写事务内调用另开连接的 get。
         """
-        raise NotImplementedError("练习 06：原子领取并返回租约")
+        if not isinstance(worker, str) or not worker.strip() or type(ttl) is not int or ttl <= 0:
+            raise ValueError("worker 不能为空，ttl 必须是正整数毫秒")
+
+        try:
+            # 断点 4。父类先执行 BEGIN IMMEDIATE，再检查当前数据库中的状态。
+            # 两名 Worker 可以读到同一候选，后获得锁的一方会看到前者已提交的租约。
+            with self._transaction(write=True) as db:
+                step = self._find_candidate(db, now=now, target=(run_id, step_id))
+                if step is None:
+                    return None
+                run = db.execute("""
+                    SELECT status, version, retries_left FROM workflow_runs WHERE run_id = ?
+                """, (run_id,)).fetchone()
+                current = WorkflowState(run["status"])
+                next_state = current
+                if current is WorkflowState.PENDING:
+                    # 断点 5。首次领取才触发状态机。transition 只算结果，下面负责落库。
+                    next_state = state.transition(
+                        current, WorkflowEvent.CLAIMED, retries_left=run["retries_left"],
+                    )
+                    event_type = WorkflowEvent.CLAIMED.value
+                elif step.status is StepStatus.RUNNING:
+                    event_type = "STEP_RECLAIMED"  # 接管过期步骤，保持 EXECUTING。
+                else:
+                    event_type = "STEP_CLAIMED"  # 领取修复步骤，修复次数已经扣过。
+
+                # 同一个事务内写入三份事实。epoch 区分同一步的新旧持有人，
+                # version 区分任务快照。两次 UPDATE 都必须恰好命中一行。
+                deadline = now + ttl
+                updated_step = db.execute("""
+                    UPDATE workflow_steps
+                    SET status = 'RUNNING', owner = ?, epoch = epoch + 1,
+                        lease_until = ?, updated_at = ?
+                    WHERE run_id = ? AND step_id = ? AND epoch = ? AND status = ?
+                      AND (status = 'PENDING' OR (status = 'RUNNING' AND lease_until <= ?))
+                    RETURNING epoch
+                """, (worker, deadline, now, run_id, step_id, step.epoch, step.status, now)).fetchone()
+                if updated_step is None:
+                    raise _ClaimConflict
+
+                updated_run = db.execute("""
+                    UPDATE workflow_runs SET status = ?, version = version + 1, updated_at = ?
+                    WHERE run_id = ? AND version = ? AND status = ?
+                    RETURNING version
+                """, (next_state, now, run_id, run["version"], current)).fetchone()
+                if updated_run is None:
+                    raise _ClaimConflict
+
+                # seq 是这张卡的事件顺序，独立于任务版本。事件插入失败时整批回滚。
+                db.execute("""
+                    INSERT INTO workflow_outbox
+                        (event_id, run_id, seq, event_type, run_version, detail, created_at)
+                    SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?
+                    FROM workflow_outbox WHERE run_id = ?
+                """, (str(uuid4()), run_id, event_type, updated_run["version"],
+                      f"已领取步骤 {step_id}，第 {updated_step['epoch']} 次领取", now, run_id))
+        except _ClaimConflict:
+            return None
+
+        # 退出 with 后提交已成功。数据库异常保留原始堆栈，不能误报为竞争失败。
+        return Lease(run_id=run_id, step_id=step_id, owner=worker, epoch=updated_step["epoch"],
+                     lease_until=deadline, run_version=updated_run["version"])
 
     def renew(self, ticket: Lease, *, now: int, ttl: int) -> Lease | None:
         """短事务续租，返回更新了截止时间的票据。到期或被接管后返回 None。

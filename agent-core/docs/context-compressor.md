@@ -194,9 +194,9 @@ sequenceDiagram
 | A、C | `boundaries` 与 `SlidingWindow.split` | [context/window.py](../src/agent_core/context/window.py) |
 | A、C | `background` 与 `SummaryStrategy` | [context/summary/strategy.py](../src/agent_core/context/summary/strategy.py) |
 | D | 用同一份摘要逻辑调用模型的 `generate_text()` | [ContextCompressor](../src/agent_core/context/summary/compressor.py) · [Model 协议](../src/agent_core/contracts.py) |
-| E | `DemoMeter`、`RecordingCompressor`、`tool_pair`、`check_lab` 和 `check_adapter` | [tests/context_compressor_lab.py](../tests/context_compressor_lab.py) |
+| E | `DemoMeter`、`RecordingCompressor`、`tool_pair`、`check_lab` 和 `check_adapter` | [tests/context/summary/context_compressor_lab.py](../tests/context/summary/context_compressor_lab.py) |
 
-文中 A～E 也可以依次写进独立的 `agent-core/compressor_lab.py` 做单文件实验。第 6 节的命令按单文件实验编写。第 7 节使用项目中的包。使用项目骨架时，从上表对应模块导入各个类，补齐 E 部分的运行入口后执行 `uv run --locked python tests/context_compressor_lab.py`。两种练习方式任选其一。
+文中 A～E 也可以依次写进独立的 `agent-core/compressor_lab.py` 做单文件实验。第 6 节的命令按单文件实验编写。第 7 节使用项目中的包。使用项目骨架时，从上表对应模块导入各个类，补齐 E 部分的运行入口后执行 `uv run --locked python -m tests.context.summary.context_compressor_lab`。两种练习方式任选其一。
 
 调用 `summarize(older, max_tokens=...)` 时，策略把上一份摘要作为第一条背景消息，随后只放刚移出的原文。摘要器无需查询数据库或判断当前是第几轮。
 
@@ -496,7 +496,7 @@ sequenceDiagram
 2. **限制输入。** 计量的是实际交给 `generate_text()` 的两条消息，包含提示词和 JSON 格式开销。预算刚好相等时允许调用。超出时保留全部原文，交给策略决定如何分批。
 3. **检查输出。** `max_tokens` 限制这一份正文。适配器检查结束原因、工具调用和空正文。压缩器只返回一条临时背景消息。策略给它加上背景标签后，再检查摘要是否变短、整体是否仍在对话预算内。
 
-下面的函数只使用项目中的统一摘要器和模拟模型。按 A～E 拼接练习文件时，E 块末尾会调用它。也可以直接在 `agent-core` 下运行 `uv run --locked python -m unittest tests.test_context_compressor -v`，无需完成存储与窗口练习。
+下面的函数只使用项目中的统一摘要器和模拟模型。按 A～E 拼接练习文件时，E 块末尾会调用它。也可以直接在 `agent-core` 下运行 `uv run --locked python -m unittest tests.context.summary.test_context_compressor -v`，无需完成存储与窗口练习。
 
 ```python
 def check_adapter() -> None:
@@ -533,7 +533,7 @@ def check_adapter() -> None:
     print("统一摘要器的请求构造与预算检查通过")
 ```
 
-[适配器回放测试](../tests/test_agent_loop.py) 还会检查 DeepSeek 的真实请求参数。即使对话开启了本地工具和联网搜索，摘要请求仍省略全部工具。若收到 `length` 或异常工具调用，适配器会抛出异常，策略应保留旧检查点。
+[适配器回放测试](../tests/models/test_deepseek_loop.py) 还会检查 DeepSeek 的真实请求参数。即使对话开启了本地工具和联网搜索，摘要请求仍省略全部工具。若收到 `length` 或异常工具调用，适配器会抛出异常，策略应保留旧检查点。
 
 示例摘要可以写成“用户希望自己手写 Python Agent。已完成 SQLite 按轮保存。t2 查询得到 10 GB 可用空间，属于当时的观测。下一步验证摘要跨进程复用。”如果以后用户问的是**现在**还有多少空间，应重新调用工具。精确日志、原文和较大的工具输出留在原会话，必要时用 `session.turn_messages(turn_id)` 或 `session.tool_result(call_id)` 取回。
 
@@ -799,7 +799,7 @@ ORDER BY s.session_id, s.policy;
 
 ### 9.1 沿用 M15，跟踪四次工具调用
 
-接着[第 15 条消息的测试](../tests/test_boundaries.py)往下推演。M1～M14 是七轮旧问答，先假设它们已全部移出请求。M15 是新提问，M16～M23 与它同属 t8。下表按便于手算的模拟 Token 计价，最后一列已加系统指令 200 和工具定义 63。工具定义只计一次，工具调用参数和返回值按消息另计。
+接着[第 15 条消息的测试](../tests/context/test_boundaries.py)往下推演。M1～M14 是七轮旧问答，先假设它们已全部移出请求。M15 是新提问，M16～M23 与它同属 t8。下表按便于手算的模拟 Token 计价，最后一列已加系统指令 200 和工具定义 63。工具定义只计一次，工具调用参数和返回值按消息另计。
 
 | 此时追加的消息 | 角色和内容 | 新增 Token | 本轮累计 | 最小对话输入 |
 | --- | --- | ---: | ---: | ---: |

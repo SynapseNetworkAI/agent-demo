@@ -562,7 +562,7 @@ with sessions.open(session_id) as session, ContextManager.open(model, settings) 
 
 **没有计量器时要注意预算。** 例如旧的 DeepSeek 配置省略了 `tokenizer_path`，适配器的 `meter` 就是 `None`。此时默认窗口沿用全量快照，无法执行预算检查。摘要策略会在启动时明确报错。单独练习滑动窗口时可用第 6.1 节的构造方式。
 
-对照 [DeepSeekModel](../src/agent_core/models/deepseek.py) 和 [OpenAIModel](../src/agent_core/models/openai_adapter.py) 阅读两个适配器。OpenAI 的计量器已接入，实际对话请求和摘要生成仍留作练习。可以先看[两种模型共用同一套测试的例子](../tests/test_model_factory.py)，再看[只依赖协议的离线测试](../tests/test_context_strategy.py)。
+对照 [DeepSeekModel](../src/agent_core/models/deepseek.py) 和 [OpenAIModel](../src/agent_core/models/openai_adapter.py) 阅读两个适配器。OpenAI 的计量器已接入，实际对话请求和摘要生成仍留作练习。可以先看[两种模型共用同一套测试的例子](../tests/models/test_model_factory.py)，再看[只依赖协议的离线测试](../tests/context/test_context_strategy.py)。
 
 ### 6.4 如何确认真的裁剪了？
 
@@ -574,7 +574,7 @@ with sessions.open(session_id) as session, ContextManager.open(model, settings) 
 
 ## 7. 离线单元测试和真实词表回放
 
-将下面的代码保存到 `tests/test_context_manager.py`。第 4 节写完就可以先运行，测试直接向 `run()` 传入管理器。前 6 个测试使用可预测的假计量器，便于精确制造边界。最后一个测试使用 [deepseek_disk.json](../tests/fixtures/deepseek_disk.json)、本地 DeepSeek 分词器和模拟 SDK，检查最终传给 SDK 的两次请求。
+将下面的代码保存到 `tests/context/test_context_manager.py`。第 4 节写完就可以先运行，测试直接向 `run()` 传入管理器。前 6 个测试使用可预测的假计量器，便于精确制造边界。最后一个测试使用 [deepseek_disk.json](../tests/fixtures/deepseek_disk.json)、本地 DeepSeek 分词器和模拟 SDK，检查最终传给 SDK 的两次请求。
 
 <!-- tests -->
 ```python
@@ -700,7 +700,7 @@ class DeepSeekReplayTests(unittest.TestCase):
             temperature=0, thinking=True, web_search=True,
             tokenizer_path=DEFAULT_CONFIG.parent / "tokenizers/deepseek/tokenizer.json",
         )
-        rows = json.loads((Path(__file__).parent / "fixtures" / "deepseek_disk.json")
+        rows = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "deepseek_disk.json")
                           .read_text(encoding="utf-8"))
         self.enterContext(patch.dict(os.environ, {"OFFLINE_TEST_KEY": "offline"}))
         self.enterContext(patch("builtins.print"))
@@ -736,7 +736,7 @@ class DeepSeekReplayTests(unittest.TestCase):
 在 `agent-core` 下分别执行这两条命令。第一条单独跑本章测试，第二条检查整个项目。
 
 ```sh
-uv run python -m unittest discover -s tests -p 'test_context_manager.py' -v
+uv run python -m unittest tests.context.test_context_manager -v
 uv run python -m unittest discover -s tests -v
 ```
 

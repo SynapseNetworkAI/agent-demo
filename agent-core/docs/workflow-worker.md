@@ -1,10 +1,61 @@
 # Worker 如何领取任务并调用 engine.run
 
-[项目首页](../readme.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05～07 题](python-agent/02-workflow.md) · [第 14 题](python-agent/04-evaluation.md#task14)
+[项目首页](../readme.md) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
-**第一版建议单独启动一个 Python Worker 进程，空闲时每秒查一次 SQLite，找到工作后一次只处理一个步骤。** 处理完马上找下一步。空闲、竞争失败或发生可恢复错误时再等待。先在断点里手动跑通一次 `run_once`，最后再写常驻循环。
+**单步调试看一次真实领取。** [worker.py](../src/agent_core/workflow/worker.py) 每次启动都会登记一张新卡并尝试领取它的 `execute-1`，只操作这张新卡。默认写入 [application.toml](../config/application.toml) 的 `session.database`，记录会保留，使用看板的 `local` 身份可见。导入模块不会启动任务。
 
-**当前进度**　提交接口已经能保存任务和第一个步骤。本文的领取、续租、执行、状态迁移与完成提交均为手写目标。类中只有字段和方法定义，未完成的方法会抛出 `NotImplementedError`。运行 FastAPI、打开看板或导入 Worker 模块都不会消费任务。
+<a id="debug"></a>
+
+## 0. 在 PyCharm 跟踪任务的首次领取
+
+选择 `agent-core/.venv/bin/python` 解释器，工作目录设为 `agent-core`。打开 [worker.py](../src/agent_core/workflow/worker.py)，在 `task = tasks.create(...)` 打断点，直接 Debug 文件。清空旧的运行参数。已有看板任务不会被选中。等价命令如下。
+
+```sh
+.venv/bin/python -m agent_core.workflow.worker
+```
+
+希望反复练习又不在日常看板增加测试任务时，在 `agent-core` 下单独初始化一份练习库。PyCharm 参数填 `--database data/worker-practice.sqlite3`。Worker 本身只打开已建表的库。
+
+```sh
+mkdir -p data
+sqlite3 -bail data/worker-practice.sqlite3 < sql/schema.sql
+.venv/bin/python src/agent_core/workflow/worker.py --database data/worker-practice.sqlite3
+```
+
+### 六个断点
+
+| 断点 | 方法与语句 | 步过后观察什么 |
+| --- | --- | --- |
+| 1 | [main](../src/agent_core/workflow/worker.py) 的 `tasks.create` | 写入会话、任务、步骤和 `SUBMITTED`。记录返回的 `task.run_id`，初始版本为 1 |
+| 2 | `run_once` 的 `work = self._claim_one(worker)` | 用“步入”进入领取流程。`only_run_id` 限定本次任务，`claim_only=True` 让程序在核验后停下 |
+| 3 | [next_step](../src/agent_core/workflow/sqlite_worker.py) 的 `_find_candidate` | 读事务返回 `execute-1`。观察 `PENDING`、`owner=None`、`epoch=0`。仅查询没有改变状态 |
+| 4 | `claim` 的 `with self._transaction(write=True)` | 取得写锁后按复合主键重新查，防止另一个 Worker 已经领取。没有资格就返回 `None` |
+| 5 | `next_state = state.transition(...)` | 步入 [state.py](../src/agent_core/workflow/state.py)。`PENDING + CLAIMED` 算出 `EXECUTING`，还要由 `claim` 写入步骤、任务和事件并提交 |
+| 6 | `_claim_one` 的 `snapshot = self.store.get(...)` | 比较旧 `step` 和最新 `current`。新步骤为 `RUNNING`，持有人为 `worker-01`，代次为 1，任务版本为 2。核验通过后返回 `ClaimedStep` |
+
+```mermaid
+flowchart TD
+    M["1 · main 提交一张新卡"] --> C["SQLiteTaskStore.create<br/>PENDING · SUBMITTED"]
+    C --> R["2 · run_once 调用 _claim_one"]
+    R --> Q["3 · next_step<br/>查询新卡的步骤"]
+    Q -->|有候选| L["4 · claim 取得写锁并复查"]
+    Q -->|无候选| N["返回 False"]
+    L -->|已被领取| N
+    L -->|首次领取| T["5 · state.transition<br/>PENDING + CLAIMED → EXECUTING"]
+    T --> U["写入步骤 RUNNING、任务版本 2 和 CLAIMED 事件"]
+    U -->|写入失败| E["回滚并抛出错误"]
+    U -->|提交成功| G["6 · get 重读并核对租约"]
+    G -->|失效| N
+    G -->|有效| S["返回 ClaimedStep<br/>显示时间线，调试结束"]
+```
+
+### 如何判断领取成功
+
+首次领取后应看到 `任务=EXECUTING，版本=2`、`状态=RUNNING，owner=worker-01，epoch=1` 和 `SUBMITTED → CLAIMED`。单步入口用 5 分钟租期，普通 Worker 默认 30 秒。断点停留超过租期会导致快照核验失败。长时间停在写事务内还会阻塞其他写入，建议用独立练习库。
+
+`claim_only=True` 的返回值只说明已经取得并核验租约。任务仍留在执行中，尚未生成 `turn_id`。到期后原步骤有资格被接管，数据库不会自动把它改回 `PENDING`。再次启动本入口会创建另一张卡。正常调度使用 `run_once(worker)`，需要装配执行器，最终由 `finish` 的提交结果决定返回值。
+
+**后续练习**　接通 `_process → _execute → engine.run` 和 `finish`，再接常驻循环与心跳。以下章节同时描述了这些设计目标。
 
 ## 1. 谁在轮询什么
 
@@ -26,7 +77,7 @@ flowchart LR
     API --> Board["LocalTaskBoard"]
     Board --> Tasks["SQLiteTaskStore"]
     Tasks <--> DB[("同一份 SQLite")]
-    subgraph Worker["独立 Worker 进程 · 待手写"]
+    subgraph Worker["目标架构 · 独立常驻 Worker 进程"]
         Poll["PollingWorker"] --> Runner["DefaultWorkflowRunner"]
         Runner --> Store["SQLiteWorkerStore"]
         Store -->|首次领取或完成事件| State["transition"]
@@ -51,10 +102,10 @@ flowchart LR
 | [sqlite_tasks.py](../src/agent_core/workflow/sqlite_tasks.py) | `SQLiteTaskStore.create / get / _transaction` | 已实现，先读这些方法。沿用已有连接和事务管理 |
 | [store.py](../src/agent_core/workflow/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | 已声明最小仓储协议与数据。完整 `WorkflowStore` 继承这组方法 |
 | [sqlite_worker.py](../src/agent_core/workflow/sqlite_worker.py) | `SQLiteWorkerStore` | 在这里写 `next_step / claim / renew / finish`。继承已有的 `get` 和事务工具 |
-| [state.py](../src/agent_core/workflow/state.py) | `transition` | 已有手写题，只计算一次合法迁移，不读数据库 |
+| [state.py](../src/agent_core/workflow/state.py) | `transition` | 接收状态和事件枚举，返回下一状态枚举，不读写数据库 |
 | [runner.py](../src/agent_core/workflow/runner.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
 | [worker.py](../src/agent_core/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
-| [worker.py](../src/agent_core/workflow/worker.py) | `PollingWorker`、`LeasePolicy`、`LeaseHeartbeat`、`main` | 循环、时钟、停止、续租和进程装配 |
+| [worker.py](../src/agent_core/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。常驻循环、停止、续租留作练习 |
 | [executor.py](../src/agent_core/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 打开会话，调用引擎，取得轮次号并核实候选 |
 | [engine.py](../src/agent_core/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
 
@@ -120,7 +171,7 @@ classDiagram
 ```mermaid
 flowchart TD
     A["run_forever 检查停止信号"] -->|已停止| End["收尾退出"]
-    A -->|继续| B["run_once 调用 next_step"]
+    A -->|继续| B["run_once 通过 _claim_one 调用 next_step"]
     B -->|无候选| Idle["返回 False，空闲等待"]
     B -->|找到候选| C["claim 短事务 A"]
     C -->|被抢先领取| Idle
@@ -163,6 +214,8 @@ flowchart TD
 
 ### `next_step` 只查，`claim` 才授予执行权
 
+从 `_claim_one` 步入 [SQLiteWorkerStore 领取练习](workflow-claim.md)。对照三张表验证 `__init__ → next_step → claim`，在两个独立连接上复现一次竞争，确认只有一张有效票据。下面的表列出各阶段允许领取的步骤。
+
 先过滤本进程支持的步骤类型，再按稳定顺序取一项。第一版只支持 `EXECUTE`。没有验收器时让 `VERIFY` 留在队列，避免领到后无处处理。实现验收器以后再在装配时开放 `VERIFY`。
 
 | 任务状态 | 步骤 | 步骤状态 | 应如何处理 |
@@ -176,7 +229,7 @@ flowchart TD
 | BLOCKED、READY、CANCELLED | 残留旧步骤 | 任意 | 不领取，检查数据一致性 |
 | DELIVERING、UNKNOWN | 交付或核对 | 任意 | 超出本次 Worker 范围，交给后续交付练习 |
 
-同一任务串行处理。有尚未结束的步骤时不能领取同任务的另一个步骤。到期只允许接管原步骤。多条记录同时满足时，可以按 `created_at`、`run_id`、`step_id` 升序。优先级排序可以以后再加。
+同一任务串行处理。存在 RUNNING 步骤时不能领取同任务的另一个步骤。到期只允许接管原步骤。多条记录同时满足时，可以按步骤的 `created_at`、`run_id`、`step_id` 升序。优先级排序可以以后再加。
 
 ## 4. transition 放在哪里
 
@@ -228,7 +281,7 @@ sequenceDiagram
 ### 事务 A · 领取
 
 1. `next_step` 读完就释放连接。`claim` 使用 [SQLiteTaskStore._transaction](../src/agent_core/workflow/sqlite_tasks.py) 的写事务，先取得 SQLite 写锁。进入事务后再次读取同一任务和步骤。检查阶段、支持类型、是否已有其他活跃步骤、当前持有人及到期条件。
-2. 条件领取必须限定任务号、步骤号、可领取状态和原代次。只能有一个赢家。第一次领取首个步骤时，向 `transition(state, event, *, retries_left)` 传入 `PENDING`、`CLAIMED` 和数据库中当前的修复余额。返回值是状态字符串，需要作为新任务状态保存。
+2. 条件领取必须限定任务号、步骤号、可领取状态和原代次。只能有一个赢家。第一次领取首个步骤时，用刚读到的 `WorkflowRun` 调用 `next_state = transition(run.status, WorkflowEvent.CLAIMED, retries_left=run.retries_left)`。从 `WorkflowState.PENDING` 进入 `WorkflowState.EXECUTING` 不消耗修复次数。写入 SQLite 时用 `next_state.value`。
 3. 步骤变为 `RUNNING`，写入 `owner`、递增后的 `epoch`、`lease_until`。同一事务内更新任务状态和版本，并登记事件。任何一处出错都要回滚。若前面已修改行，简单提前返回可能导致上下文管理器提交部分结果。
 4. 提交成功才能把 `Lease` 交给 Runner。Runner 调用 `get` 重读快照，再按票据精确找出这一步。若票据或任务版本已失效，就不要进入引擎。
 
@@ -328,27 +381,28 @@ sequenceDiagram
 
 当前 `engine.run` 内部生成 `turn_id`，`SessionManager` 自动保存与工作流提交分属不同事务。第一版无法保证跨进程崩溃后只调用一次引擎。若未来要自动恢复这段空隙，可讨论在领取阶段持久化尝试编号，再让引擎接收可追踪的关联信息。本次保持引擎接口不变。
 
+<a id="worker-tests"></a>
+
 ## 7. 按什么顺序手写和自测
 
-在 `agent-core` 目录运行下面两组已有测试。第一组验证真实的任务登记和表约束。第二组是第 05 题，写完 `transition` 前预期会抛出 `NotImplementedError`。
+在 `agent-core` 目录一次跑一组。[入口测试](../tests/workflow/test_workflow_worker.py)覆盖真实提交与领取、已有任务隔离和租约复核。[仓储测试](../tests/workflow/test_workflow_lease.py)使用独立临时库验证候选查询、并发领取和回滚。
 
 ```sh
-uv run --locked python -m unittest tests.test_task_board tests.test_workflow_schema -v
-uv run --locked python -m unittest tests.test_workflow_state.WorkflowStateTests.test_claim -v
+.venv/bin/python -m unittest tests.workflow.test_workflow_worker -v
+.venv/bin/python -m unittest tests.workflow.test_workflow_lease.NextStepTests.test_empty_queue_returns_none -v
+.venv/bin/python -m unittest tests.workflow.test_workflow_lease.NextStepTests.test_two_workers_can_read_the_same_step_without_claiming_it -v
+.venv/bin/python -m unittest tests.workflow.test_workflow_lease.ClaimTests -v
 ```
-
-建议把新测试放到 `tests/test_workflow_lease.py` 和 `tests/test_workflow_worker.py`。用 [prepare_database](../tests/sqlite_fixture.py) 创建临时数据库，沿用 [任务登记测试](../tests/test_task_board.py) 的真实 API 入口。不操作开发库，不调用付费模型。每个用例都给定时钟值，无需真的等租约到期。
 
 | 顺序 | 动手位置 | 测试输入与预期 |
 | --- | --- | --- |
-| 1 | [transition](../src/agent_core/workflow/state.py) | 先跑 test_claim，再验证 PATCH_READY、EXECUTION_BLOCKED、TEST_FAILED 和 VERIFIED |
-| 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_core/workflow/sqlite_worker.py) | 空库返回 None，提交后连续查两次都读到 execute-1，版本仍为 1，步骤仍未被领取 |
-| 3 | `claim` | 两个独立连接同时竞争，只有一个 Lease。失败者调用引擎次数为 0，赢家得到 EXECUTING、RUNNING 和版本 2 |
-| 4 | `finish` | 先用“没有候选”的结果验证 BLOCKED。重复 finish 返回 False，事件与版本不变。再验证有候选时只产生一个 verify-1 |
-| 5 | [EngineAgentExecutor](../src/agent_core/workflow/executor.py) | 在临时会话用固定模型返回 Call、Answer。核对四条消息同属一轮，回答正常且候选可以为空 |
-| 6 | [DefaultWorkflowRunner.run_once](../src/agent_core/workflow/worker.py) | 只调用一次。核对领取、执行一次、提交一次。队列空时既不执行也不等待 |
-| 7 | `renew` 与 `LeaseHeartbeat` | t=29 秒续租成功后旧截止点失效。另测恰好到期时拒绝续租，B 接管后 A 的迟到结果不能覆盖 |
-| 8 | `_verify` 与修复分支 | 启用 VERIFY。复盘版本 1～9，同一会话、两个 turn、两次验收、一次预算扣减。验证步骤不调用模型 |
-| 9 | `PollingWorker.run_forever` 与 `main` | 预先设置停止信号时不取任务。空闲等待可被唤醒。连续两步有进展时不额外等待。未实现错误不能被无限吞掉 |
+| 1 | `main → run_once → _claim_one` | 无候选时只查一次。未领到时多一次 `claim`。两种情况都不执行、不提交 |
+| 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_core/workflow/sqlite_worker.py) | 空库返回 `None`。提交后连续查两次都读到 `execute-1`，任务版本仍为 1 |
+| 3 | `claim → transition`，回到 `_claim_one → get` | 两个连接只有一人领到。赢家看到 `EXECUTING`、`RUNNING` 和版本 2。若新快照已失效，放弃执行 |
+| 4 | `_process → _execute` 和 [EngineAgentExecutor](../src/agent_core/workflow/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
+| 5 | `finish` 返回到 `run_once` | 一次提交受阻结果后返回 `True`，重复提交为 `False`。有候选时只产生一个 `verify-1` |
+| 6 | `PollingWorker.run_forever` | 用固定返回值测试。预先停止时不取任务，空闲等待可被唤醒，连续有进展时不等待 |
+| 7 | `renew` 与 `LeaseHeartbeat` | t=29 秒续租成功后旧截止点失效。恰好到期时拒绝续租，B 接管后 A 的迟到结果不能覆盖 |
+| 8 | `_verify` 与修复、审批分支 | 启用 `VERIFY`。复盘同一会话、两个 turn、两次验收、一次预算扣减。验证步骤不调用模型 |
 
-**最小里程碑**　先让两个手动调用的 `run_once` 分别返回 `True` 和 `False`。第一轮已记录“没有候选，任务受阻”，第二轮没有可领取的工作。验证真实流程后再打开常驻轮询。当前 `main` 只有方法定义，尚未注册可运行的命令入口。
+**后续完整调度的验证目标**是在同一个临时库里连续两次运行普通 `run_once(worker)`。首次提交受阻结果返回 `True`，第二次无工作可领返回 `False`。当前 `main` 每次创建新卡，只验证领取。

@@ -12,10 +12,7 @@ from agent_core.session.sqllite import SQLiteSessionStore
 from agent_core.session.sqllite.database import open_database
 from agent_core.session.summary_store import SummaryStore
 
-if __package__:  # python -m unittest tests.test_...
-    from .sqlite_fixture import prepare_database
-else:  # unittest discover -s tests
-    from sqlite_fixture import prepare_database
+from tests.sqlite_fixture import prepare_database
 
 
 class DatabaseTests(unittest.TestCase):

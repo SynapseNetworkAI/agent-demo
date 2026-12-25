@@ -417,7 +417,7 @@ def __exit__(self, exc_type, exc_value, traceback) -> None:
 
 ### 4.2 两次提问、四次模型决策、八条消息
 
-看 [两次连续提问的测试](../tests/test_session_manager.py) 中的 `test_two_questions_with_two_tool_calls_keep_message_order`。两次都打开 `study`，第一次直接回答，第二次先查磁盘再查内存。表中用 `t1`、`t2` 代替真实的 UUID。“模型决策”列用来说明执行步骤，数据库里没有这一列。
+看 [两次连续提问的测试](../tests/session/test_session_manager.py) 中的 `test_two_questions_with_two_tool_calls_keep_message_order`。两次都打开 `study`，第一次直接回答，第二次先查磁盘再查内存。表中用 `t1`、`t2` 代替真实的 UUID。“模型决策”列用来说明执行步骤，数据库里没有这一列。
 
 | turn_id | 本次提问中的模型决策 | position | role | call_id | 内容 |
 | --- | --- | --- | --- | --- | --- |
@@ -728,11 +728,11 @@ with TemporaryDirectory() as folder:
 ### 6.3 运行项目里的回归测试
 
 ```sh
-uv run python -m unittest discover -s tests -p 'test_*store.py' -v
-uv run python -m unittest discover -s tests -p 'test_session_manager.py' -v
+uv run python -m unittest discover -s tests/session -t . -p 'test_*store.py' -v
+uv run python -m unittest tests.session.test_session_manager -v
 ```
 
-优先阅读 [test_session_manager.py](../tests/test_session_manager.py) 的 `test_disabled_save_and_exceptions_preserve_last_success`，它验证关闭自动保存和异常退出都能保留上次成功的记录。再看 [test_turn_store.py](../tests/test_turn_store.py)，里面用真实的两个线程、独立连接和触发器验证并发、重复提交及回滚重试。
+优先阅读 [test_session_manager.py](../tests/session/test_session_manager.py) 的 `test_disabled_save_and_exceptions_preserve_last_success`，它验证关闭自动保存和异常退出都能保留上次成功的记录。再看 [test_turn_store.py](../tests/session/sqllite/test_turn_store.py)，里面用真实的两个线程、独立连接和触发器验证并发、重复提交及回滚重试。
 
 <a id="review"></a>
 

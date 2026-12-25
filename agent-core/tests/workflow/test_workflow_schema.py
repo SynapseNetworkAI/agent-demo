@@ -10,10 +10,7 @@ from agent_core.contracts import Message
 from agent_core.session.sqllite import SQLiteSessionStore
 from agent_core.session.sqllite.database import open_database
 
-if __package__:
-    from .sqlite_fixture import prepare_database
-else:
-    from sqlite_fixture import prepare_database
+from tests.sqlite_fixture import prepare_database
 
 
 class WorkflowSchemaTests(unittest.TestCase):

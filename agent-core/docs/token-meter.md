@@ -356,7 +356,7 @@ from agent_core.models.deepseek_usage import read_usage
 
 ## 5. 第三步，用 mock 数据验证
 
-在 **`tests/test_token_meter.py`** 手写以下测试。它们只依赖已有的 OpenAI SDK、标准库和仓库中的 JSON 文件。先验证能手算的边界，再检查两轮数据。
+在 **`tests/context/token_meter/test_token_meter.py`** 手写以下测试。它们只依赖已有的 OpenAI SDK、标准库和仓库中的 JSON 文件。先验证能手算的边界，再检查两轮数据。
 
 ```python
 import json
@@ -369,13 +369,13 @@ from agent_core.context.heuristic import HeuristicTokenMeter, count_tools, text_
 from agent_core.contracts import Message
 from agent_core.models.deepseek_usage import read_usage
 
-FIXTURE = Path(__file__).parent / "fixtures" / "deepseek_disk.json"
+FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "deepseek_disk.json"
 
 
 class TokenMeterTests(unittest.TestCase):
     def setUp(self):
         self.meter = HeuristicTokenMeter()
-        # 与 test_agent_loop.py 一样，恢复 SDK 类型及扩展字段，不访问网络。
+        # 与 test_deepseek_loop.py 一样，恢复 SDK 类型及扩展字段，不访问网络。
         data = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.first, self.second = [ChatCompletion.model_validate(row) for row in data]
 
@@ -431,14 +431,14 @@ class TokenMeterTests(unittest.TestCase):
         self.assertEqual(record.cache_hit, 0)
 ```
 
-从 `agent-core` 运行。第一个命令验证刚写的 5 个测试，第二个复用[引擎现有的离线回放](../tests/test_agent_loop.py)，检查加上观测代码后工具循环仍然能正常工作。
+从 `agent-core` 运行。第一个命令验证刚写的 5 个测试，第二个复用[引擎现有的离线回放](../tests/models/test_deepseek_loop.py)，检查加上观测代码后工具循环仍然能正常工作。
 
 ```sh
-uv run python -m unittest discover -s tests -p 'test_token_meter.py' -v
-uv run python -m unittest discover -s tests -p 'test_agent_loop.py' -v
+uv run python -m unittest tests.context.token_meter.test_token_meter -v
+uv run python -m unittest tests.models.test_deepseek_loop -v
 ```
 
-如果想看到两轮打印，`test_agent_loop.py` 的 `setUp` 里有 `patch("builtins.print")`。直接用调试器在 `read_usage(response.usage)` 的下一行暂停两次即可，不需要改测试或真实调用 DeepSeek。
+如果想看到两轮打印，`test_deepseek_loop.py` 的 `setUp` 里有 `patch("builtins.print")`。直接用调试器在 `read_usage(response.usage)` 的下一行暂停两次即可，不需要改测试或真实调用 DeepSeek。
 
 | 断点变量 | 第 1 次 | 第 2 次 |
 | --- | ---: | ---: |
