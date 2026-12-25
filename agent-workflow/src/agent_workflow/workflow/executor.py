@@ -49,6 +49,8 @@ class EngineAgentExecutor:
 
             # 在发送提示词前留下意图。SDK 运行期间没有工作流数据库写锁。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+            # 日志练习 3。进入 run 后即使抛 TimeoutError，也可能已经写文件。
+            # 用 invocation 关联脱敏的 UNKNOWN，不能把所有异常都标成可重试。
             result = session.run(prompt)
         except (HarnessError, TimeoutError, OSError) as exc:
             raise ExecutionInterrupted("自研 Agent 调用中断，请核对 SDK 会话和执行记录") from exc
@@ -62,5 +64,6 @@ class EngineAgentExecutor:
             run, step, invocation, session_id=result.session_id, turn_id=result.turn_id,
             answer=result.final_response, clock=self.now_ms,
         )
+        # 完成确认以后读取 Git 失败，恢复时只重新核验候选，保留原 COMPLETED。
         candidate = self.candidates.find(run, step) if self.candidates is not None else None
         return AgentResult(turn_id=turn_id, answer=result.final_response, candidate=candidate)

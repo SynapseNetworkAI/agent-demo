@@ -82,7 +82,9 @@ class SQLiteWorkerStore(SQLiteTaskStore):
               AND r.harness_profile = ?
               AND r.status IN ('PENDING', 'EXECUTING')
               AND (
-                  s.status = 'PENDING'
+                  -- 日志练习 4。当前不领取退避中的步骤。实现时还要允许已到期的
+                  -- next_retry_at，并在 claim 写入 RUNNING 的同一条 UPDATE 中清空它。
+                  (s.status = 'PENDING' AND s.next_retry_at IS NULL)
                   OR (r.status = 'EXECUTING' AND s.status = 'RUNNING'
                       AND (s.lease_until, s.lease_fraction) <= (?, ?))
               )
@@ -304,6 +306,8 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         with self._transaction(write=True) as db:
             # BEGIN IMMEDIATE 已经取得写锁。重新读任务和步骤，不能沿用执行前的快照。
             # LEFT JOIN 允许执行中断时没有已确认的轮次；成功提交候选则必须能匹配到它。
+            # 日志练习 5。恢复成功时只额外接受明确由本代采纳、配置和会话均匹配的
+            # COMPLETED。保留原本的票据检查，禁止直接去掉 t.epoch 的限制。
             run = db.execute("""
                 SELECT r.status, r.retries_left, r.candidate_sha, t.turn_id AS confirmed_turn_id
                 FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id

@@ -1,4 +1,4 @@
-"""一次性离线迁移工作流库。先备份，再在原文件内用一个事务将 Unix 毫秒改为东八区文本。"""
+"""离线迁移工作流库。备份后用一个事务升级时间列和执行日志，允许重复运行。"""
 
 import argparse
 import sqlite3
@@ -7,7 +7,22 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_workflow.db_time import TIME_COLUMNS, db_time, lease_parts
-from init_db import ROOT, database_path
+if __package__:
+    from .init_db import ROOT, database_path
+else:
+    from init_db import ROOT, database_path
+
+
+# 只为已知旧版本补列。旧表成功后曾覆盖追踪号，无法还原的原始 UUID 和 Worker 不做猜测。
+# 用旧 turn_id 作为迁移后的稳定标识，STARTED 的真实 SDK 轮次仍然未知。
+ATTEMPT_DEFAULTS = {
+    "invocation_id": "turn_id", "attempt_no": "1", "worker_id": "NULL",
+    "harness_profile": "(SELECT harness_profile FROM original.workflow_runs r "
+                       "WHERE r.run_id=workflow_agent_turns.run_id)",
+    "error_code": "NULL", "error_message": "NULL", "retryable": "0",
+    "finish_reason": "NULL", "result_ref": "NULL", "adopted_epoch": "NULL",
+}
+STEP_DEFAULTS = {"max_attempts": "3", "next_retry_at": "NULL"}
 
 
 def columns(db: sqlite3.Connection, table: str) -> dict[str, str]:
@@ -23,10 +38,10 @@ def check_database(db: sqlite3.Connection) -> None:
 
 
 def backup_database(path: Path) -> Path:
-    """调用方已经持有写锁。用单独的只读连接做一致性备份，保留迁移前的毫秒值。"""
+    """调用方已经持有写锁。用单独的只读连接备份，保留原始表结构和数据。"""
     folder = path.parent / "backups"
     folder.mkdir(mode=0o700, exist_ok=True)
-    backup = folder / f"{path.stem}-before-time-{datetime.now():%Y%m%d-%H%M%S-%f}.sqlite3"
+    backup = folder / f"{path.stem}-before-upgrade-{datetime.now():%Y%m%d-%H%M%S-%f}.sqlite3"
     backup.touch(mode=0o600, exist_ok=False)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source, \
             closing(sqlite3.connect(backup)) as dest:
@@ -41,15 +56,21 @@ def copy_table(db: sqlite3.Connection, table: str, fields: dict[str, str]) -> No
     names = list(fields)
     if table != "workflow_runs":  # workflow_runs.run_id 本身就是 rowid 的别名。
         names.insert(0, "rowid")
-    original_fields = {row[1] for row in db.execute(f'PRAGMA original.table_info("{table}")')}
+    original_fields = {row[1]: row[2].upper() for row in db.execute(f'PRAGMA original.table_info("{table}")')}
     selected = []
     for name in names:
-        if name == "sdk_session_id" and name not in original_fields:
+        if table == "workflow_agent_turns" and name == "turn_id" and "invocation_id" not in original_fields:
+            selected.append("CASE WHEN status = 'COMPLETED' THEN turn_id END")
+        elif table == "workflow_agent_turns" and name in ATTEMPT_DEFAULTS and name not in original_fields:
+            selected.append(ATTEMPT_DEFAULTS[name])
+        elif table == "workflow_steps" and name in STEP_DEFAULTS and name not in original_fields:
+            selected.append(STEP_DEFAULTS[name])
+        elif name == "sdk_session_id" and name not in original_fields:
             selected.append("(SELECT external_session_id FROM original.workflow_runs AS r "
                             "WHERE r.run_id=workflow_agent_turns.run_id)")
-        elif name == "lease_fraction":
+        elif name == "lease_fraction" and name not in original_fields:
             selected.append("lease_tail(lease_until)")
-        elif name in TIME_COLUMNS:
+        elif name in TIME_COLUMNS and original_fields.get(name) == "INTEGER":
             selected.append(f'to_time_text("{name}")')
         else:
             selected.append(f'"{name}"')
@@ -82,14 +103,19 @@ def migrate(path: Path) -> None:
         if existing - {(kind, name) for kind, name, _ in objects}:
             raise ValueError("发现额外的表、索引、视图或触发器，请先核对库结构")
         old = {table: columns(db, table) for table in tables}
-        if old.get("workflow_runs", {}).get("created_at") == "TEXT" and old != tables:
-            raise ValueError("时间列已经转换，请运行 infra/init_db.py 补齐执行凭据")
         if old == tables:
-            print("时间字段已经是文本，无需重复迁移")
+            print("时间字段与执行日志均已升级，无需重复迁移")
             return
+        integer_times = old["workflow_runs"].get("created_at") == "INTEGER"
         for table, fields in tables.items():
-            previous = {key: "INTEGER" if key in TIME_COLUMNS else kind
-                        for key, kind in fields.items() if key != "lease_fraction"}
+            previous = {key: "INTEGER" if integer_times and key in TIME_COLUMNS else kind
+                        for key, kind in fields.items() if not (integer_times and key == "lease_fraction")}
+            if table == "workflow_agent_turns" and "invocation_id" not in old[table]:
+                for name in ATTEMPT_DEFAULTS:
+                    previous.pop(name)
+            if table == "workflow_steps" and "max_attempts" not in old[table]:
+                for name in STEP_DEFAULTS:
+                    previous.pop(name)
             if "sdk_session_id" not in old[table]:
                 previous.pop("sdk_session_id", None)
             if old[table] != previous:
@@ -111,7 +137,7 @@ def migrate(path: Path) -> None:
         db.execute("DELETE FROM main.sqlite_sequence WHERE name='workflow_runs'")
         db.execute("INSERT INTO main.sqlite_sequence SELECT * FROM original.sqlite_sequence WHERE name='workflow_runs'")
         check_database(db)
-    print("时间字段迁移完成", path)
+    print("时间字段与执行日志迁移完成", path)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,15 @@
 # 按类或函数查找测试
 
+## 第 06 题怎样测试执行日志
+
+在 `agent-workflow/` 下先运行默认回归中的[执行日志约束](workflow/test_execution_journal.py)，再按[手写顺序](../docs/execution-journal.md)运行 [journal_lab](workflow/journal_lab.py)。后者包含 15 个练习用例，尚未写完时预期失败，默认回归不执行它们。测试只使用临时数据库，不调用模型。
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.test_execution_journal tests.test_init_db -v
+../.venv/bin/python -m unittest tests.workflow.journal_lab.LatestTests -v
+../.venv/bin/python -m unittest tests.workflow.journal_lab -v
+```
+
 分别在 `agent-harness` 和 `agent-workflow` 中按包名找测试，再按类或函数找文件。例如 [SummaryStrategy](../../agent-harness/src/agent_harness/context/summary/strategy.py) 的用例在 [context/summary/test_summary_strategy.py](../../agent-harness/tests/context/summary/test_summary_strategy.py)。同一个类的多个方法放在同一个测试文件里。
 
 ## 两个项目分别运行测试

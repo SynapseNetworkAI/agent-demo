@@ -119,7 +119,7 @@ sequenceDiagram
     end
 ```
 
-[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。前者用 SDK 返回的真实 `turn_id` 替换调用时的临时追踪号。后者保留追踪号，将仅会话内有效的数字轮次存为 `external_turn`。DeepSeek 第一次发送的只读权限命令不触发绑定。
+[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。DeepSeek 第一次发送的只读权限命令不触发绑定。
 
 [执行日志](../src/agent_workflow/workflow/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
 
@@ -177,14 +177,15 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 
 ```sql
 SELECT r.run_id, r.harness_profile, r.session_id, r.external_session_id,
-       t.step_id, t.sdk_session_id, t.status, t.turn_id, t.external_turn
+       t.step_id, t.attempt_no, t.epoch, t.invocation_id, t.sdk_session_id,
+       t.status, t.turn_id, t.external_turn, t.error_code, t.error_message
 FROM workflow_runs AS r
 LEFT JOIN workflow_agent_turns AS t ON t.run_id = r.run_id
 WHERE r.run_id = 17
-ORDER BY t.started_at, t.step_id;
+ORDER BY t.step_id, t.attempt_no;
 ```
 
 - SDK 已保存、日志尚为 STARTED 时，按 `sdk_session_id` 和原工作目录核实上次调用。会话库和工作流库不共享事务，不能把缺少回执当成没有执行。
 - 已有 COMPLETED 而步骤尚未提交时，保留绑定与凭据。Worker 对过期接管先暂停，不会自动重发。恢复策略仍需人工核对。
-- 旧工作流库在停止 Worker 后运行 `../.venv/bin/python infra/init_db.py`。它补充日志列、索引与字段说明，从旧版已绑定的记录回填句柄编号，不猜测未绑定任务的历史。
+- 旧文本时间库在停止 API 和 Worker 后运行 `../.venv/bin/python infra/init_db.py`，先备份再升级执行日志。未绑定任务不会自动重发。见[离线升级与恢复步骤](execution-journal.md)。
 - 练习入口见[下一步](next-steps.md)。[本地两轮测试](../tests/workflow/executor_lab.py) 在临时库构造修复步骤。[官方 SDK 回放](../tests/workflow/runtime_lab.py) 另启进程恢复会话。自动创建修复步骤、受控 Git 写入和 PR 交付仍需实现。

@@ -174,6 +174,8 @@ class DefaultWorkflowRunner:
         try:
             result = self._process(work)
         except ExecutionInterrupted as exc:
+            # 日志练习 3。以后由适配器携带 invocation_id 和 AttemptFailure，
+            # 先暂存在本轮局部变量。此处心跳仍在更新票据，不要拿 work.ticket 写失败。
             # SDK 可能已执行过工具，先请求暂停，不自动重发。其他异常继续向外传播。
             result = StepResult(event=None, error=str(exc))
         finally:
@@ -182,6 +184,8 @@ class DefaultWorkflowRunner:
 
         if ticket is None:
             return False
+        # 日志练习 3。若收到已登记尝试的失败证据，用 ticket 调用 record_failure
+        # 并直接返回。它会结束本次领取，不能继续走下面的 finish 重复提交。
         # 续租后 work.ticket 已过时。使用最后一张票据并重新取时，最终由数据库复核。
         return self.store.finish(ticket, now=self.now_ms(), result=result)
 
@@ -260,6 +264,9 @@ class DefaultWorkflowRunner:
                 WorkflowState.VERIFYING,
         ):
             raise ValueError("当前任务阶段不允许执行")
+        # 日志练习 5。仅对 EXECUTE 接入 latest + RecoveryManager.decide。
+        # 新代次可能只需采纳旧结果，不能仅凭 epoch 或租约到期判断是否重发。
+        # 尚未接入时保留下面的暂停保护，其他步骤也不能绕过各自的核验规则。
         if work.ticket.epoch > 1:
             return StepResult(
                 event=None,

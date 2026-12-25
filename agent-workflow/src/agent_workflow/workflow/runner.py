@@ -3,11 +3,26 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from .entities import Candidate, DeliveryOperation, VerificationReport, WorkflowRun, WorkflowStep
+from .entities import AttemptFailure, Candidate, DeliveryOperation, VerificationReport, WorkflowRun, WorkflowStep
 
 
 class ExecutionInterrupted(RuntimeError):
     """外部调用未得到可信结果。消息必须脱敏，Worker 只登记暂停，不自动重试。"""
+
+
+class AttemptInterrupted(ExecutionInterrupted):
+    """练习 3。已登记的尝试中断。适配器只描述事实，最终调度由持票的 Worker 决定。"""
+
+    invocation_id: str  # begin 的返回值，不能用会话编号或正在处理的步骤编号替代。
+    failure: AttemptFailure  # 仅携带可公开的分类和短句，不带 SDK 原始异常对象。
+
+    def __init__(self, invocation_id: str, failure: AttemptFailure) -> None:
+        """保存两个字段，交给父类的展示文案仅用 failure.error_message。
+
+        适配器尚未取得调用编号、失租或已有 COMPLETED 时不创建这个异常。
+        run_once 须先捕获本子类，再捕获通用 ExecutionInterrupted。
+        """
+        raise NotImplementedError("练习 3：携带本次调用编号和脱敏的失败事实")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

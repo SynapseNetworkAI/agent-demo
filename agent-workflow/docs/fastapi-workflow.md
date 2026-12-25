@@ -233,7 +233,7 @@ erDiagram
     sessions ||..o{ context_summaries : "按策略存检查点"
     workflow_runs ||--o{ workflow_steps : "执行与验收"
     workflow_runs ||--o{ workflow_outbox : "事件时间线"
-    workflow_steps ||--o| workflow_agent_turns : "外部 SDK 执行凭据"
+    workflow_steps ||--o{ workflow_agent_turns : "Agent 执行尝试"
     workflow_steps ||--o| workflow_candidates : "执行产出"
     workflow_candidates ||--o{ workflow_reports : "指定版本的验收"
     workflow_reports ||--o| workflow_approvals : "通过报告可供审批"
@@ -244,7 +244,7 @@ erDiagram
 | --- | --- |
 | `workflow_runs` / `WorkflowRun` | `run_id` 为整数主键。`session_id` 是唯一的逻辑标识。`submitted_by + request_id` 防重复提交。当前候选指针开始为空 |
 | `workflow_steps` / `WorkflowStep` | 主键为任务号和步骤号。`owner + epoch + lease_until` 表示谁在什么期限内有权提交。只有 EXECUTE 可记录轮次 |
-| `workflow_agent_turns` | 外部 SDK 每步一条执行凭据，记录轮次、租约代次、开始和完成状态 |
+| `workflow_agent_turns` | 每个执行步骤可登记多次尝试，按原代次和尝试序号追踪。[执行日志与恢复](execution-journal.md)说明失败原因、重试和采纳规则 |
 | `workflow_candidates` / `Candidate` | 每个执行步骤最多产生一个候选。先插入候选，再更新任务当前 SHA。旧候选保留 |
 | `workflow_reports` / `VerificationReport` | 报告绑定任务与候选。`checks_json` 对应 `CheckResult` 数组。PASS 至少要有一项，检查项齐全且全通过由验收器确认 |
 | `workflow_approvals` / `Approval` | 复合外键要求同任务、同候选、同报告且判定为 PASS。同一候选只记录一个最终决定 |

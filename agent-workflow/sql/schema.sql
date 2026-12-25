@@ -1,7 +1,8 @@
 -- SQLite 离线初始化。在 agent-workflow/ 执行以下两条命令。
 -- mkdir -p data
 -- sqlite3 -bail data/workflow.sqlite3 < sql/schema.sql
--- 可重复执行，保留已有记录。只补齐缺失的表和索引，刷新字段说明视图。
+-- 旧库先在 agent-workflow 目录离线运行 ../.venv/bin/python infra/init_db.py，直接执行此 SQL 不迁移旧主键。
+-- 同版本可重复执行，保留已有记录。只补齐缺失的表和索引，刷新字段说明视图。
 -- 在 DBeaver 中打开视图 column_descriptions，或按表名查询。
 -- SELECT * FROM column_descriptions WHERE table_name = 'workflow_steps' ORDER BY ordinal_position;
 
@@ -94,43 +95,84 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     updated_at     TEXT NOT NULL CHECK (updated_at IS datetime(updated_at, '+0 seconds')),  -- 步骤更新时间（UTC+8）
     -- 仅保留截止时间的小数部分，例如 09:00:00.203 对应 '203'。整秒和未领取时使用 '000'。
     lease_fraction TEXT NOT NULL DEFAULT '000' CHECK (lease_fraction GLOB '[0-9][0-9][0-9]'),  -- 租约毫秒尾数
+    -- 同一 EXECUTE 的技术尝试上限，含首次。实际次数从执行日志统计，不能直接使用 epoch。
+    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (typeof(max_attempts) = 'integer' AND max_attempts > 0),
+    -- 仅重新排队的执行步骤有值。按东八区整秒保存，毫秒目标向上取整，防止提前重试。
+    next_retry_at TEXT CHECK (next_retry_at IS datetime(next_retry_at, '+0 seconds')),
     PRIMARY KEY (run_id, step_id),
     UNIQUE (run_id, turn_id),
+    CHECK (next_retry_at IS NULL OR (kind = 'EXECUTE' AND status = 'PENDING')),
     CHECK (turn_id IS NULL OR kind = 'EXECUTE'),
     CHECK ((status = 'RUNNING' AND owner IS NOT NULL AND lease_until IS NOT NULL AND epoch > 0)
         OR (status <> 'RUNNING' AND owner IS NULL AND lease_until IS NULL AND lease_fraction = '000'))
 );
 CREATE INDEX IF NOT EXISTS workflow_claim ON workflow_steps(status, lease_until, lease_fraction, created_at);
 
--- 记录所有 SDK 的执行凭据。每个执行步骤只能登记一次调用意图。
+-- 一个 EXECUTE 可以对应多次尝试。先提交 STARTED 再调用 SDK，恢复和续租不生成新的尝试。
+-- 登记时同时受两条唯一性规则保护：同一领取代次最多一条，同一步内尝试序号不重复。
 CREATE TABLE IF NOT EXISTS workflow_agent_turns (
-    -- 所属任务，关联 workflow_runs.run_id。与 step_id 共同定位一次逻辑执行。
-    run_id      INTEGER NOT NULL,  -- 所属任务编号
-    -- 本次 SDK 调用关联的 EXECUTE 步骤。重领同一步应先核对原记录，避免重复调用。
-    step_id     TEXT NOT NULL,  -- 调用 SDK 的步骤编号
-    -- STARTED 时生成追踪号。自研完成时替换为引擎真实轮次号，DeepSeek 保留追踪号。
-    turn_id     TEXT NOT NULL UNIQUE,  -- 本地执行轮次编号
-    -- 登记意图时的租约代次，用于恢复核对。
-    epoch       INTEGER NOT NULL CHECK (epoch > 0),  -- 登记调用时的领取代次
-    -- STARTED 也包含结果尚不确定的调用，须人工核实，不能按失败自动重放。
-    status      TEXT NOT NULL CHECK (status IN ('STARTED', 'COMPLETED')),  -- 外部调用确认状态
-    -- 对应 SDK 最后一个 turn/end 的序号。外部编号可能只在该会话内唯一。
-    external_turn INTEGER,  -- 外部 SDK 轮次序号
-    -- 发给 SDK 的完整提示词字符数，按 len(prompt) 统计，与模型 Token 数分开计量。
-    prompt_chars INTEGER NOT NULL CHECK (prompt_chars >= 0),  -- 输入字符数
-    -- 最终回答的字符数，按 len(answer) 统计。结果尚未确认时为空，正文留在 SDK 中。
-    answer_chars INTEGER CHECK (answer_chars >= 0),  -- 回答字符数
-    -- 写入 STARTED 调用记录的时间，早于发送任务输入。此时尚不能确认远端已执行。
-    started_at     TEXT NOT NULL CHECK (started_at IS datetime(started_at, '+0 seconds')),  -- 调用登记时间（UTC+8）
-    -- 收到回答并写入 COMPLETED 的时间。仍处于 STARTED 时为空。
-    completed_at   TEXT CHECK (completed_at IS datetime(completed_at, '+0 seconds')),  -- 结果确认时间（UTC+8）
-    -- 登记意图时保存句柄 ID，便于中断核查。仅在 COMPLETED 后绑定到 workflow_runs。
-    sdk_session_id TEXT CHECK (sdk_session_id IS NULL OR length(trim(sdk_session_id)) > 0),  -- 本次调用的 SDK 会话编号
-    PRIMARY KEY (run_id, step_id),
+    -- 工单编号，与 step_id 一起指向原步骤。技术重试不创建新工单。
+    run_id INTEGER NOT NULL,
+    -- 步骤编号。修复轮使用新的 step_id，重新拥有该步骤的技术尝试预算。
+    step_id TEXT NOT NULL,
+    -- 仅 COMPLETED 有值。自研 SDK 使用真实轮次号，DeepSeek 沿用本地 invocation_id。
+    turn_id TEXT UNIQUE CHECK (turn_id IS NULL OR length(trim(turn_id)) > 0),
+    -- 首次登记这次尝试时的领取代次。接管只核对旧凭据，不改写原 epoch。
+    epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch > 0),
+    -- STARTED 已登记；COMPLETED 有成功回执；FAILED 已确认失败；UNKNOWN 需先核实。
+    status TEXT NOT NULL CHECK (status IN ('STARTED','COMPLETED','FAILED','UNKNOWN')),
+    -- 外部 SDK 轮次序号只在其会话内有意义。可能无法取得，不能自行推断。
+    external_turn INTEGER,
+    -- 提示词字符数，不记录原文，不等同于输入 Token 数。
+    prompt_chars INTEGER NOT NULL CHECK (prompt_chars >= 0),
+    -- 仅成功时记录最终回答的字符数。SDK 保留实际正文。
+    answer_chars INTEGER CHECK (answer_chars >= 0),
+    -- 占用本次尝试预算的时间。此时不能证明 SDK 已经收到输入。
+    started_at TEXT NOT NULL CHECK (started_at IS datetime(started_at, '+0 seconds')),
+    -- 本次状态落定的时间（含结果未明时的记录时间），不代表远端实际停止时间。
+    completed_at TEXT CHECK (completed_at IS datetime(completed_at, '+0 seconds')),
+    -- SDK 句柄。历史数据可能缺失，不能据此伪造首次绑定。
+    sdk_session_id TEXT CHECK (sdk_session_id IS NULL OR length(trim(sdk_session_id)) > 0),
+    -- 本次登记的稳定追踪号。更新成功回执时保留它，避免和 SDK 的 turn_id 混淆。
+    invocation_id TEXT NOT NULL UNIQUE CHECK (length(trim(invocation_id)) > 0),
+    -- 同一步内从 1 开始。中间可能有只核查不重发的代次，因此允许小于 epoch。
+    attempt_no INTEGER NOT NULL CHECK (typeof(attempt_no) = 'integer' AND attempt_no BETWEEN 1 AND epoch),
+    -- 发起尝试的 Worker。旧库没有可靠的持有人快照时保留 NULL。
+    worker_id TEXT CHECK (worker_id IS NULL OR length(trim(worker_id)) > 0),
+    -- 尝试时的执行配置快照，避免后续切换 Harness 时丢失原会话归属。
+    harness_profile TEXT NOT NULL CHECK (length(trim(harness_profile)) > 0),
+    -- 稳定的失败分类，用于恢复判断，禁止从异常文案猜测能否重试。
+    error_code TEXT CHECK (error_code IS NULL OR length(trim(error_code)) BETWEEN 1 AND 64),
+    -- 仅保存可展示的脱敏短句，不写堆栈、密钥、原始提示词或 SDK 响应。
+    error_message TEXT CHECK (error_message IS NULL OR
+        (length(trim(error_message)) > 0 AND length(error_message) <= 500)),
+    -- 1 表示已经证实失败且安全重做。超时、断电和失租本身不足以作为证据。
+    retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
+    -- SDK 的结束原因（例如 completed）。不要用它替代工作流的状态判断。
+    finish_reason TEXT CHECK (finish_reason IS NULL OR length(trim(finish_reason)) BETWEEN 1 AND 80),
+    -- 可审计的结果或核验凭据引用，实际文件和对话由受控存储管理。
+    result_ref TEXT CHECK (result_ref IS NULL OR length(trim(result_ref)) > 0),
+    -- 新持有人经核实采纳旧回执时填写。原始 epoch、尝试序号和调用 ID 均保留。
+    adopted_epoch INTEGER CHECK (adopted_epoch IS NULL OR
+        (typeof(adopted_epoch) = 'integer' AND adopted_epoch > epoch AND status = 'COMPLETED')),
+    PRIMARY KEY (run_id, step_id, epoch),
+    UNIQUE (run_id, step_id, attempt_no),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
-    CHECK ((status = 'STARTED' AND completed_at IS NULL AND answer_chars IS NULL)
-        OR (status = 'COMPLETED' AND completed_at IS NOT NULL AND answer_chars IS NOT NULL))
+    CHECK (completed_at IS NULL OR completed_at >= started_at),
+    CHECK (retryable = 0 OR status = 'FAILED'),
+    CHECK (
+        (status = 'STARTED' AND completed_at IS NULL AND turn_id IS NULL AND answer_chars IS NULL
+            AND error_code IS NULL AND error_message IS NULL)
+        OR (status = 'COMPLETED' AND completed_at IS NOT NULL AND turn_id IS NOT NULL
+            AND answer_chars IS NOT NULL AND error_code IS NULL AND error_message IS NULL)
+        OR (status IN ('FAILED','UNKNOWN') AND completed_at IS NOT NULL AND turn_id IS NULL
+            AND answer_chars IS NULL AND error_code IS NOT NULL AND error_message IS NOT NULL)
+    )
 );
+-- 只有已确认可重试的失败记录可以有多条。防止两个未决请求并存，或在成功后再次登记。
+-- 是否已到重试时间、是否有预算、当前持有者是否合法，仍须在登记事务中复查。
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_one_unresolved_or_final
+    ON workflow_agent_turns(run_id, step_id) WHERE retryable = 0;
 
 -- Candidate 记录执行步骤实际产出的提交。修复产生新提交后，旧报告不能证明新提交已通过。
 CREATE TABLE IF NOT EXISTS workflow_candidates (
@@ -293,17 +335,30 @@ VALUES
     ('workflow_steps', 11, 'updated_at', '步骤更新时间（UTC+8），领取、接管或提交结果时更新'),
     ('workflow_steps', 12, 'lease_fraction', '租约毫秒尾数，三位数字，与 lease_until 合起来判断到期'),
 
-    ('workflow_agent_turns',  1, 'run_id', '所属任务编号，与 step_id 共同标识一次执行'),
-    ('workflow_agent_turns',  2, 'step_id', '调用 SDK 的步骤编号，同一步只登记一次'),
-    ('workflow_agent_turns',  3, 'turn_id', '本地执行轮次编号，关联 workflow_steps.turn_id'),
-    ('workflow_agent_turns',  4, 'epoch', '登记调用时的领取代次，用于核验提交者的执行权'),
-    ('workflow_agent_turns',  5, 'status', '外部调用确认状态，STARTED 已登记，COMPLETED 已确认'),
-    ('workflow_agent_turns',  6, 'external_turn', '外部 SDK 轮次序号，取自 turn/end 通知'),
-    ('workflow_agent_turns',  7, 'prompt_chars', '输入字符数，按 len(prompt) 统计'),
-    ('workflow_agent_turns',  8, 'answer_chars', '回答字符数，未确认时为空'),
+    ('workflow_steps', 13, 'max_attempts', '同一步最多登记的 Agent 尝试数，含首次，与验收修复次数独立'),
+    ('workflow_steps', 14, 'next_retry_at', '最早可重新领取的整秒时间（UTC+8），未安排延迟重试时为空'),
+
+    ('workflow_agent_turns',  1, 'run_id', '所属任务编号，与步骤编号一起定位工作'),
+    ('workflow_agent_turns',  2, 'step_id', '调用 SDK 的执行步骤，同一步可以有多次尝试'),
+    ('workflow_agent_turns',  3, 'turn_id', '确认成功后的轮次标识，供步骤提交核对'),
+    ('workflow_agent_turns',  4, 'epoch', '登记时的领取代次，同一代次只能登记一次'),
+    ('workflow_agent_turns',  5, 'status', '执行尝试状态，已登记、成功、确定失败或结果未知'),
+    ('workflow_agent_turns',  6, 'external_turn', '外部 SDK 会话内的轮次序号'),
+    ('workflow_agent_turns',  7, 'prompt_chars', '输入字符数，不记录正文'),
+    ('workflow_agent_turns',  8, 'answer_chars', '回答字符数，未成功时为空'),
     ('workflow_agent_turns',  9, 'started_at', '调用登记时间（UTC+8），登记后才发送输入'),
-    ('workflow_agent_turns', 10, 'completed_at', '结果确认时间（UTC+8），STARTED 时为空'),
-    ('workflow_agent_turns', 11, 'sdk_session_id', '调用前记录的 SDK 句柄编号，确认结果后才能绑定到任务'),
+    ('workflow_agent_turns', 10, 'completed_at', '成功、失败或结果未知的记录时间（UTC+8）'),
+    ('workflow_agent_turns', 11, 'sdk_session_id', '调用前的 SDK 句柄，成功后才绑定到任务'),
+    ('workflow_agent_turns', 12, 'invocation_id', '一次尝试的固定追踪号，成功后也不替换'),
+    ('workflow_agent_turns', 13, 'attempt_no', '步骤内的实际尝试序号，从一开始'),
+    ('workflow_agent_turns', 14, 'worker_id', '发起调用的 Worker，旧库缺失时为空'),
+    ('workflow_agent_turns', 15, 'harness_profile', '发起调用时的执行配置'),
+    ('workflow_agent_turns', 16, 'error_code', '失败或结果未知的稳定分类'),
+    ('workflow_agent_turns', 17, 'error_message', '脱敏后的失败说明，至多五百字符'),
+    ('workflow_agent_turns', 18, 'retryable', '是否已有证据证明可以安全重做，仍需检查次数限制和时间'),
+    ('workflow_agent_turns', 19, 'finish_reason', '外部 SDK 的结束原因'),
+    ('workflow_agent_turns', 20, 'result_ref', '结果或核验凭据的受控引用'),
+    ('workflow_agent_turns', 21, 'adopted_epoch', '采纳旧成功凭据的领取代次，原始代次不变'),
 
     ('workflow_candidates',  1, 'run_id', '所属任务编号，与 candidate_sha 组成主键'),
     ('workflow_candidates',  2, 'candidate_sha', '候选提交号，完整 Git 提交哈希'),

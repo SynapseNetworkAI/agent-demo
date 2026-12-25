@@ -1,6 +1,6 @@
 # Agent Workflow
 
-[仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [测试索引](tests/README.md)
+[仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [执行日志与有限重试](docs/execution-journal.md) · [测试索引](tests/README.md)
 
 任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness 只读执行，以及使用独立会话库的自研 SDK。
 
@@ -24,13 +24,17 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 ## 时间格式与旧库迁移
 
-SQLite 的 14 个时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
+SQLite 的 15 个时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
 
 租约到期需要精确到毫秒。例如 `lease_until = '2026-12-25 11:09:10'`、`lease_fraction = '203'` 表示在该秒的第 203 毫秒到期。Worker 比较这两列，避免提前接管。`epoch` 是领取代次，首次领取为 1，接管后递增。
 
-只有旧版整数时间库需要迁移。先停止使用该库的 API 和 Worker，在 `agent-workflow/` 下执行以下命令，成功后再启动服务。
+旧库升级前先停止使用该库的 API 和 Worker，在 `agent-workflow/` 下按库版本选择命令。运行时不会自动改表。
 
 ```sh
+# 已是文本时间，旧执行日志每步一条，离线升级为每步多次尝试
+../.venv/bin/python infra/init_db.py
+
+# 更早的整数时间库，用这一条同时迁移时间和执行日志
 ../.venv/bin/python infra/migrate_timestamps.py
 ```
 
@@ -38,7 +42,7 @@ SQLite 的 14 个时间字段使用固定东八区（UTC+08:00），格式为 `y
 
 ## 查看字段说明
 
-在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。已有数据库可重新运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图，保留原表和数据。
+在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。完成升级后可重复运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图。
 
 ```sql
 SELECT column_name, description
@@ -63,7 +67,7 @@ ORDER BY ordinal_position;
 - 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
 - 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。当前只读预设约束工具操作，单独的目录本身不提供操作系统级隔离。
 - 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
-- `workflow_agent_turns` 只保存身份、外部轮次、状态、字符数与时间。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
+- `workflow_agent_turns` 按尝试保存调用编号和回执，预留失败分类、脱敏文案和采纳代次。首次调用可用，失败记录、自动重试与接管恢复见[手写练习](docs/execution-journal.md)。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
 - 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流根据本库的 SDK 执行凭据核验本轮结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
 
 ## 离线测试

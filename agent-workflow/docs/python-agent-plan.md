@@ -2,7 +2,7 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**当前进度为第 06 题的[独立心跳](workflow-recovery.md#heartbeat)。** 自研和 DeepSeek 两条 SDK 路径都已接入，`renew` 和 `finish` 可单独调试。`LeaseHeartbeat` 已接入 `run_once`，可用[短任务用例](next-steps.md)复习。后续练习按尝试记录错误和安全恢复。
+**第 06 题下一步是[执行日志与有限重试](execution-journal.md)。** 心跳、首次登记与成功确认已接入。按[调试顺序](next-steps.md)先手写 `latest`，再写重试策略、失败事务、到期领取和旧结果采纳。
 
 <a id="worker-path"></a>
 
@@ -22,7 +22,7 @@
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
 | 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
-| 11 | [执行记录与失败原因](workflow-recovery.md#recovery) | 分开记录每次尝试，复现 SDK 已完成而工作流缺少回执。旧代次只能补充诊断 |
+| 11 | [执行记录与失败原因](execution-journal.md) | [日志练习](../tests/workflow/journal_lab.py)的前三组验证按步骤读取、退避、失败分类和事务回滚 |
 | 12 | [并发接管](workflow-recovery.md#takeover) → 恢复与有限重试 | B 先赢得领取，再决定恢复、暂停或重试。恢复成功和结果未知时均不重发。技术重试与验收修复分开计数 |
 | 13 | `PollingWorker.run_forever` | 退避到期后重新竞争。等待时不持写锁，收到停止信号能退出 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |

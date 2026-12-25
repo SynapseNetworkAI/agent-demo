@@ -75,6 +75,9 @@ class DeepSeekHarnessExecutor:
 
             # 写入意图后再发任何输入。期间断电、超时或返回结果不明，都留下 STARTED 供核查。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+            # 日志练习 3。权限命令与业务输入属于同一次登记。区分权限被明确拒绝、
+            # 任务发送前的暂时失败、发送后没有可靠回执三种情况。保留 invocation，
+            # 只传递脱敏分类。失租或 begin 冲突不能标记成这次 SDK 执行失败。
             if run.external_session_id is None:
                 permission = session.run("/permission read-only")
                 if permission.finish_reason != "completed" or permission.session_id != session.id:

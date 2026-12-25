@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 DB_ZONE = timezone(timedelta(hours=8))
 TIME_COLUMNS = frozenset({
     "created_at", "updated_at", "started_at", "completed_at", "dispatched_at", "lease_until",
+    "next_retry_at",
 })
 
 

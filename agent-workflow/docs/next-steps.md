@@ -2,15 +2,14 @@
 
 [启动与安装](../README.md) · [原四天计划与 14 道题](python-agent-plan.md) · [自研 SDK 时序图](workflow-process.md#harness) · [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py)
 
-**[LeaseHeartbeat](../src/agent_workflow/workflow/worker.py) 已接入 `run_once`。** 单次 `renew` 已通过 [12 个续租测试](../tests/workflow/renew_lab.py)。从[双线程时序图](workflow-recovery.md#heartbeat)开始，在 PyCharm 调试[短任务用例](../tests/workflow/heartbeat_lab.py)，再验证两次续租，最后跟踪 `run_once` 的提交顺序。下面的命令从仓库根目录执行。
+**现在先手写 [ExecutionJournal.latest](../src/agent_workflow/workflow/turn_store.py)。** 打开[中断与重试教程](execution-journal.md)，先沿同一条尝试观察 `STARTED → COMPLETED`，再按 5 组练习补齐失败和接管逻辑。下面的命令从仓库根目录执行。
 
 ```sh
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.heartbeat_lab.LeaseHeartbeatTests.test_stop_before_first_tick_returns_original_ticket -v)
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.heartbeat_lab.LeaseHeartbeatTests -v)
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.heartbeat_lab.RunnerHeartbeatTests -v)
+(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_execution_journal -v)
+(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.journal_lab.LatestTests -v)
 ```
 
-11 个线程用例覆盖等待、续租、失租和异常清理，6 个调度用例检查调用顺序。下一步沿着 [ExecutionJournal](../src/agent_workflow/workflow/turn_store.py) 核对一次中断留下的记录。下面第 1～3 步可复习已有路径，第 4 步给出后续顺序。
+第一组应通过。第二组是待手写的验收用例，当前会提示 `NotImplementedError`。不用开服务或调用模型。需要复习时可看[心跳时序图](workflow-recovery.md#heartbeat)和下方第 1～3 步，第 4 步给出后续顺序。
 
 ## 第 1 步，观察 SDK 怎样返回一轮结果
 
@@ -71,8 +70,8 @@ flowchart TD
 | --- | --- | --- |
 | 1 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | 12 个练习用例全部通过。旧票据到期、过时或被接管都不能再续租 |
 | 2 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 模拟慢调用、最后一次续租正在写入和异常退出。停止后取最新票据给 `finish` |
-| 3 | [ExecutionJournal](../src/agent_workflow/workflow/turn_store.py) | 为每次尝试分别留存执行、失败与迟到凭据。失租不能覆盖新持有人的结果 |
-| 4 | [RecoveryManager 与 RetryPolicy](workflow-recovery.md#recovery) | 重新领取后才核对。已完成则采纳，未知则暂停，确认安全且有预算才重试 |
+| 3 | [执行日志与失败原因](execution-journal.md) | 先查最近一次登记，再写纯决策和失败事务。失租、重复提交、事件写入失败都不能部分落库 |
+| 4 | [有限重试与成功采纳](../tests/workflow/journal_lab.py) | 重试到期后再领取，采纳成功不增加尝试次数。最后接入 Worker，保持未知结果不重发 |
 | 5 | [PollingWorker.run_forever](workflow-worker.md#worker-tests) | 等待期间释放写锁。到达重试时间后重新参与领取，停止信号可唤醒等待 |
 | 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。确认旧调用停止后再切换 Harness，保留技术尝试次数 |
 | 7 | [独立验收与修复](python-agent/04-evaluation.md) | 增加 `VERIFY` 的领取与快照验证，再写 `_verify`。修复保留会话，新步骤有新的轮次号 |

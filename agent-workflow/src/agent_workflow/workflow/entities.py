@@ -21,7 +21,7 @@ AgentRole = Literal["Code Agent", "Core Agent", "Test Agent", "Docs Agent", "Ops
 class StepKind(StrEnum):
     """Worker 要做的工作。等待人工审批时没有需要占用 Worker 的步骤。"""
 
-    EXECUTE = "EXECUTE"  # 首次生成候选或根据失败报告修复，一步对应一次 run。
+    EXECUTE = "EXECUTE"  # 首次生成候选或根据报告修复。同一步可以有多次技术尝试。
     VERIFY = "VERIFY"  # 在独立环境检查指定候选。
     DELIVER = "DELIVER"  # 处理已授权的草稿 PR 写入意图。
     RECONCILE = "RECONCILE"  # 只查询已有操作的远端结果。
@@ -111,6 +111,68 @@ class WorkflowStep:
     error: str | None  # 可展示的失败或暂停原因，需脱敏。正常完成时可为空。
     created_at: int  # 步骤首次入队时间，同一步被接管后仍保留。
     updated_at: int  # 本步骤最近变更时间，例如领取或提交执行结果的时刻。
+    max_attempts: int = 3  # 单步技术尝试上限，含首次。与任务的 retries_left 分开计算。
+    next_retry_at: int | None = None  # 最早可再次领取的毫秒时刻。落库前向上取整到秒。
+
+
+class AttemptStatus(StrEnum):
+    """单次 SDK 调用的证据状态，独立于 WorkflowStep 和整张任务卡的状态。"""
+
+    STARTED = "STARTED"  # 已登记调用意图；不能证明 SDK 收到了任务。
+    COMPLETED = "COMPLETED"  # 已确认 SDK 回执；候选提交仍需独立核实。
+    FAILED = "FAILED"  # 有明确失败证据，只有 retryable 为真才可能重发。
+    UNKNOWN = "UNKNOWN"  # 结果不明，恢复时先查 SDK 和工作区，禁止盲目重发。
+
+
+class AttemptErrorCode(StrEnum):
+    """按失败发生的位置分类。不能仅根据某个异常类型断言外部没有副作用。"""
+
+    BEFORE_INPUT = "BEFORE_INPUT"  # 已证实业务输入没有发出。
+    PERMISSION_DENIED = "PERMISSION_DENIED"  # 权限不满足，重复发送不会修复配置。
+    SDK_REJECTED = "SDK_REJECTED"  # SDK 明确拒绝本次任务，需要区分永久与暂时错误。
+    TIMEOUT = "TIMEOUT"  # 发送后等待超时，可能已执行。
+    DISCONNECTED = "DISCONNECTED"  # 连接中断，缺少可信回执。
+    INVALID_RECEIPT = "INVALID_RECEIPT"  # 会话不匹配、结果缺失等。
+    INTERRUPTED = "INTERRUPTED"  # 重启后只能找到未确认的意图。
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AttemptFailure:
+    """适配器提供的脱敏失败证据。UNKNOWN 和可安全重试的 FAILED 必须分开。"""
+
+    status: AttemptStatus  # 仅允许 FAILED 或 UNKNOWN，调用方不可伪造成功。
+    error_code: AttemptErrorCode  # 机器可读分类，禁止从展示文案解析是否重试。
+    error_message: str  # 仅限脱敏短句，不存原始异常或响应体。
+    retryable: bool = False  # 只有确定未产生不可重复副作用才设为 True。
+    finish_reason: str | None = None  # SDK 提供的结束原因，未收到时为空。
+    result_ref: str | None = None  # 可供恢复核查的受控引用。
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentAttempt:
+    """workflow_agent_turns 的一行。按任务、步骤和登记代次定位，时间对外用毫秒。"""
+
+    run_id: int  # 工作流工单。
+    step_id: str  # 逻辑步骤，技术重试不另建步骤。
+    epoch: int  # 登记时的代次，采纳旧结果也不改写。
+    invocation_id: str  # 发出输入前分配的追踪号，成功与失败分支均沿用。
+    attempt_no: int  # 实际登记序号，从 1 开始，不随单纯接管递增。
+    status: AttemptStatus  # 本次调用的可信状态。
+    harness_profile: str  # 历史配置快照，避免不同 SDK 共用句柄。
+    worker_id: str | None  # 发起调用的 Worker，旧数据可能缺失。
+    sdk_session_id: str | None  # SDK 会话编号，未成功时不能直接绑定到工单。
+    turn_id: str | None  # 已确认的本地轮次号。
+    external_turn: int | None  # SDK 会话内的外部序号。
+    prompt_chars: int  # 输入字符数。
+    answer_chars: int | None  # 成功后记录的回答字符数。
+    started_at: int  # 调用登记时间。
+    completed_at: int | None  # 最近一次结论的时间，含结果不确定。
+    error_code: AttemptErrorCode | None  # 失败分类。
+    error_message: str | None  # 已脱敏的原因。
+    retryable: bool  # 安全重试的必要条件，另需核对预算和退避时间。
+    finish_reason: str | None  # SDK 结束原因。
+    result_ref: str | None  # 可核验的结果引用。
+    adopted_epoch: int | None  # 由哪一代持有人采纳了旧成功结果。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

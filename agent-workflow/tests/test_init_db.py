@@ -53,11 +53,21 @@ class InitDatabaseTests(unittest.TestCase):
         })
 
     def test_adds_sdk_receipt_to_existing_database_and_keeps_first_binding(self):
-        self.assertEqual(self.initialize().returncode, 0)
+        # 还原旧版复合主键，连同早期没有 sdk_session_id 的情况一起测试。
+        schema = (self.script.parents[1] / "sql/schema.sql").read_text(encoding="utf-8")
+        schema = "\n".join(line for line in schema.splitlines() if not line.strip().startswith(
+            ("max_attempts INTEGER", "next_retry_at TEXT", "CHECK (next_retry_at IS NULL")
+        ))
         with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript(schema)
             db.executescript("""
                 DROP VIEW column_descriptions;
-                ALTER TABLE workflow_agent_turns DROP COLUMN sdk_session_id;
+                DROP TABLE workflow_agent_turns;
+                CREATE TABLE workflow_agent_turns (
+                    run_id INTEGER, step_id TEXT, turn_id TEXT NOT NULL UNIQUE, epoch INTEGER,
+                    status TEXT, external_turn INTEGER, prompt_chars INTEGER, answer_chars INTEGER,
+                    started_at TEXT, completed_at TEXT, PRIMARY KEY(run_id, step_id)
+                );
                 INSERT INTO workflow_runs(session_id, external_session_id, harness_profile, submitted_by,
                     request_id, title, criteria, kind, priority, agent, repository, target_branch,
                     created_at, updated_at)
@@ -67,15 +77,30 @@ class InitDatabaseTests(unittest.TestCase):
                     SELECT run_id,'execute-1','EXECUTE',created_at,updated_at FROM workflow_runs;
                 INSERT INTO workflow_agent_turns(run_id, step_id, turn_id, epoch, status, prompt_chars, started_at)
                     SELECT run_id,step_id,'track',1,'STARTED',2,created_at FROM workflow_steps;
+                INSERT INTO workflow_steps(run_id, step_id, kind, created_at, updated_at)
+                    SELECT run_id,'execute-2','EXECUTE',created_at,updated_at FROM workflow_runs;
+                INSERT INTO workflow_agent_turns
+                    SELECT run_id,'execute-2','confirmed',3,'COMPLETED',7,2,3,created_at,updated_at FROM workflow_runs;
             """)
         for _ in range(2):
             result = self.initialize()
             self.assertEqual(result.returncode, 0, result.stderr)
         with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("""
-                SELECT session_id, external_session_id, sdk_session_id, t.status
-                FROM workflow_runs JOIN workflow_agent_turns t USING (run_id)
-            """).fetchall(), [("wf17", "sdk17", "sdk17", "STARTED")])
+                SELECT session_id, external_session_id, sdk_session_id, t.status, t.invocation_id,
+                       t.turn_id, t.attempt_no, t.epoch, t.harness_profile, t.worker_id, t.external_turn
+                FROM workflow_runs JOIN workflow_agent_turns t USING (run_id) ORDER BY t.step_id
+            """).fetchall(), [
+                ("wf17", "sdk17", "sdk17", "STARTED", "track", None, 1, 1, "ds_v1", None, None),
+                ("wf17", "sdk17", "sdk17", "COMPLETED", "confirmed", "confirmed", 1, 3, "ds_v1", None, 7),
+            ])
+            self.assertEqual(db.execute("SELECT DISTINCT max_attempts, next_retry_at FROM workflow_steps")
+                             .fetchall(), [(3, None)])
+        # 第二次运行无需重建或再备份。备份必须保留旧版尚未确认的临时编号。
+        backup, = (self.root / "backups").glob("*.sqlite3")
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertEqual(db.execute("SELECT turn_id FROM workflow_agent_turns WHERE status='STARTED'")
+                             .fetchone(), ("track",))
 
     def test_offline_initialization_rejects_missing_turn_id(self):
         # 模拟已有表缺字段。离线检查应发现问题，避免把损坏的库当作初始化成功。
