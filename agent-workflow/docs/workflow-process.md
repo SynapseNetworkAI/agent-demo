@@ -117,7 +117,7 @@ flowchart TD
 
 构造 `StepResult` 时按字段名传值，它的定义使用了 `kw_only=True`。注意从 [state.py](../src/agent_workflow/workflow/state.py) 找到 `WorkflowEvent`。这里要交回事件，`VERIFYING` 和 `BLOCKED` 是以后由状态机计算的任务阶段。
 
-等 [finish](../src/agent_workflow/workflow/sqlite_worker.py) 实现后，`run_once` 才能根据提交结果返回布尔值。即使本次记录的是受阻原因，只要结果成功写入，`run_once` 也会返回 `True`。整张工单能否进入验收要看已提交的事件。
+`run_once` 直接返回 [finish](../src/agent_workflow/workflow/sqlite_worker.py) 的提交结果。即使本次记录的是受阻原因，只要结果成功写入，`run_once` 也会返回 `True`。整张工单能否进入验收要看已提交的事件。
 
 **回答文本去哪里了？** `AgentResult.answer` 已经作为最后一条助手消息保存在会话里，`StepResult` 没有 `answer` 字段。即便回答包含一串像提交号的文字，也只能用执行器从受控工作区取得的候选作为验收依据。
 
@@ -134,7 +134,7 @@ flowchart TD
 
 先确认候选存在，再读取它的两个编号。与当前任务的 `run_id`、当前步骤的 `step_id` 分别比较。候选的真实性由 [CandidateReader](../src/agent_workflow/workflow/executor.py) 在受控工作区核实。不要要求新提交 B 的 SHA 等于快照中的旧 SHA。
 
-执行器抛出异常时走图中另一条路径。例如保存会话失败，调用方拿不到可信的 `AgentResult`。这时让异常向外传播，`run_once` 不会执行后面的 `finish`。工具可能已修改文件，恢复前需要核对。当前方法不自动重试，不调用 `_verify`、`transition` 或 `finish`。
+适配器把无法确认的执行结果报告为 `ExecutionInterrupted` 时，`run_once` 会把它转换成 `event=None` 的暂停结果，由 `finish` 记录 `STEP_PAUSED`。其他未处理异常向外传播，跳过 `finish`。工具可能已修改文件，恢复前需要核对。
 
 ### 5. 在 PyCharm 调试这一步
 
@@ -254,6 +254,6 @@ sequenceDiagram
 
 后续依次完成以下工作，再用独立练习库测试整条链路。
 
-1. 接入受控工作区和候选读取器，完成 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) 的结果提交和下一步入队。补齐续租与失租处理，默认 30 秒的租约可能早于模型调用结束。
+1. 用[调试测试](next-steps.md)观察 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) 的结果提交和下一步入队。后续补齐续租与失租处理，自研执行器默认 30 秒的租约可能早于模型调用结束。
 2. 注入独立验收器。`SQLiteWorkerStore.__init__` 目前只接受 `EXECUTE`，`_find_candidate` 只放行 `PENDING / EXECUTING`。开放验收时，要把 `VERIFY` 与 `VERIFYING` 配对，覆盖首次领取和过期接管。`claim` 也会复用这段查询。
 3. `_claim_one` 现在只接受 `EXECUTING` 快照。以后要按步骤类型核验相应的任务阶段，保留原有版本、持有人、代次、状态和期限检查。验收领取不能重复触发 `CLAIMED`。最后测试第一次调度提交候选、第二次调度验收、验收通过后等待人工批准。

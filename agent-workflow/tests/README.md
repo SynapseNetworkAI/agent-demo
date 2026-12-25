@@ -66,6 +66,7 @@
 | [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
 | [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
+| [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_finish.py](workflow/test_workflow_finish.py) | 执行凭据、候选登记、验收入队、重复提交与整批回滚 |
 | [工作流表](../sql/schema.sql) | [workflow/test_workflow_schema.py](workflow/test_workflow_schema.py) | 任务、逻辑会话编号和步骤的数据库约束 |
 | [FastAPI 路由和请求模型](../src/agent_workflow/api/main.py) | [api/test_task_api.py](api/test_task_api.py) | 接口参数和响应协议 |
 | [LocalTaskBoard](../src/agent_workflow/api/board.py) | [api/test_task_board.py](api/test_task_board.py) | 创建、重复提交和查询 |

@@ -13,6 +13,8 @@ from deepseek_harness import RunResult
 from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import load_settings
+from agent_workflow.workflow.entities import Candidate, StepStatus
+from agent_workflow.workflow.executor import CandidateReader
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
 from agent_workflow.workflow.store import StepResult
@@ -97,6 +99,27 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.factory.call_args.kwargs["cwd"],
                          str(self.profile.workspace_root / snapshot.run.session_id))
         self.factory.return_value.__exit__.assert_called_once()
+
+    def test_run_once_queues_verification_for_confirmed_candidate(self):
+        """从 run_once 单步调试到真实的 finish。只替换 SDK 和 Git 工作区读取器。"""
+        run_id = submit_task(self.worker, "patch", now=1)
+        reader = Mock(spec=CandidateReader)
+        reader.find.return_value = Candidate(
+            run_id=run_id, step_id="execute-1", candidate_sha="a" * 40,
+            source_branch="agent/test", diff_ref="diff-1", created_at=50,
+        )
+        executor = replace(self.executor, candidates=reader)
+        runner = replace(self.runner, executor=executor)
+
+        self.assertTrue(runner.run_once("A"))
+        snapshot = self.worker.get(run_id)
+        self.assertIs(snapshot.run.status, WorkflowState.VERIFYING)
+        self.assertEqual(snapshot.run.candidate_sha, reader.find.return_value.candidate_sha)
+        execute, verify = snapshot.steps
+        self.assertIs(execute.status, StepStatus.SUCCEEDED)
+        self.assertTrue(execute.turn_id)
+        self.assertEqual((verify.step_id, verify.status), ("verify-1", StepStatus.PENDING))
+        reader.find.assert_called_once()
 
     def test_followup_restores_same_session_instead_of_starting_another(self):
         work = self.claim()

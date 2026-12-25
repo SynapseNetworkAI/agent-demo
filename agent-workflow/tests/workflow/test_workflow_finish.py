@@ -1,0 +1,153 @@
+"""第 06 题 · 使用临时 SQLite 验证完成执行步骤的事务，不请求模型或修改真实队列。"""
+
+import sqlite3
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+
+from agent_workflow.database import open_database
+from agent_workflow.db_time import db_time
+from agent_workflow.workflow.entities import Candidate, StepKind, StepStatus
+from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.store import StepResult
+from agent_workflow.workflow.turn_store import ExecutionJournal
+from tests.sqlite_fixture import prepare_database
+from tests.workflow.test_workflow_lease import submit_task
+
+
+class FinishTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "tasks.sqlite3"
+        prepare_database(self.path)
+        self.db = self.enterContext(closing(open_database(self.path)))
+        self.store = SQLiteWorkerStore(self.path)
+        self.run_id = submit_task(self.store, "finish", now=1000)
+        self.ticket = self.store.claim(self.run_id, "execute-1", "A", now=2000, ttl=3001)
+        self.candidate = Candidate(
+            run_id=self.run_id, step_id="execute-1", candidate_sha="a" * 40,
+            source_branch="agent/test", diff_ref="diff-1", created_at=3000,
+        )
+        self.result = StepResult(event=WorkflowEvent.PATCH_READY, turn_id="t1", candidate=self.candidate)
+
+    def confirm_turn(self, result):
+        """模拟 SDK 返回成功。使用和两个适配器相同的日志，先确认轮次再调用 finish。"""
+        snapshot = self.store.get(self.run_id)
+        step = snapshot.steps[-1]
+        journal = ExecutionJournal(self.path)
+        invocation = journal.begin(snapshot.run, step, "sdk-17", "修复告警", lambda: result.candidate.created_at)
+        journal.complete(snapshot.run, step, invocation, session_id="sdk-17", turn_id=result.turn_id,
+                         answer="已完成", clock=lambda: result.candidate.created_at)
+
+    def test_patch_ready_completes_execute_and_queues_verify(self):
+        """在 finish 前后分别查看快照。完成执行只创建验收步骤，不运行验收器。"""
+        self.confirm_turn(self.result)
+        before = self.store.get(self.run_id)
+        self.assertTrue(self.store.finish(self.ticket, now=4000, result=self.result))
+        after = self.store.get(self.run_id)
+
+        self.assertEqual(after.run, replace(before.run, status=WorkflowState.VERIFYING, version=3,
+                                            candidate_sha=self.candidate.candidate_sha, updated_at=4000))
+        self.assertEqual(after.candidate, self.candidate)
+        execute, verify = after.steps
+        self.assertEqual(execute, replace(before.steps[0], status=StepStatus.SUCCEEDED, turn_id="t1",
+                                          owner=None, lease_until=None, updated_at=4000))
+        self.assertEqual((verify.step_id, verify.kind, verify.status, verify.epoch),
+                         ("verify-1", StepKind.VERIFY, StepStatus.PENDING, 0))
+        self.assertIsNone(verify.turn_id)
+        self.assertIsNone(self.store.next_step(now=6000))  # 当前 Worker 只领取 EXECUTE。
+        events = self.store.events(self.run_id, after_seq=0, limit=10)
+        self.assertEqual([(e.seq, e.event_type, e.run_version) for e in events],
+                         [(1, "SUBMITTED", 1), (2, "CLAIMED", 2), (3, "PATCH_READY", 3)])
+        self.assertFalse(self.store.finish(self.ticket, now=4001, result=self.result))
+        self.assertEqual(self.store.get(self.run_id), after)
+
+    def test_stale_or_expired_ticket_cannot_publish_a_candidate(self):
+        self.confirm_turn(self.result)
+        before = self.store.get(self.run_id)
+        for change in (dict(owner="B"), dict(epoch=2), dict(run_version=1), dict(lease_until=5002)):
+            with self.subTest(change=change):
+                self.assertFalse(self.store.finish(replace(self.ticket, **change), now=4000, result=self.result))
+        # 同一秒内，恰好到期时失效，提前 1 毫秒仍有效。
+        self.assertFalse(self.store.finish(self.ticket, now=5001, result=self.result))
+        self.assertEqual(self.store.get(self.run_id), before)
+        self.assertTrue(self.store.finish(self.ticket, now=5000, result=self.result))
+
+    def test_patch_needs_a_confirmed_turn_for_this_execution(self):
+        with self.assertRaisesRegex(ValueError, "轮次凭据"):
+            self.store.finish(self.ticket, now=4000, result=self.result)
+        self.confirm_turn(self.result)
+        with self.db:
+            self.db.execute("UPDATE workflow_agent_turns SET sdk_session_id='another-session'")
+        with self.assertRaisesRegex(ValueError, "轮次凭据"):
+            self.store.finish(self.ticket, now=4000, result=self.result)
+        self.assertIsNone(self.store.get(self.run_id).candidate)
+
+    def test_invalid_evidence_cannot_advance_the_task(self):
+        self.confirm_turn(self.result)
+        before = self.store.get(self.run_id)
+        for invalid in (
+            replace(self.result, turn_id=None), replace(self.result, turn_id="other"),
+            replace(self.result, candidate=None), replace(self.result, error="冲突"),
+            replace(self.result, candidate=replace(self.candidate, run_id=self.run_id + 1)),
+            replace(self.result, candidate=replace(self.candidate, step_id="execute-2")),
+            replace(self.result, candidate=replace(self.candidate, candidate_sha="abc123")),
+            replace(self.result, candidate=replace(self.candidate, diff_ref=" ")),
+            replace(self.result, event=WorkflowEvent.VERIFIED),
+            replace(self.result, event=WorkflowEvent.EXECUTION_BLOCKED),
+        ):
+            with self.subTest(result=invalid), self.assertRaises(ValueError):
+                self.store.finish(self.ticket, now=4000, result=invalid)
+        self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_concurrent_finish_only_one_commits(self):
+        self.confirm_turn(self.result)
+        barrier = Barrier(2)
+
+        def finish():
+            # 每次 finish 独立打开连接。两个线程使用同一张仍有效的票据。
+            barrier.wait(timeout=5)
+            return self.store.finish(self.ticket, now=4000, result=self.result)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(finish) for _ in range(2)]
+            self.assertCountEqual([job.result() for job in futures], [True, False])
+        after = self.store.get(self.run_id)
+        self.assertEqual((after.run.version, after.last_seq, len(after.steps)), (3, 3, 2))
+
+    def test_event_failure_rolls_back_candidate_and_verify_step(self):
+        self.confirm_turn(self.result)
+        before = self.store.get(self.run_id)
+        # 故意让最后一条 SQL 失败，前面已经成功的 INSERT 和 UPDATE 都应撤销。
+        self.db.execute("""CREATE TRIGGER fail_event BEFORE INSERT ON workflow_outbox
+                           BEGIN SELECT RAISE(ABORT, '模拟事件写入失败'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.finish(self.ticket, now=4000, result=self.result)
+        self.assertEqual(self.store.get(self.run_id), before)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_candidates").fetchone()[0], 0)
+        self.db.execute("DROP TRIGGER fail_event")
+        self.assertTrue(self.store.finish(self.ticket, now=4001, result=self.result))
+
+    def test_repair_keeps_previous_candidate_and_does_not_spend_another_retry(self):
+        self.confirm_turn(self.result)
+        self.store.finish(self.ticket, now=4000, result=self.result)
+        # 模拟将来的验收失败事务已经批准最后一次修复，修复时不应再次扣减预算。
+        with self.db:
+            self.db.execute("UPDATE workflow_steps SET status='SUCCEEDED' WHERE step_id='verify-1'")
+            self.db.execute("UPDATE workflow_runs SET status='EXECUTING', retries_left=0, version=5")
+            self.db.execute("""INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
+                               VALUES (?, 'execute-2', 'EXECUTE', ?, ?)""",
+                            (self.run_id, db_time(5000), db_time(5000)))
+        ticket = self.store.claim(self.run_id, "execute-2", "B", now=6000, ttl=3000)
+        repair = replace(self.candidate, step_id="execute-2", candidate_sha="b" * 64, created_at=7000)
+        result = replace(self.result, turn_id="t2", candidate=repair)
+        self.confirm_turn(result)
+        self.assertTrue(self.store.finish(ticket, now=8000, result=result))
+        after = self.store.get(self.run_id)
+        self.assertEqual((after.candidate, after.run.retries_left, after.steps[-1].step_id),
+                         (repair, 0, "verify-2"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_candidates").fetchone()[0], 2)

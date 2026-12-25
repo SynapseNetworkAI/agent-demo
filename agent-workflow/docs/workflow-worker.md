@@ -59,9 +59,9 @@ flowchart TD
 
 首次领取后应看到 `任务=EXECUTING，版本=2` 和 `状态=RUNNING，owner=worker-01，epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。自研执行器默认租期为 30 秒，DeepSeek 的租期为请求超时加 60 秒。断点停留太久可能导致核验时租约已过期。
 
-**下一处手写练习是 `finish` 的 `PATCH_READY` 分支。** `_process` 已接通 Agent 执行。首轮成功后重新查询任务，检查 `external_session_id`。即使已有完整回答，没有可核验的候选时任务也会进入 `BLOCKED`。完整流程只有 `finish` 成功提交后才返回 `True`。
+**先调试一次 [finish 的成功分支](next-steps.md)。** 首轮成功后重新查询任务，检查 `external_session_id`。有可核验的候选时，`finish` 会登记验收步骤。仅有完整回答时，任务会进入 `BLOCKED`。两种结果成功提交后都会返回 `True`。
 
-**断点 7**　在 `result = self._process(work)` 处展开 `work.step.kind`。按[分派流程图和引擎时序图](workflow-process.md)先写 `_process`，再用[分组测试](workflow-process.md#tests)分别验证执行和验收。后续再接 `finish`、常驻循环和心跳。以下章节同时描述了这些设计目标。
+**断点 7**　在 `result = self._process(work)` 处展开 `work.step.kind`。按[分派流程图和引擎时序图](workflow-process.md)进入 `_execute`，返回后查看 `result.event`，再步入 `finish`。下文的验收、常驻循环和心跳仍是后续设计。
 
 ## 1. 谁在轮询什么
 

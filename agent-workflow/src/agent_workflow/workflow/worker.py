@@ -2,7 +2,7 @@
 
 按正常顺序从 SQLite 队列领取一步。需要测试数据时，启动参数 --add 会先登记一张卡。
 沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
-导入模块不会写入数据库。候选提交与独立验收仍为手写练习，见 docs/workflow-worker.md。
+导入模块不会写入数据库。执行步骤可提交候选并登记验收步骤，独立验收仍为手写练习。
 """
 
 import argparse

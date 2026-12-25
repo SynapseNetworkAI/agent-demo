@@ -4,13 +4,14 @@
 任务级状态在 workflow_runs，单步执行权在 workflow_steps，时间线在 workflow_outbox。
 设计、字段示例和故障推演见 docs/workflow-worker.md。
 """
+import re
 import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from ..db_time import lease_parts
+from ..db_time import db_time, lease_parts
 from . import state
-from .entities import StepKind, StepStatus, WorkflowStep
+from .entities import Candidate, StepKind, StepStatus, WorkflowStep
 from .sqlite_tasks import SQLiteTaskStore, _step
 from .state import WorkflowEvent, WorkflowState
 from .store import Lease, StepResult
@@ -184,72 +185,109 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         raise NotImplementedError("练习 06：给仍有效的租约续期")
 
     def finish(self, ticket: Lease, *, now: int, result: StepResult) -> bool:
-        """短事务 B。只允许当前有效的执行者提交一次，迟到或重复结果返回 False。
+        """提交一次 EXECUTE 的结果。返回 True 表示本步骤已落库，整张工单可能仍在等待验收。
 
-        先重读并核对票据，再核对步骤种类、事件与证据的归属。有效事件交给
-        transition 计算下一状态。候选先写入候选表，再更新任务的候选指针。
-        若确实进入修复分支，才在这里扣一次修复余额。最后完成当前步骤、清空
-        owner 和 lease_until、保留 epoch，并原子保存任务版本、后续步骤和事件。
-
-        没有合法迁移的基础设施错误可用 event=None 暂停，记录 FAILED 与脱敏
-        原因，不伪造状态机事件。非法证据要回滚并明确报错，不能当成正常竞争失败。
-        本方法不负责保存会话，也不调用模型或其他外部服务。
+        run_once 在模型调用结束后才进入这里。过期、被接管或重复提交返回 False。
+        证据不匹配或数据库写入失败时抛出异常，整个事务回滚。这里不调用模型或验收器。
         """
-        # 两种执行器都从工作流的执行记录核对结果。有回答但没有候选时正常受阻，
-        # 接管后证据不明时暂停。下面的候选登记、验收分支继续留给你手写。
-        if result.event is None or result.event is WorkflowEvent.EXECUTION_BLOCKED:
-            return self._stop_execution(ticket, now=now, result=result)
-
-        # 练习 06。先模仿下面的事务重验，再处理 PATCH_READY。切记等候选入库后
-        # 才能更新 candidate_sha，并在同一事务插入 verify-1，切勿在这里调用模型。
-        # 后续增加 VERIFIED、TEST_FAILED 和修复轮，验证预算只在真的创建修复时扣减。
-        raise NotImplementedError("练习 06：提交有效候选并安排独立验收")
-
-    def _stop_execution(self, ticket: Lease, *, now: int, result: StepResult) -> bool:
-        """只处理无候选的停止路径。保留真实轮次，但不生成 VERIFY 或 PR。"""
-        timestamp, fraction = lease_parts(now)
+        # 1. 到期瞬间票据已经失效。数据库保存到秒，租约还要核对三位毫秒尾数。
+        if ticket.lease_until <= now:
+            return False
+        timestamp = db_time(now)
         with self._transaction(write=True) as db:
-            row = db.execute("""
-                SELECT r.retries_left, r.external_session_id
-                FROM workflow_steps s JOIN workflow_runs r ON r.run_id=s.run_id
-                WHERE s.run_id=? AND s.step_id=? AND s.kind='EXECUTE' AND s.status='RUNNING'
-                  AND s.owner=? AND s.epoch=? AND (s.lease_until, s.lease_fraction) > (?, ?) AND r.version=?
-                  AND r.status='EXECUTING' AND r.harness_profile=?
-            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch, timestamp, fraction,
-                  ticket.run_version, self.profile)).fetchone()
-            if row is None or ticket.lease_until <= now:
+            # BEGIN IMMEDIATE 已经取得写锁。重新读任务和步骤，不能沿用执行前的快照。
+            # LEFT JOIN 允许执行中断时没有已确认的轮次；成功提交候选则必须能匹配到它。
+            run = db.execute("""
+                SELECT r.status, r.retries_left, r.candidate_sha, t.turn_id AS confirmed_turn_id
+                FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id
+                LEFT JOIN workflow_agent_turns t
+                  ON t.run_id = s.run_id AND t.step_id = s.step_id AND t.epoch = s.epoch
+                 AND t.sdk_session_id = r.external_session_id AND t.status = 'COMPLETED'
+                WHERE s.run_id = ? AND s.step_id = ? AND s.kind = 'EXECUTE' AND s.status = 'RUNNING'
+                  AND s.owner = ? AND s.epoch = ? AND (s.lease_until, s.lease_fraction) = (?, ?)
+                  AND r.version = ? AND r.status = 'EXECUTING' AND r.harness_profile = ?
+            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch,
+                  *lease_parts(ticket.lease_until), ticket.run_version, self.profile)).fetchone()
+            if run is None:
                 return False
-            if result.candidate or result.report or result.operation:
-                raise ValueError("受阻步骤不能携带候选、报告或交付凭据")
-            if result.turn_id is not None:
-                # 统一消费已确认的凭据。工单、步骤、租约代次、轮次及 SDK 会话必须全部匹配。
-                evidence = db.execute("""
-                    SELECT 1 FROM workflow_agent_turns WHERE run_id=? AND step_id=?
-                      AND turn_id=? AND epoch=? AND status='COMPLETED' AND sdk_session_id=?
-                """, (ticket.run_id, ticket.step_id, result.turn_id, ticket.epoch,
-                      row["external_session_id"])).fetchone()
-                if not evidence:
-                    raise ValueError("找不到本次执行的轮次凭据")
 
-            # 接管时缺证据只记录暂停，不伪造模型已经执行的事实。任务阶段保持不变。
-            status = WorkflowState.EXECUTING
-            event = "STEP_PAUSED"
-            if result.event is not None:
-                status = state.transition(status, result.event, retries_left=row["retries_left"])
-                event = result.event.value
-            reason = result.error or "未取得可验收的候选提交"
+            # 2. Worker 提交的是步骤证据。任务状态由状态机决定，不能直接信任传入的结果。
+            if result.report is not None or result.operation is not None:
+                raise ValueError("执行步骤不能携带验收报告或交付凭据")
+            if result.turn_id is not None and result.turn_id != run["confirmed_turn_id"]:
+                raise ValueError("找不到本次执行的轮次凭据")
+
+            current = WorkflowState(run["status"])
+            candidate_sha = run["candidate_sha"]  # 修复受阻时保留上一版候选，不能清空。
+            if result.event is WorkflowEvent.PATCH_READY:
+                if not result.turn_id or result.candidate is None or result.error is not None:
+                    raise ValueError("PATCH_READY 需要已确认的轮次和候选，不能同时携带错误")
+                # 先登记候选，workflow_runs.candidate_sha 的外键才能指向该提交。
+                self._save_candidate(db, ticket, result.candidate)
+                candidate_sha = result.candidate.candidate_sha
+                step_status = StepStatus.SUCCEEDED
+                error = None
+                detail = f"候选提交 {candidate_sha} 已登记，等待独立验收"
+            elif result.event is None or result.event is WorkflowEvent.EXECUTION_BLOCKED:
+                if result.candidate is not None:
+                    raise ValueError("暂停或受阻的步骤不能携带候选")
+                step_status = StepStatus.FAILED
+                error = result.error or "未取得可验收的候选提交"
+                detail = error
+            else:
+                raise ValueError(f"执行步骤不支持事件 {result.event}")
+
+            # 3. 暂停只写时间线，保留任务阶段。其余事件交给已有状态机。
+            # 例如 execute-1 的状态是 SUCCEEDED，任务的下一阶段是 VERIFYING。
+            if result.event is None:
+                new_state = current
+                event_type = "STEP_PAUSED"
+            else:
+                new_state = state.transition(current, result.event, retries_left=run["retries_left"])
+                event_type = result.event.value
+
+            # 4. 结束本次领取。保留 epoch 和轮次供追溯，释放持有人和截止时间。
             db.execute("""
-                UPDATE workflow_steps SET status='FAILED', owner=NULL, lease_until=NULL, lease_fraction='000',
-                    turn_id=?, error=?, updated_at=? WHERE run_id=? AND step_id=?
-            """, (result.turn_id, reason, timestamp, ticket.run_id, ticket.step_id))
+                UPDATE workflow_steps SET status = ?, owner = NULL, lease_until = NULL,
+                    lease_fraction = '000', turn_id = ?, error = ?, updated_at = ?
+                WHERE run_id = ? AND step_id = ?
+            """, (step_status, result.turn_id, error, timestamp, ticket.run_id, ticket.step_id))
             db.execute("""
-                UPDATE workflow_runs SET status=?, version=version+1, updated_at=? WHERE run_id=?
-            """, (status, timestamp, ticket.run_id))
+                UPDATE workflow_runs SET status = ?, candidate_sha = ?, version = version + 1, updated_at = ?
+                WHERE run_id = ?
+            """, (new_state, candidate_sha, timestamp, ticket.run_id))
+
+            # 5. 只登记下一步，由后续调度独立领取。完成执行不消耗修复预算。
+            if result.event is WorkflowEvent.PATCH_READY:
+                # execute-1 对应 verify-1，修复步骤 execute-2 对应 verify-2。
+                verify_id = "verify-" + ticket.step_id.removeprefix("execute-")
+                db.execute("""
+                    INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (ticket.run_id, verify_id, StepKind.VERIFY, timestamp, timestamp))
+
+            # 6. 事件写入失败也必须撤销候选、任务更新和验收步骤。异常交给事务上下文回滚。
             db.execute("""
                 INSERT INTO workflow_outbox
                     (event_id, run_id, seq, event_type, run_version, detail, created_at)
-                SELECT ?, ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?
-                FROM workflow_outbox WHERE run_id=?
-            """, (str(uuid4()), ticket.run_id, event, ticket.run_version + 1,
-                  reason, timestamp, ticket.run_id))
-            return True
+                SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ?
+                FROM workflow_outbox WHERE run_id = ?
+            """, (str(uuid4()), ticket.run_id, event_type, ticket.run_version + 1,
+                  detail, timestamp, ticket.run_id))
+        return True
+
+    @staticmethod
+    def _save_candidate(db: sqlite3.Connection, ticket: Lease, candidate: Candidate) -> None:
+        """复用 finish 的连接。只接受本次执行产生的候选，不覆盖旧版本的记录。"""
+        if candidate.run_id != ticket.run_id or candidate.step_id != ticket.step_id:
+            raise ValueError("候选不属于当前任务和执行步骤")
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate.candidate_sha):
+            raise ValueError("候选需要完整的 Git 提交号")
+        if not candidate.source_branch.strip() or not candidate.diff_ref.strip():
+            raise ValueError("候选必须包含源分支和差异引用")
+        db.execute("""
+            INSERT INTO workflow_candidates
+                (run_id, candidate_sha, step_id, source_branch, diff_ref, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (candidate.run_id, candidate.candidate_sha, candidate.step_id,
+              candidate.source_branch, candidate.diff_ref, db_time(candidate.created_at)))
