@@ -1,6 +1,6 @@
 # AgentFlow 前端约定
 
-适用于 `agent-web/` 全部代码。开始前先阅读仓库和本目录中存在的 `llms.txt`，再核对 [FastAPI 契约](../agent-core/src/agent_core/api/schemas.py)。
+适用于 `agent-web/` 全部代码。开始前先阅读仓库和本目录中存在的 `llms.txt`，再核对 [FastAPI 契约](../agent-workflow/src/agent_workflow/api/schemas.py)。
 
 ## 交互
 

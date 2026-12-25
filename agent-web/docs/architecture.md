@@ -1,6 +1,6 @@
-# 架构设计 · 看板如何接入 agent-core
+# 架构设计 · 看板如何接入 agent-workflow
 
-[返回首页](../README.md) · [前端规则](../AGENTS.md) · [后端架构与表关系](../../agent-core/docs/fastapi-workflow.md)
+[返回首页](../README.md) · [前端规则](../AGENTS.md) · [后端架构与表关系](../../agent-workflow/docs/fastapi-workflow.md)
 
 ## 已接通的路径
 
@@ -13,7 +13,7 @@ sequenceDiagram
     U->>C: CreateTask 对象，同一命令复用 request_id
     C->>A: POST /api/tasks
     A->>D: create，校验提交人和请求编号
-    D->>D: 同一事务保存空会话、任务、步骤、事件
+    D->>D: 同一事务保存带会话编号的任务、步骤、事件
     D-->>A: WorkflowRun
     A-->>C: 202 TaskReceipt
     C-->>U: 打开服务端返回编号对应的详情
@@ -33,15 +33,15 @@ FastAPI 成功受理后，任务在 SQLite 中处于 `PENDING`，第一个 `exec
 
 | 文件 | 核心职责 |
 | --- | --- |
-| [contracts.ts](../src/contracts.ts) | 与 [Python 请求响应](../../agent-core/src/agent_core/api/schemas.py) 对齐。定义状态、类别、角色、优先级、动作和证据枚举，复用 Zod 推导类型 |
+| [contracts.ts](../src/contracts.ts) | 与 [Python 请求响应](../../agent-workflow/src/agent_workflow/api/schemas.py) 对齐。定义状态、类别、角色、优先级、动作和证据枚举，复用 Zod 推导类型 |
 | [domain.ts](../src/domain.ts) | `Task` 封装卡片行为。`TaskDetail` 继承它并增加复制表单、审批前置条件、命令构造 |
 | [data.ts](../src/data.ts) | `TaskApi` 定义服务协议。`PythonTaskApi` 集中负责真实请求、序列化、校验和错误映射 |
 | [useResource.ts](../src/useResource.ts) | 查询、取消旧请求、重试和定时重读。写入由用户动作触发 |
 | [main.tsx](../src/main.tsx)、[Board.tsx](../src/Board.tsx) | 渲染列表与看板，保留筛选条件和所选任务编号 |
 | [Dialogs.tsx](../src/Dialogs.tsx) | 居中弹窗展示实时快照，事件和轮次消息按需加载 |
-| [api/main.py](../../agent-core/src/agent_core/api/main.py) | 依赖注入，限制本地用户，区分请求格式、冲突和数据库异常 |
-| [api/board.py](../../agent-core/src/agent_core/api/board.py) | `LocalTaskBoard` 实现 [TaskBoard 协议](../../agent-core/src/agent_core/api/service.py)，构造对外可见的数据 |
-| [workflow/sqlite_tasks.py](../../agent-core/src/agent_core/workflow/sqlite_tasks.py) | 保证创建事务原子性和请求去重，读取步骤、当前候选与事件 |
+| [api/main.py](../../agent-workflow/src/agent_workflow/api/main.py) | 依赖注入，限制本地用户，区分请求格式、冲突和数据库异常 |
+| [api/board.py](../../agent-workflow/src/agent_workflow/api/board.py) | `LocalTaskBoard` 实现 [TaskBoard 协议](../../agent-workflow/src/agent_workflow/api/service.py)，构造对外可见的数据 |
+| [workflow/sqlite_tasks.py](../../agent-workflow/src/agent_workflow/workflow/sqlite_tasks.py) | 保证创建事务原子性和请求去重，读取步骤、当前候选与事件 |
 
 ```mermaid
 classDiagram
@@ -78,4 +78,4 @@ classDiagram
 
 ## 下一步手写
 
-从 [transition](../../agent-core/src/agent_core/workflow/state.py) 开始。实现 Worker 领取、步骤完成和 [AgentExecutor](../../agent-core/src/agent_core/workflow/runner.py)。任务写入和查询都可继续用现有链路。等授权、验收与远端核对准备好，再由服务端开放 `allowed_actions`。
+从 [transition](../../agent-workflow/src/agent_workflow/workflow/state.py) 开始。实现 Worker 领取、步骤完成和 [AgentExecutor](../../agent-workflow/src/agent_workflow/workflow/runner.py)。任务写入和查询都可继续用现有链路。等授权、验收与远端核对准备好，再由服务端开放 `allowed_actions`。

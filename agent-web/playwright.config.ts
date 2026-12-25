@@ -11,7 +11,7 @@ export default defineConfig({
   use: { baseURL: origin(webPort), viewport: { width: 1440, height: 1000 } },
   webServer: [
     {
-      command: `cd ../agent-core && .venv/bin/python -B -m tests.serve_task_api ${apiPort}`,
+      command: `cd ../agent-workflow && ../.venv/bin/python -B -m tests.serve_task_api ${apiPort}`,
       url: origin(apiPort) + '/openapi.json',
       reuseExistingServer: false,
     },

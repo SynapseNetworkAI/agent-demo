@@ -1,0 +1,103 @@
+"""隔离联调。真实 FastAPI、Worker、SQLite、官方 dsh 子进程，只在本机回放模型的 SSE 响应。
+
+在 agent-workflow 下执行 ../.venv/bin/python -m unittest tests.workflow.runtime_lab -v。
+不读取真实服务凭据，不打开项目数据库，不依赖付费模型。需允许本机回环端口和子进程。
+"""
+
+import json
+import os
+import sqlite3
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest.mock import patch
+
+from deepseek_harness import DeepSeekHarness
+from fastapi.testclient import TestClient
+
+from agent_workflow.api.main import app, database_path
+from agent_workflow.config import load_settings
+from agent_workflow.workflow.worker import main
+from tests.sqlite_fixture import prepare_database
+
+
+class LocalMessages(BaseHTTPRequestHandler):
+    """按锁定版本的 /v1/messages 协议发送一条最终文本。忽略请求内容，不记录原文。"""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/messages":
+            self.send_error(404)
+            return
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        frames = [
+            ("message_start", {"message": {
+                "id": "msg-1", "type": "message", "role": "assistant", "model": "deepseek-v4-flash",
+                "content": [], "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            }}),
+            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "OK"}}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                               "usage": {"output_tokens": 1}}),
+            ("message_stop", {}),
+        ]
+        for kind, body in frames:
+            payload = json.dumps({"type": kind, **body})
+            self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_http_submit_run_once_and_resume_after_restart(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), LocalMessages))
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        # 子进程只继承本用例的隔离环境。模型地址强制指向本机，即使开发机设置过真实密钥。
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath,
+            "DEEPSEEK_API_KEY": "offline-test", "DEEPSEEK_BASE_URL": endpoint,
+        }, clear=True))
+        settings = load_settings()
+        db = root / "test.sqlite3"
+        prepare_database(db)
+        profile = replace(settings.profile("ds_v1"), home_root=root / "home",
+                          workspace_root=root / "work", request_timeout_seconds=15)
+        settings = replace(settings, database=db, default_profile=profile.name, profiles={profile.name: profile})
+        self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=settings))
+        self.enterContext(patch("agent_workflow.workflow.worker.get_settings", return_value=settings))
+        self.enterContext(patch.dict(app.dependency_overrides, {database_path: lambda: db}))
+        http = self.enterContext(TestClient(app))
+        submitted = http.post("/api/tasks", json={
+            "request_id": "isolated", "title": "检查告警", "criteria": "只读分析",
+            "kind": "测试", "priority": "中", "agent": "Code Agent",
+            "repository": "agent-demo", "target_branch": "main",
+        })
+        self.assertEqual(submitted.status_code, 202)
+        run_id = submitted.json()["run_id"]
+        main([])  # 正常的队列查询和领取，不指定任务号。
+        detail = http.get(f"/api/tasks/{run_id}").json()
+        self.assertEqual(detail["status"], "BLOCKED")
+        with closing(sqlite3.connect(db)) as conn:
+            sid, external = conn.execute("SELECT session_id, external_session_id FROM workflow_runs").fetchone()
+            self.assertEqual(conn.execute(
+                "SELECT status, external_turn, answer_chars FROM workflow_agent_turns"
+            ).fetchone(), ("COMPLETED", 1, 2))
+        # 另起官方进程恢复，验证本地会话号、工作目录、外部 ID 三者对应正确。
+        with DeepSeekHarness(dsh_home=str(profile.home_root / sid), cwd=str(profile.workspace_root / sid),
+                             base_url=endpoint, request_timeout_seconds=15) as sdk:
+            result = sdk.resume_session(external, {"permission_mode": "read-only"}).run("再次检查")
+        self.assertEqual((result.session_id, result.finish_reason, result.final_response),
+                         (external, "completed", "OK"))
+        self.assertEqual([e["data"]["turn"] for e in result.events if e["type"] == "turn/end"], [2])

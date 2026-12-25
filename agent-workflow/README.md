@@ -1,0 +1,56 @@
+# Agent Workflow
+
+[仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [测试索引](tests/README.md)
+
+任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness 只读执行，以及留给你练习的自研 SDK。
+
+## 本地启动
+
+以下命令在 `agent-workflow/` 运行。首次同步会下载官方 Python 包和对应平台的运行时。可用 `AGENT_WORKFLOW_PYTHON` 指定已有环境中解释器的绝对路径。
+
+```sh
+uv sync --locked --all-packages --all-extras --python 3.12
+../.venv/bin/python infra/init_db.py
+./infra/start.sh
+```
+
+[离线建库](infra/init_db.py)、FastAPI 和 Worker 共用本项目 [workflow.database](config/application.toml)，默认路径为 `agent-workflow/data/workflow.sqlite3`。[工作流 SQL](sql/schema.sql) 只定义 8 张 `workflow_*` 表。初始化脚本可重复执行，API 启动时不会创建表。
+
+[启动脚本](infra/start.sh) 默认只运行 [FastAPI](http://127.0.0.1:8000/docs)。另开终端按 [前端说明](../agent-web/README.md) 启动看板。提交任务后，在本目录的第三个终端启动一次 Worker。真实任务会向官方服务发送任务内容并可能产生费用，先在本机设置 `DEEPSEEK_API_KEY`。只想学习时可用下方的离线测试。
+
+```sh
+./infra/start.sh worker --profile ds_v1
+```
+
+## 配置与存储边界
+
+- [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。切换到 `local_v1` 前请先补齐[三个手写方法](docs/workflow-process.md#harness)。
+- `--profile` 只选择当前进程处理的队列。`--add` 额外插入一条真实测试任务，依旧按该配置的入队顺序领取。无需调试数据时省略它。`--database` 仅覆盖本次 Worker 的工作流库。
+- 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
+- 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。当前只读预设约束工具操作，单独的目录本身不提供操作系统级隔离。
+- 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
+- `workflow_agent_turns` 只保存身份、外部轮次、状态、字符数与时间。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
+- 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流按 `session_id`、`turn_id` 核验结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
+
+## 离线测试
+
+```sh
+./infra/test.sh
+./infra/test.sh --all
+```
+
+[测试脚本](infra/test.sh) 运行所有常规用例和 [官方运行时联调](tests/workflow/runtime_lab.py)。后者在本机回放模型响应，使用临时库和真实 SDK 子进程，覆盖任务提交、领取、只读执行、受阻和会话恢复。无需付费密钥。
+
+`--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器和独立验收练习。尚未完成的练习会返回非零退出码。当前需要补齐 `EngineAgentExecutor.execute`、`_verify`，并让 `_execute` 拒绝来自其他任务或步骤的候选提交。下一步见[学习计划](docs/next-steps.md)。
+
+## 独立安装
+
+在仓库根目录任选一条。uv 会按所选方案同步环境，恢复完整学习环境时重新执行 `uv sync --locked --all-packages --all-extras`。
+
+```sh
+uv sync --locked --package agent-workflow --no-dev
+uv sync --locked --package agent-workflow --extra deepseek --no-dev
+uv sync --locked --package agent-workflow --extra local --no-dev
+```
+
+独立安装后可通过 `AGENT_WORKFLOW_CONFIG` 指向部署目录的 `config/application.toml`。配置内相对路径以 `config` 的上级目录为基准。测试套件同时覆盖两种后端，运行全套测试需完整环境。

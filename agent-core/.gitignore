@@ -1,9 +1,0 @@
-.venv/
-__pycache__/
-*.egg-info/
-build/
-dist/
-.env
-
-# 本地会话及 SQLite 日志文件
-/data/*.sqlite3*

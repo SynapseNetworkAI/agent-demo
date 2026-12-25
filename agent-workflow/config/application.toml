@@ -1,0 +1,17 @@
+# API 和 Worker 共享这一份工作流配置。相对路径以 agent-workflow/ 为基准。
+[workflow]
+database = "data/workflow.sqlite3"  # 只保存任务、租约、事件与执行凭据
+
+# 选择一次任务使用的 SDK。local 后端的模型和会话由自研 SDK 独立配置。
+[harness]
+default_profile = "ds_v1"    # 只影响新建任务。切换到自研手写版时改为 local_v1。
+
+[harness.profiles.local_v1]
+backend = "local"
+
+[harness.profiles.ds_v1]
+backend = "deepseek_harness"
+model = "deepseek-v4-flash"
+home_root = "data/dsh"             # 每张卡分配独立的运行时目录，修复时复用
+workspace_root = "data/workspaces" # 每张卡的只读目录，不会把网页提供的仓库名当作路径
+request_timeout_seconds = 120

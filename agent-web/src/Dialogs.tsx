@@ -490,7 +490,7 @@ export function Help({ close }: { close: () => void }) {
       <div className="dialog-body help">
         <h3>
           <Terminal size={17} />
-          agent-demo / agent-core
+          agent-demo / agent-workflow
         </h3>
         <p>提交后，任务保存在本机 SQLite。打开卡片可以查看验收条件、任务动态和执行记录。</p>
         <p>任务由 Python 工作流领取。执行器尚未接入时，任务会保持待执行。</p>

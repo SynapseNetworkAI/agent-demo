@@ -1,0 +1,5 @@
+[tool.uv.workspace]
+members = ["agent-harness", "agent-workflow"]
+
+[dependency-groups]
+dev = ["httpx>=0.27,<1"]

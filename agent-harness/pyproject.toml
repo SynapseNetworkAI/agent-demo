@@ -1,0 +1,20 @@
+[project]
+name = "agent-harness"
+version = "0.1.0"
+description = "A hands-on Python agent engine lab"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=3.74.1",
+    "pydantic>=2.7,<3",
+    "tiktoken>=0.12,<1",
+    "tokenizers==0.22.2",
+    "transformers>=5.15.1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

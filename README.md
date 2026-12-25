@@ -1,16 +1,58 @@
-# agent-demo
+# Agent Demo
 
-[中文](#中文) · [English](#english)
+[中文](#中文) · [English](#english) · [下一步手写练习](agent-workflow/docs/next-steps.md)
 
 ## 中文
 
-[AgentFlow 任务看板](agent-web/README.md) · [前端架构设计](agent-web/docs/architecture.md) · [界面实拍](agent-web/docs/ui-design.md) · [FastAPI 接口与工作流手写指南](agent-core/docs/fastapi-workflow.md)
+这个仓库用一张任务卡串起 Python Agent 的两层工作。**Workflow 管任务，Harness 管对话**。你可以从看板提交任务，也可以单独运行引擎，观察模型怎样选择工具、保存会话和裁剪上下文。
 
-**用 Python 从零手写一个能调用工具、延续会话、控制上下文长度的 Agent。** 核心循环在 [`engine.py`](agent-core/src/agent_core/engine.py) 的 `run()` 里。你可以在 `model.decide(request_history)` 打一个断点，逐次查看模型收到的消息。
+| 子项目 | 主要入口 | 配置和数据 |
+| --- | --- | --- |
+| [agent-workflow · 工作流](agent-workflow/README.md) | FastAPI、Worker、状态机和 SDK 适配器 | [配置](agent-workflow/config/application.toml) · [8 张工作流表](agent-workflow/sql/schema.sql) · `agent-workflow/data/workflow.sqlite3` |
+| [agent-harness · 自研引擎](agent-harness/README.md) | `engine.run`、模型、工具、上下文与 SDK | [配置](agent-harness/config/application.toml) · [3 张会话表](agent-harness/sql/schema.sql) · `agent-harness/data/sessions.sqlite3` |
+| [agent-web · 任务看板](agent-web/README.md) | 创建任务、看板和详情弹窗 | [通过 HTTP 访问工作流](agent-web/docs/architecture.md) |
+
+```mermaid
+flowchart LR
+    UI[agent-web] -->|提交与查询| API[FastAPI]
+    API --> Q[(workflow.sqlite3)]
+    Worker <-->|领取步骤和保存结果| Q
+    Worker -->|ds_v1 默认| DS[官方 DeepSeek Harness]
+    DS --> Home[agent-workflow/data/dsh]
+    Worker -.->|local_v1 手写练习| SDK[自研 AgentHarness]
+    SDK --> Loop[engine.run]
+    CLI[Harness 命令行] --> Loop
+    Loop <-->|SessionManager| S[(sessions.sqlite3)]
+```
+
+提交任务会分配 `session_id`，任务进入 `PENDING`。Worker 单独运行，一次领取一个步骤。官方 SDK 管理自己的外部会话。自研分支按 `session_id` 接续对话，按 `turn_id` 核对已保存的轮次。两个库各自提交事务，跨库通过接口核对结果。
+
+### 第一次运行
+
+从仓库根目录执行。两个 Python 包使用一个 uv 工作区管理依赖，各自维护 `config/`、`sql/`、`data/` 和 `infra/`。只用看板和官方 SDK 时可以跳过 Harness 建库。
+
+```sh
+uv sync --locked --all-packages --all-extras --python 3.12
+.venv/bin/python agent-workflow/infra/init_db.py
+.venv/bin/python agent-harness/infra/init_db.py
+./agent-workflow/infra/start.sh
+```
+
+打开 [FastAPI 文档](http://127.0.0.1:8000/docs)，另开终端按 [看板说明](agent-web/README.md) 启动前端。默认只启动 API。真实运行 Worker 或自研模型前，请先阅读子项目的密钥、费用和只读限制。
+
+| 目标 | 从仓库根目录执行 |
+| --- | --- |
+| 自研引擎命令行帮助 | `./agent-harness/infra/start.sh` |
+| 用已配置模型提问 | `./agent-harness/infra/start.sh --session-id study "你好"` |
+| 处理队列中的一个步骤 | `./agent-workflow/infra/start.sh worker` |
+| 跑两个项目的离线回归 | `./agent-harness/infra/test.sh` 和 `./agent-workflow/infra/test.sh` |
+| 分别运行全部测试，含手写练习 | `./agent-harness/infra/test.sh --all` 和 `./agent-workflow/infra/test.sh --all` |
+
+工作流回归会启动官方 SDK 子进程和本机回放服务，无需付费密钥。`--all` 还会执行 `*_lab.py` 中的测试，未完成的练习会如实返回失败。详见[测试索引](agent-workflow/tests/README.md)和[接入说明](agent-workflow/docs/workflow-harness.md)。
 
 ### 从一次磁盘查询读懂循环
 
-在[离线回放](agent-core/tests/models/test_deepseek_loop.py)里，用户只问了一次“磁盘还剩多少？”，模型收到了两次请求。
+在[离线回放](agent-harness/tests/models/test_deepseek_loop.py)里，用户只问了一次“磁盘还剩多少？”，模型收到了两次请求。
 
 | 步骤 | 模型收到的消息 | 返回值与引擎动作 |
 | --- | --- | --- |
@@ -19,60 +61,26 @@
 
 这四条消息共用一个 `turn_id`。继续提问时沿用同一个 `session_id`，引擎为新问题生成新的 `turn_id`。工具可以在一轮内多次调用，每次调用都有独立的 `call_id`。
 
-### 先跑离线示例
-
-准备 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。从仓库根目录执行以下命令。首次同步可能需要下载依赖，后面的测试无需 API 密钥。可在[测试索引](agent-core/tests/README.md)按类名查找用例。
-
-```sh
-cd agent-core
-uv sync --locked
-uv run --locked python -m unittest discover -s tests -k test_disk_round_trip -v
-uv run --locked python -m agent_core.context.window
-uv run --locked python -m unittest discover -s tests -v
-```
-
-第一项测试用[固定响应](agent-core/tests/fixtures/deepseek_disk.json)和模拟磁盘数据验证两次模型请求。窗口示例展示六种边界情况。留意“刚好保留后两轮”和“少 1 个 Token”两行，预算只差 1 个 Token 时，含工具调用的整轮消息会一起移出窗口。SQLite 中的原始记录会保留。
-
-### 用 DeepSeek 继续一段对话
-
-默认使用 SQLite。首次运行前在 `agent-core/` 离线执行[建表脚本](agent-core/sql/schema.sql)。已有数据库也可以重复执行以补齐缺失的表和索引。
-
-```sh
-mkdir -p data
-sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
-```
-
-在本地环境设置 `DEEPSEEK_API_KEY`，留在 `agent-core/` 目录运行。以下命令会向配置的服务发送问题和选中的历史，可能产生费用。
-
-```sh
-uv run --locked python -m agent_core.engine --session-id demo-01 "请记住我的项目叫星河。"
-uv run --locked python -m agent_core.engine --session-id demo-01 "我的项目叫什么？"
-```
-
-要开始独立对话，请换一个未使用过的 ID。当前命令行省略 `--session-id` 时会复用固定的示例会话。默认配置将消息和工具结果以明文保存在本地 `agent-core/data/sessions-v2.sqlite3`。请勿提交数据库或密钥。
-
 ### 从哪里开始读
 
 | 想弄明白的问题 | 源码 | 学习笔记 |
 | --- | --- | --- |
-| 谁决定继续执行还是结束？ | [核心循环](agent-core/src/agent_core/engine.py) · [消息与决策](agent-core/src/agent_core/contracts.py) | [手写教程](agent-core/docs/tutorial.md) · [循环图解](agent-core/docs/agent-loop.md) |
-| 模型如何请求本地函数？ | [DeepSeek 适配器](agent-core/src/agent_core/models/deepseek.py) · [工具注册](agent-core/src/agent_core/tools/bootstrap.py) | [工具路由](agent-core/docs/deepseek-harness-tool-routing.md) |
-| 下一次提问如何接上历史？ | [会话管理](agent-core/src/agent_core/session/manager.py) · [SQLite 存储](agent-core/src/agent_core/session/sqllite/store.py) | [会话生命周期与增量保存](agent-core/docs/python-session-manager.md) |
-| 输入太长时保留哪些消息？ | [上下文管理](agent-core/src/agent_core/context/manager.py) · [滑动窗口](agent-core/src/agent_core/context/window.py) | [Token 计量](agent-core/docs/token-meter.md) · [上下文预算](agent-core/docs/context-manager.md) |
-
-当前引擎同步执行，每次模型决策最多处理一次本地工具调用。DeepSeek 已接入，OpenAI 的 `decide()`、历史摘要和长期记忆留作练习。更多细节见[子项目说明](agent-core/readme.md)、[架构设计](agent-core/docs/architecture.md)和[配置文件](agent-core/config/application.toml)。
-
----
+| 谁决定继续执行还是结束？ | [核心循环](agent-harness/src/agent_harness/engine.py) · [消息与决策](agent-harness/src/agent_harness/contracts.py) | [手写教程](agent-harness/docs/tutorial.md) · [循环图解](agent-harness/docs/agent-loop.md) |
+| 模型如何请求本地函数？ | [DeepSeek 适配器](agent-harness/src/agent_harness/models/deepseek.py) · [工具注册](agent-harness/src/agent_harness/tools/bootstrap.py) | [工具路由](agent-harness/docs/deepseek-harness-tool-routing.md) |
+| 下一次提问如何接上历史？ | [会话管理](agent-harness/src/agent_harness/session/manager.py) · [SQLite 存储](agent-harness/src/agent_harness/session/sqllite/store.py) | [会话生命周期与增量保存](agent-harness/docs/python-session-manager.md) |
+| 输入太长时保留哪些消息？ | [上下文管理](agent-harness/src/agent_harness/context/manager.py) · [滑动窗口](agent-harness/src/agent_harness/context/window.py) | [Token 计量](agent-harness/docs/token-meter.md) · [上下文预算](agent-harness/docs/context-manager.md) |
 
 ## English
 
-[AgentFlow task board](agent-web/README.md) · [Frontend architecture](agent-web/docs/architecture.md) · [UI walkthrough](agent-web/docs/ui-design.md)
+[Agent Workflow](agent-workflow/README.md) runs the task API and a one-step worker. [Agent Harness](agent-harness/README.md) contains the Python agent loop, tools, context policies and session store. [Agent Web](agent-web/README.md) talks to the API. Both Python packages use the same uv workspace. Each owns its configuration, SQL schema, data directory and scripts.
 
-**Build a Python agent from scratch and follow each tool call, conversation turn, and context window.** Start with `run()` in [`engine.py`](agent-core/src/agent_core/engine.py). Set a breakpoint at `model.decide(request_history)` to inspect exactly what the model sees at each step.
+Run the setup commands above from the repository root. The workflow API uses `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. The default `ds_v1` worker uses the official DeepSeek Harness SDK in read-only mode. The local SDK adapter and verification steps are hands-on exercises.
+
+Run each package’s `infra/test.sh` for offline regression tests. Add `--all` to include unfinished exercises. Live prompts and worker jobs may incur API charges.
 
 ### Trace a disk space query
 
-In the [offline replay](agent-core/tests/models/test_deepseek_loop.py), a single question about free disk space leads to two model requests.
+In the [offline replay](agent-harness/tests/models/test_deepseek_loop.py), a single question about free disk space leads to two model requests.
 
 | Step | What the model receives | What happens next |
 | --- | --- | --- |
@@ -81,47 +89,15 @@ In the [offline replay](agent-core/tests/models/test_deepseek_loop.py), a single
 
 All four messages share a `turn_id`. A follow-up question gets a new `turn_id` under the same `session_id`. Each tool call within a turn gets its own `call_id`.
 
-### Run the offline examples
-
-Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Start at the repository root. The initial sync may download dependencies. The tests run without an API key. Use the [test index](agent-core/tests/README.md) to find a class or run a single package.
-
-```sh
-cd agent-core
-uv sync --locked
-uv run --locked python -m unittest discover -s tests -k test_disk_round_trip -v
-uv run --locked python -m agent_core.context.window
-uv run --locked python -m unittest discover -s tests -v
-```
-
-The first test checks both requests using [recorded responses](agent-core/tests/fixtures/deepseek_disk.json) and simulated disk usage. The window demo runs six cases. Compare the second and third cases to see how reducing the budget by one token drops the entire turn containing the tool call. The stored conversation stays intact.
-
-### Continue a conversation with DeepSeek
-
-Initialize the default SQLite database offline from `agent-core/` before the first run. You can rerun the [schema script](agent-core/sql/schema.sql) to add missing tables and indexes.
-
-```sh
-mkdir -p data
-sqlite3 -bail data/sessions-v2.sqlite3 < sql/schema.sql
-```
-
-Set `DEEPSEEK_API_KEY` in your local environment and run these commands from `agent-core/`. Live requests send your prompt and selected history to the configured provider and may incur charges.
-
-```sh
-uv run --locked python -m agent_core.engine --session-id demo-01 "Remember that my project is called Orion."
-uv run --locked python -m agent_core.engine --session-id demo-01 "What is my project called?"
-```
-
-Choose an unused ID for a fresh conversation. Omitting `--session-id` reuses a fixed demo session. The default SQLite store keeps messages and tool results in plain text at `agent-core/data/sessions-v2.sqlite3`. Keep the database and API keys out of version control.
-
 ### Where to read next
 
 The walkthroughs linked below are in Chinese.
 
 | Question | Source | Walkthrough |
 | --- | --- | --- |
-| When does the loop stop? | [Engine](agent-core/src/agent_core/engine.py) · [Messages and decisions](agent-core/src/agent_core/contracts.py) | [Tutorial](agent-core/docs/tutorial.md) · [Loop diagrams](agent-core/docs/agent-loop.md) |
-| How does the model request a local function? | [DeepSeek adapter](agent-core/src/agent_core/models/deepseek.py) · [Tool registration](agent-core/src/agent_core/tools/bootstrap.py) | [Tool routing](agent-core/docs/deepseek-harness-tool-routing.md) |
-| How does the next turn recover history? | [Session manager](agent-core/src/agent_core/session/manager.py) · [SQLite store](agent-core/src/agent_core/session/sqllite/store.py) | [Session lifecycle and incremental writes](agent-core/docs/python-session-manager.md) |
-| Which messages fit in the next request? | [Context manager](agent-core/src/agent_core/context/manager.py) · [Sliding window](agent-core/src/agent_core/context/window.py) | [Token counting](agent-core/docs/token-meter.md) · [Context budgets](agent-core/docs/context-manager.md) |
+| When does the loop stop? | [Engine](agent-harness/src/agent_harness/engine.py) · [Messages and decisions](agent-harness/src/agent_harness/contracts.py) | [Tutorial](agent-harness/docs/tutorial.md) · [Loop diagrams](agent-harness/docs/agent-loop.md) |
+| How does the model request a local function? | [DeepSeek adapter](agent-harness/src/agent_harness/models/deepseek.py) · [Tool registration](agent-harness/src/agent_harness/tools/bootstrap.py) | [Tool routing](agent-harness/docs/deepseek-harness-tool-routing.md) |
+| How does the next turn recover history? | [Session manager](agent-harness/src/agent_harness/session/manager.py) · [SQLite store](agent-harness/src/agent_harness/session/sqllite/store.py) | [Session lifecycle and incremental writes](agent-harness/docs/python-session-manager.md) |
+| Which messages fit in the next request? | [Context manager](agent-harness/src/agent_harness/context/manager.py) · [Sliding window](agent-harness/src/agent_harness/context/window.py) | [Token counting](agent-harness/docs/token-meter.md) · [Context budgets](agent-harness/docs/context-manager.md) |
 
-The engine runs synchronously and handles one local tool call per model decision. The DeepSeek adapter is ready to use. OpenAI's `decide()`, history summaries, and long-term memory remain exercises. See the [package guide](agent-core/readme.md), [architecture notes](agent-core/docs/architecture.md), and [configuration](agent-core/config/application.toml).
+The engine runs synchronously and handles one local tool call per model decision. The DeepSeek adapter is ready to use. OpenAI's `decide()`, history summaries, and long-term memory remain exercises. See the [package guide](agent-harness/README.md), [architecture notes](agent-harness/docs/architecture.md), and [configuration](agent-harness/config/application.toml).

@@ -1,0 +1,94 @@
+# 按类或函数查找测试
+
+分别在 `agent-harness` 和 `agent-workflow` 中按包名找测试，再按类或函数找文件。例如 [SummaryStrategy](../../agent-harness/src/agent_harness/context/summary/strategy.py) 的用例在 [context/summary/test_summary_strategy.py](../../agent-harness/tests/context/summary/test_summary_strategy.py)。同一个类的多个方法放在同一个测试文件里。
+
+## 两个项目分别运行测试
+
+在仓库根目录执行下列命令。默认运行离线回归，工作流另含本机 SDK 联调。加 `--all` 还会执行待手写的练习，失败时返回非零退出码。
+
+```sh
+./agent-harness/infra/test.sh
+./agent-workflow/infra/test.sh
+./agent-harness/infra/test.sh --all
+./agent-workflow/infra/test.sh --all
+```
+
+任务库用 [工作流夹具](sqlite_fixture.py) 建立，自研 SDK 联调使用 [独立会话夹具](config_fixture.py)。各自按对应项目 SQL 初始化临时文件。
+
+## 拆分后先跑官方 SDK 联调
+
+[接入测试](workflow/test_harness.py) 使用临时 SQLite 和可控的 SDK 返回对象，随默认套件运行。[运行时联调](workflow/runtime_lab.py) 显式启动官方进程与本机模型回放服务。完整命令和后续手写顺序见[下一步](../docs/next-steps.md)。
+
+## 第 05 题怎么跑
+
+先打开 [transition](../src/agent_workflow/workflow/state.py) 和 [WorkflowStateTests](workflow/test_workflow_state.py)，对照 `test_claim` 看任务被领取时如何从 `WorkflowState.PENDING` 进入 `WorkflowState.EXECUTING`。在 `agent-workflow/` 目录执行以下命令。
+
+```sh
+# 只跑一个方法
+../.venv/bin/python -m unittest tests.workflow.test_workflow_state.WorkflowStateTests.test_claim -v
+
+# 跑一个测试类
+../.venv/bin/python -m unittest tests.workflow.test_workflow_state.WorkflowStateTests -v
+
+# 跑一个包，包含它下面的所有测试文件
+../.venv/bin/python -m unittest discover -s tests/workflow -t . -v
+
+# 跑全部测试
+../.venv/bin/python -m unittest discover -s tests -t . -v
+```
+
+`-s` 指定从哪里开始查找，`-t .` 指定从当前项目目录导入。要单独验证摘要功能，先进入 `agent-harness`，把 `-s tests/workflow` 换成 `-s tests/context/summary` 即可。
+
+## 领取完成后，怎样单独测试 _process
+
+[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。`*_lab.py` 需要显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
+
+## 自研 Harness SDK 从哪里开始
+
+[接口测试](../../agent-harness/tests/harness/test_sdk.py) 和 [Worker 装配测试](workflow/test_workflow_worker.py) 随默认回归运行，无需填写密钥。手写方法按下表逐组调试。
+
+| 顺序 | 方法 | 测试类 |
+| --- | --- | --- |
+| E1 | `AgentHarness._turn_id` | `tests.harness.harness_lab.TurnIdTests` |
+| E2 | `AgentHarness.run` | `tests.harness.harness_lab.HarnessRunTests` |
+| E3 | `EngineAgentExecutor.execute` | `tests.workflow.executor_lab.AdapterTests` |
+| 串联 | 真实引擎、会话与候选核验 | `tests.workflow.executor_lab.EngineExecutorTests` 和 `ProcessEngineTests` |
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.process_lab.ProcessTests -v
+```
+
+## 源码与测试对照
+
+| 被测类或函数 | 测试文件 | 关注点 |
+| --- | --- | --- |
+| [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
+| [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
+| [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
+| [工作流表](../sql/schema.sql) | [workflow/test_workflow_schema.py](workflow/test_workflow_schema.py) | 任务、逻辑会话编号和步骤的数据库约束 |
+| [FastAPI 路由和请求模型](../src/agent_workflow/api/main.py) | [api/test_task_api.py](api/test_task_api.py) | 接口参数和响应协议 |
+| [LocalTaskBoard](../src/agent_workflow/api/board.py) | [api/test_task_board.py](api/test_task_board.py) | 创建、重复提交和查询 |
+| [load_settings](../../agent-harness/src/agent_harness/config/loader.py) | [config/test_loader.py](../../agent-harness/tests/config/test_loader.py) | 路径解析与无效配置 |
+| [run](../../agent-harness/src/agent_harness/engine.py) | [engine/test_engine.py](../../agent-harness/tests/engine/test_engine.py) | 决策循环、工具执行和消息顺序 |
+| [run_from_config](../../agent-harness/src/agent_harness/engine.py) | [engine/test_run_from_config.py](../../agent-harness/tests/engine/test_run_from_config.py) | 会话恢复、保存和执行限制 |
+| [create_model](../../agent-harness/src/agent_harness/models/factory.py) | [models/test_model_factory.py](../../agent-harness/tests/models/test_model_factory.py) | 模型选择与配置传递 |
+| [DeepSeekModel](../../agent-harness/src/agent_harness/models/deepseek.py) | [models/test_deepseek_loop.py](../../agent-harness/tests/models/test_deepseek_loop.py) | 离线回放两次请求和摘要请求 |
+| [ContextManager](../../agent-harness/src/agent_harness/context/manager.py) | [context/test_context_strategy.py](../../agent-harness/tests/context/test_context_strategy.py) | 选择策略和分配预算 |
+| [boundaries](../../agent-harness/src/agent_harness/context/window.py) | [context/test_boundaries.py](../../agent-harness/tests/context/test_boundaries.py) | 系统消息和当前轮的边界 |
+| [ContextCompressor](../../agent-harness/src/agent_harness/context/summary/compressor.py) | [context/summary/test_context_compressor.py](../../agent-harness/tests/context/summary/test_context_compressor.py) | 摘要请求与长度限制 |
+| [SummaryStrategy](../../agent-harness/src/agent_harness/context/summary/strategy.py) | [context/summary/test_summary_strategy.py](../../agent-harness/tests/context/summary/test_summary_strategy.py) | 增量摘要和检查点复用 |
+| [create_token_meter](../../agent-harness/src/agent_harness/context/token_meter/factory.py) | [context/token_meter/test_token_meter_factory.py](../../agent-harness/tests/context/token_meter/test_token_meter_factory.py) | 显式配置和默认配置 |
+| [DeepSeekTokenMeter](../../agent-harness/src/agent_harness/context/token_meter/deepseek_meter.py) | [context/token_meter/test_deepseek_meter.py](../../agent-harness/tests/context/token_meter/test_deepseek_meter.py) | 本地词表和中文分词 |
+| [OpenAITokenMeter](../../agent-harness/src/agent_harness/context/token_meter/openai_meter.py) | [context/token_meter/test_openai_meter.py](../../agent-harness/tests/context/token_meter/test_openai_meter.py) | 词表复用和未知模型 |
+| [SessionManager](../../agent-harness/src/agent_harness/session/manager.py) | [session/test_session_manager.py](../../agent-harness/tests/session/test_session_manager.py) | 打开、恢复和保存会话 |
+| [SummaryStore](../../agent-harness/src/agent_harness/session/summary_store.py) | [session/test_summary_store.py](../../agent-harness/tests/session/test_summary_store.py) | 摘要持久化和版本冲突 |
+| [fingerprint](../../agent-harness/src/agent_harness/session/summary_store.py) | [session/test_fingerprint.py](../../agent-harness/tests/session/test_fingerprint.py) | 历史消息指纹 |
+| [open_database](../../agent-harness/src/agent_harness/session/sqllite/database.py) | [session/sqllite/test_database.py](../../agent-harness/tests/session/sqllite/test_database.py) | 数据库初始化和表结构检查 |
+| [SQLiteSessionStore](../../agent-harness/src/agent_harness/session/sqllite/store.py) | [session/sqllite/test_session_store.py](../../agent-harness/tests/session/sqllite/test_session_store.py) | 会话读写与冲突 |
+| [SQLiteSessionStore.save_turn](../../agent-harness/src/agent_harness/session/sqllite/store.py) | [session/sqllite/test_turn_store.py](../../agent-harness/tests/session/sqllite/test_turn_store.py) | 整轮保存、重试和并发 |
+
+## 添加测试
+
+- 给 `workflow/worker.py` 增加测试时，在 `tests/workflow/test_workflow_worker.py` 中补用例，测试方法以 `test_` 开头。新增子包时保留 `__init__.py`，方便 `unittest` 递归发现。
+- 需要临时配置可以继承 [ConfigTestCase](../../agent-harness/tests/config_fixture.py)。在自研项目用 [Harness 夹具](../../agent-harness/tests/sqlite_fixture.py) 初始化会话库，在工作流项目用 [Workflow 夹具](sqlite_fixture.py) 初始化任务库。`sqllite` 沿用源码包的拼写。
+- [离线模型响应](../../agent-harness/tests/fixtures/deepseek_disk.json) 供回放测试使用。[浏览器测试服务](serve_task_api.py) 的启动入口仍是 `tests.serve_task_api`。
