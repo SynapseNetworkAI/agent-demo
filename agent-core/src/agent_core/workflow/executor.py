@@ -51,6 +51,16 @@ class EngineAgentExecutor:
         异常退出或保存失败要交给外层处理，禁止把未提交的轮次标成执行成功。
         这里不调用 transition，不领取下一步，也不直接修改工作流表。
         """
+        # 手写 E · 参考 docs/workflow-process.md 和 tests.workflow.executor_lab。
+        # 1. 复用注入的模型。未注入时才通过工厂创建。向引擎传 registry.tools()，
+        #    这里需要可执行函数，registry.schemas() 只描述工具，不能用于实际调用。
+        # 2. run 参数是 WorkflowRun 实体。建议按模块名访问 engine.run，避免同名遮蔽。
+        #    SessionManager 使用 settings.session，ContextManager 使用同一 model 和 settings。
+        # 3. 进入会话后、调用引擎前记录 start。传入同一会话、上下文管理器、
+        #    settings.agent.max_steps 和 timeout。引擎自己追加 user，外层不要重复追加。
+        # 4. 引擎返回文本后仍在会话内核对新增轮次。退出 with 时才发生自动保存。
+        #    工作流要求 SQLite 自动保存。保存失败不能继续读取候选或报告执行成功。
+        # 5. 保存完成后，如有候选读取器再调 find，最后把真实轮次、回答和候选一起交回。
         raise NotImplementedError("练习 14：将一次执行步骤接到 engine.run")
 
     @staticmethod
@@ -61,4 +71,8 @@ class EngineAgentExecutor:
         所有新增消息共用同一非空轮次号，并以最终回答结束。异常时明确报错。
         不能从整段历史的第一条消息取编号，也不能临时生成另一个 UUID。
         """
+        # 例如旧记录 2 条，本次新增 user、assistant 工具请求、tool、assistant 最终回答。
+        # start 为 2，snapshot(start) 应恰好拿到后 4 条。检查首尾、非空轮次号和
+        # 全段一致性。最后一条 assistant 如果仍带 call_id，就还在等待工具结果。
+        # 可复用 session/store.py 的 validate_turn 校验整段及工具配对，别重复写规则。
         raise NotImplementedError("练习 14：识别本轮消息")

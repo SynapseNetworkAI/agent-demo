@@ -17,7 +17,7 @@
 | 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
-| 6 | `_process → _execute → _build_prompt` | 只让已核验的执行步骤进入模型分支，能在断点看到本轮提问 |
+| 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
 | 7 | [EngineAgentExecutor.execute](../src/agent_core/workflow/executor.py) → [engine.run](../src/agent_core/engine.py) | 在测试中换上引擎适配器和离线模型，核对 `session_id`、`turn_id` 和候选证据 |
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
 | 9 | `PollingWorker.run_forever` | 单轮可靠后才接多轮。空闲会等，收到停止信号能退出 |

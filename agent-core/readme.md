@@ -8,7 +8,7 @@
 
 [看板接口与数据模型](docs/fastapi-workflow.md) · [FastAPI 路由](src/agent_core/api/main.py) · [任务实体](src/agent_core/workflow/entities.py) · [离线建表](sql/schema.sql)
 
-[第 05 题状态流转图](docs/python-agent/02-workflow.md#task05) · [第 06 题并发领取](docs/workflow-claim.md) · [Worker 全流程](docs/workflow-worker.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
+[第 05 题状态流转图](docs/python-agent/02-workflow.md#task05) · [第 06 题并发领取](docs/workflow-claim.md) · [Worker 全流程](docs/workflow-worker.md) · [手写 _process 与引擎调用](docs/workflow-process.md) · [单步调度与轮询](src/agent_core/workflow/worker.py) · [领取与续租](src/agent_core/workflow/sqlite_worker.py) · [引擎适配器](src/agent_core/workflow/executor.py)
 
 [动手练习｜手写 TokenMeter，估算请求并核对每轮实际用量](docs/token-meter.md)
 

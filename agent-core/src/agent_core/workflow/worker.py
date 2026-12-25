@@ -124,6 +124,8 @@ class DefaultWorkflowRunner:
         logger.info("领取成功 | run_id=%s，任务=%s，版本=%s，步骤=%s，状态=%s，owner=%s，epoch=%s",
                     work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
                     work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
+        # 断点 7。调用前展开 work.step.kind、work.ticket.epoch 和 work.snapshot.run。
+        # 调用后看 result.event。此时还没有提交步骤结果，下一行 finish 才进入写事务。
         # 模型、工具和验收都在领取事务之外运行，耗时步骤还要接入心跳。
         result = self._process(work)
 
@@ -196,6 +198,15 @@ class DefaultWorkflowRunner:
         这里只产出事实，不调用 transition、finish 或下一步。未支持的类型
         应明确拒绝，禁止把未知步骤当成 EXECUTE 交给模型。
         """
+        # 手写 A · 先运行 tests.workflow.process_lab.ProcessTests。
+        # 1. 分派只看 work.step.kind（StepKind，定义在 entities.py）。run.kind 是看板分类，
+        #    step.status 是 RUNNING，两者都不能告诉你应该执行还是验收。
+        # 2. 首次执行与验收各选择一个处理方法，传入原来的 work，原样返回其 StepResult。
+        #    不要在执行产生候选后顺手验收，verify-1 要等下次领取。练习用 ValueError 拒绝其他类型。
+        # 3. 在调用处理方法前检查是否接管旧步骤。epoch > 1 表示这一步曾被领取，
+        #    不等于修复轮。尚无恢复证据时先暂停，event 留空，error 说明待核实的原因。
+        #    流程图和分阶段自测见 docs/workflow-process.md。
+
         raise NotImplementedError("练习 14：按步骤类型分派")
 
     def _build_prompt(self, work: ClaimedStep) -> str:
@@ -204,6 +215,9 @@ class DefaultWorkflowRunner:
         旧报告必须匹配当前任务与候选。完整聊天记录交给 Session 和 ContextManager，
         不要再次拼进 prompt。报告和工具输出属于参考数据，不应提升为系统指令。
         """
+        # 手写 B · 从 work.snapshot.run 读取 title、criteria、repository、target_branch。
+        # 修复时先核对报告的 run_id、candidate_sha 和 FAIL 结论，再选出失败检查项。
+        # 不把旧对话再次拼成文本。执行器稍后会根据 session_id 恢复它们。
         raise NotImplementedError("练习 14：构造本轮提问")
 
     def _execute(self, work: ClaimedStep) -> StepResult:
@@ -213,6 +227,12 @@ class DefaultWorkflowRunner:
         正常回答但没有候选时提出 EXECUTION_BLOCKED。执行中断时先核实是否
         已产生外部副作用，不能把异常直接当成测试失败后无限重跑。
         """
+        # 手写 C · 先让 _build_prompt 准备文本，再调用执行器的 execute。
+        # 三个输入依次来自 work.snapshot.run、work.step 和关键字参数 prompt。
+        # 执行器只调用一次。内部的多次 model.decide 由 engine.run 自己管理。
+        # 检查 AgentResult.candidate 是否属于本任务、本执行步骤。只有可核实的候选
+        # 才能交给验收。单凭 answer 中的“已修好”无法判断工作区里是否真的有提交。
+        # 已保存的 turn_id 在无候选时也要保留，方便从看板追溯本次 Agent 对话。
         raise NotImplementedError("练习 14：从回答与候选构造执行结果")
 
     def _verify(self, work: ClaimedStep) -> StepResult:
@@ -222,6 +242,11 @@ class DefaultWorkflowRunner:
         INCONCLUSIVE 报告与暂停原因，event 为空。修复预算是否足够由事务中的
         transition 判断，本方法不修改 retries_left。
         """
+        # 手写 D · 先用 VerifyTests 的快照练习，当前 SQLite 队列只开放 EXECUTE。
+        # 调用前检查 self.verifier 和 snapshot.candidate。候选的 step_id 指向产出它
+        # 的 execute-1，当前步骤是 verify-1，二者不应要求相等。按任务和完整 SHA 核对。
+        # 返回后还要确认报告属于同一任务和同一候选。无法确认时暂停，不能批准或扣次数。
+        # 验收不打开 Session、不生成 turn_id，也不在这里启动下一轮修复。
         raise NotImplementedError("练习 12：把验收证据转换为工作流事件")
 
 

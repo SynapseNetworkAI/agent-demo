@@ -62,7 +62,7 @@ flowchart TD
 
 **当前手写边界在 `_process`。** 领取事务提交后，`run_once` 会继续调用 `_process(work)`。这个方法仍保留 `NotImplementedError`，可在这里打断点观察 `work`。此时还没有调用模型或 `finish`，任务仍在执行中，租约到期后可能再次被选中。完整流程只有 `finish` 成功提交后才返回 `True`。
 
-**后续练习**　接通 `_process → _execute → engine.run` 和 `finish`，再接常驻循环与心跳。以下章节同时描述了这些设计目标。
+**断点 7**　在 `result = self._process(work)` 处展开 `work.step.kind`。按[分派流程图和引擎时序图](workflow-process.md)先写 `_process`，再用[分组测试](workflow-process.md#tests)分别验证执行和验收。后续再接 `finish`、常驻循环和心跳。以下章节同时描述了这些设计目标。
 
 ## 1. 谁在轮询什么
 

@@ -8,6 +8,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, create_autospec, patch
 
+from agent_core import engine
+from agent_core.config import SessionConfig
+from agent_core.contracts import Answer, Call, Model
+from agent_core.session import SessionManager
 from agent_core.workflow import state
 from agent_core.workflow.entities import StepStatus, WorkflowStep
 from agent_core.workflow.runner import AgentExecutor
@@ -146,3 +150,37 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIs(work.step.status, StepStatus.RUNNING)
         self.assertEqual(work.ticket.epoch, work.step.epoch)
         self.assertEqual(work.ticket.run_version, work.snapshot.run.version)
+
+    def test_process_error_never_submits_a_success(self):
+        # 领取已经提交。处理阶段抛异常时，run_once 不能拿一个空结果去 finish。
+        runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
+        with patch.object(DefaultWorkflowRunner, "_process", side_effect=TimeoutError), \
+                patch.object(self.store, "finish") as finish:
+            with self.assertRaises(TimeoutError):
+                runner.run_once("A")
+        finish.assert_not_called()
+        self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
+
+    def test_engine_turn_can_be_saved_before_workflow_finish(self):
+        # 先独立观察引擎。真实领取后，用同一个 session_id 跑引擎，暂不经过待写的执行器。
+        runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
+        work = runner._claim_one("A")
+        session_id = work.snapshot.run.session_id
+        sessions = SessionManager(SessionConfig(storage="sqlite", database=self.path, auto_save=True))
+        model = Mock(spec=Model)
+        model.decide.side_effect = [Call("c1", "read_limit", "{}"), Answer("边界为 20 GiB")]
+        tool = Mock(return_value="20 GiB")
+        with sessions.open(session_id) as session:
+            answer = engine.run("告警边界是多少？", model, {"read_limit": tool}, session=session)
+
+        # 退出 with 后重新打开，确认会话已经落库。此时还没有人把 turn_id 关联到步骤。
+        with sessions.open(session_id) as saved:
+            messages = saved.snapshot()
+        self.assertEqual(answer, "边界为 20 GiB")
+        self.assertEqual(model.decide.call_count, 2)
+        tool.assert_called_once_with()
+        self.assertEqual([m.role for m in messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual([m.call_id for m in messages], [None, "c1", "c1", None])
+        self.assertTrue(messages[0].turn_id)
+        self.assertEqual({m.turn_id for m in messages}, {messages[0].turn_id})
+        self.assertEqual(self.store.get(self.old), work.snapshot)

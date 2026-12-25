@@ -22,6 +22,14 @@ uv run --locked python -m unittest discover -s tests -t . -v
 
 `-s` 指定从哪里开始查找，`-t .` 指定从当前项目目录导入。要单独验证摘要功能，把 `-s tests/workflow` 换成 `-s tests/context/summary` 即可。
 
+## 领取完成后，怎样单独测试 _process
+
+[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[executor_lab.py](workflow/executor_lab.py) 检查轮次、会话保存和真实引擎调用。两份手写练习使用 `*_lab.py` 命名，需显式运行，默认的回归测试不会收集它们。保留占位符时会报 `NotImplementedError`。按[分组自测顺序](../docs/workflow-process.md#tests)先跑第一组。
+
+```sh
+.venv/bin/python -m unittest tests.workflow.process_lab.ProcessTests -v
+```
+
 ## 源码与测试对照
 
 | 被测类或函数 | 测试文件 | 关注点 |

@@ -143,7 +143,7 @@ class SummaryStrategy:
             new_summary_text = summarize.text
 
         # 压缩后判断是否符合需求
-        # TODO 6：区分“触发压缩”和“允许发送”。达到阈值就检查，最终输入等于阈值仍可发送。
+        # 区分“触发压缩”和“允许发送”。达到阈值就检查，最终输入等于阈值仍可发送。
         # older 为空时也要检查。以 8,000 为例，8,000 可返回，8,001 应报告实际用量和上限。
         # 此处没有正在处理的异常，裸 raise 会触发 RuntimeError。超限时应明确抛出 ValueError。
         if self.meter.count(input_messages) + self.tool_tokens > self.threshold_tokens:
