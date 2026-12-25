@@ -2,7 +2,7 @@
 
 按正常顺序从 SQLite 队列领取一步。需要测试数据时，启动参数 --add 会先登记一张卡。
 沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
-导入模块不会写入数据库。后续执行和提交仍为手写练习，见 docs/workflow-worker.md。
+导入模块不会写入数据库。候选提交与独立验收仍为手写练习，见 docs/workflow-worker.md。
 """
 
 import argparse
@@ -16,7 +16,7 @@ from time import time_ns
 from uuid import uuid4
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
-from agent_workflow.bootstrap import create_executor, create_turn_checker
+from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
 from agent_workflow.workflow.entities import StepKind, StepStatus, TaskSpec, Verdict, WorkflowStep
 from agent_workflow.workflow.runner import AgentExecutor, AgentResult, ExecutionInterrupted, Verifier, WorkflowRunner
@@ -294,15 +294,14 @@ class DefaultWorkflowRunner:
             return StepResult(
                 event=WorkflowEvent.PATCH_READY,
                 turn_id=agent_result.turn_id,
-                candidate=agent_result.candidate,
+                candidate=agent_result.candidate
             )
         # 手写练习 C。候选归属不符时要保留真实轮次，但拒绝携带错误候选。
         # 在 ExecuteTests 中观察这个分支，检查下面的 candidate 是否仍被带回。
         return StepResult(
             event=WorkflowEvent.EXECUTION_BLOCKED,
             error="任务执行编号不正确",
-            turn_id=agent_result.turn_id,
-            candidate = agent_result.candidate,
+            turn_id=agent_result.turn_id
         )
 
     def _verify(self, work: ClaimedStep) -> StepResult:
@@ -369,8 +368,7 @@ def main(argv: list[str] | None = None) -> None:
     # 选择配置与装配适配器只发生在入口。_process、_execute 和状态机无需判断 SDK 类型。
     profile = settings.profile(args.profile)
     executor = create_executor(settings, profile, now_ms)
-    store = SQLiteWorkerStore(settings.database, profile=profile.name,
-                              has_saved_turn=create_turn_checker(profile))
+    store = SQLiteWorkerStore(settings.database, profile=profile.name)
     if args.add:
         add_task(store)
 

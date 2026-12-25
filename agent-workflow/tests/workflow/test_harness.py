@@ -69,9 +69,11 @@ class ExecutorTests(unittest.TestCase):
         run_id = submit_task(self.worker, "new", now=1)
 
         def observe(prompt):
-            # 从另一个连接读取，证明请求发出前已经提交绑定和执行意图。
-            self.assertEqual(self.worker.get(run_id).run.external_session_id, self.session.id)
-            self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+            # 即使只读权限已设置成功，在业务回答返回前也只能看到调用意图。
+            self.assertIsNone(self.worker.get(run_id).run.external_session_id)
+            self.assertEqual(self.db.execute(
+                "SELECT status, sdk_session_id FROM workflow_agent_turns"
+            ).fetchone(), ("STARTED", self.session.id))
             return response()
 
         self.session.run.side_effect = observe
@@ -79,6 +81,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertFalse(self.runner.run_once("A"))
         self.assertIsInstance(self.executor, DeepSeekHarnessExecutor)
         snapshot = self.worker.get(run_id)
+        self.assertEqual(snapshot.run.external_session_id, self.session.id)
         self.assertIs(snapshot.run.status, WorkflowState.BLOCKED)
         self.assertEqual(snapshot.last_seq, 3)
         step, = snapshot.steps
@@ -118,6 +121,7 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(work.snapshot.run, work.step, prompt="再来一次")
         self.assertEqual(self.session.run.call_count, 2)
+        self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
     def test_expired_during_permission_check_never_sends_task(self):
@@ -195,4 +199,31 @@ class ExecutorTests(unittest.TestCase):
         self.db.execute("DROP TRIGGER fail_event")
         self.assertTrue(self.worker.finish(work.ticket, result=result, now=56))
         self.assertFalse(self.worker.finish(work.ticket, result=result, now=57))
+        self.assertEqual(self.session.run.call_count, 2)
+
+    def test_no_binding_when_result_belongs_to_another_session(self):
+        work = self.claim()
+        self.session.run.side_effect = [response("permission"), response(session_id="other")]
+        with self.assertRaises(HarnessFailure):
+            self.executor.execute(work.snapshot.run, work.step, prompt="检查")
+        self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
+        self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_binding_failure_also_rolls_back_completed_receipt(self):
+        work = self.claim()
+        self.db.execute("""CREATE TRIGGER deny_binding BEFORE UPDATE OF external_session_id ON workflow_runs
+                           BEGIN SELECT RAISE(ABORT, '模拟映射写入失败'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.executor.execute(work.snapshot.run, work.step, prompt="检查")
+        self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
+        self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_one_external_session_cannot_attach_to_two_tasks(self):
+        first = self.claim()
+        self.executor.execute(first.snapshot.run, first.step, prompt="首次执行")
+        submit_task(self.worker, "another", now=2)
+        second = self.runner._claim_one("worker")
+        with self.assertRaises(ExecutionConflict):
+            self.executor.execute(second.snapshot.run, second.step, prompt="不可跨任务继续")
+        self.assertIsNone(self.worker.get(second.ticket.run_id).run.external_session_id)
         self.assertEqual(self.session.run.call_count, 2)

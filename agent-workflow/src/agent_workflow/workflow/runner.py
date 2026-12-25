@@ -14,7 +14,7 @@ class ExecutionInterrupted(RuntimeError):
 class AgentResult:
     """一次执行的结果。回答和轮次来自执行器，候选来自受控工作区。"""
 
-    turn_id: str  # 从已完成的本轮消息提取，供 Worker 把执行步骤关联到真实对话。
+    turn_id: str  # 已确认执行记录的追踪号。自研使用引擎轮次号，DeepSeek 另存 external_turn。
     answer: str  # 本次执行返回的最终回答，不作为提交证明。
     candidate: Candidate | None  # 工作区核实的本步提交。只有文本回答时可为空。
 
@@ -23,10 +23,10 @@ class AgentExecutor(Protocol):
     """Worker 的执行接口。每种适配器自行处理所用 SDK 的输入与结果。"""
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
-        """处理一次 EXECUTE。复用任务绑定的会话，保留真实轮次和最终回答。
+        """处理一次 EXECUTE。首次成功时绑定 SDK 会话，后续恢复它并返回本轮凭据与最终回答。
 
         执行成功后由适配器另行核对本步骤的候选，不能从自然语言中猜测提交 SHA。
-        本地执行器使用 Harness.run。Worker 不需要知道引擎参数或 SDK 内部如何保存会话。
+        本地执行器使用 HarnessSession.run。Worker 不需要知道引擎参数或 SDK 内部如何保存会话。
 
         本协议不持有数据库写锁，也不负责把任务状态改成 VERIFYING。
         """

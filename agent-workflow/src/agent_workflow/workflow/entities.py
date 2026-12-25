@@ -83,7 +83,7 @@ class WorkflowRun(TaskSpec):
     """workflow_runs 一行对应一张任务卡。一次任务可以多次调用 engine.run。"""
 
     run_id: int  # 看板 Task.id。AG-17 是显示格式，数据库中只存 17。
-    session_id: str  # 任务独占的逻辑会话编号。跨库传给 SDK，不依赖会话表外键。
+    session_id: str  # Workflow 自己的追踪编号，不作为 SDK 会话号。
     submitted_by: str  # 由服务端确认的用户身份。
     request_id: str  # 同一提交人重发相同创建请求时复用，避免一键生成两张卡。
     status: WorkflowState  # 整张工单所处的阶段。可在同一阶段内领取多个不同步骤。
@@ -93,7 +93,7 @@ class WorkflowRun(TaskSpec):
     created_at: int  # 工单首次提交时间，重复提交同一请求时保持不变。
     updated_at: int  # 工单最近更新时间，用于看板排序。
     harness_profile: str = "local_v1"  # 入队时固定，修改默认配置不改变已有卡片。
-    external_session_id: str | None = None  # 外部 SDK 的持久会话，不能当作本地轮次号。
+    external_session_id: str | None = None  # 所有 Agent 共用的绑定字段。首次成功后写入 SDK 分配的会话号。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -107,7 +107,7 @@ class WorkflowStep:
     owner: str | None  # 仅 RUNNING 时记录持有租约的 Worker 标识，其余状态为空。
     epoch: int  # 首次领取从 0 变为 1，接管同一步时加 1，正常续租不增加。
     lease_until: int | None  # 租约截止时间，当前时间达到此值即过期。未持有租约时为空。
-    turn_id: str | None  # EXECUTE 关联的已保存轮次，配合工单的 session_id 由对应 SDK 核验。无轮次时为空。
+    turn_id: str | None  # EXECUTE 关联的已保存轮次，配合已绑定的 external_session_id 核对执行凭据。无轮次时为空。
     error: str | None  # 可展示的失败或暂停原因，需脱敏。正常完成时可为空。
     created_at: int  # 步骤首次入队时间，同一步被接管后仍保留。
     updated_at: int  # 本步骤最近变更时间，例如领取或提交执行结果的时刻。

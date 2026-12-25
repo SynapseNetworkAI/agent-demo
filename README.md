@@ -19,13 +19,13 @@ flowchart LR
     Worker <-->|领取步骤和保存结果| Q
     Worker -->|ds_v1 默认| DS[官方 DeepSeek Harness]
     DS --> Home[agent-workflow/data/dsh]
-    Worker -.->|local_v1 手写练习| SDK[自研 AgentHarness]
+    Worker -->|local_v1| SDK[自研 HarnessSession]
     SDK --> Loop[engine.run]
     CLI[Harness 命令行] --> Loop
     Loop <-->|SessionManager| S[(sessions.sqlite3)]
 ```
 
-提交任务会分配 `session_id`，任务进入 `PENDING`。Worker 单独运行，一次领取一个步骤。官方 SDK 管理自己的外部会话。自研分支按 `session_id` 接续对话，按 `turn_id` 核对已保存的轮次。两个库各自提交事务，跨库通过接口核对结果。
+提交任务会分配 `session_id`，任务进入 `PENDING`。Worker 单独运行，一次领取一个步骤。Workflow 保留自己的 `session_id`。自研和 DeepSeek 都在首次执行时自行生成 SDK 会话号。收到完整结果后，Workflow 将该编号绑定到 `external_session_id`，后续只用此编号恢复。见[会话绑定时序图](agent-workflow/docs/workflow-harness.md)。
 
 ### 第一次运行
 
@@ -74,7 +74,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 [Agent Workflow](agent-workflow/README.md) runs the task API and a one-step worker. [Agent Harness](agent-harness/README.md) contains the Python agent loop, tools, context policies and session store. [Agent Web](agent-web/README.md) talks to the API. Both Python packages use the same uv workspace. Each owns its configuration, SQL schema, data directory and scripts.
 
-Run the setup commands above from the repository root. The workflow API uses `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. The default `ds_v1` worker uses the official DeepSeek Harness SDK in read-only mode. The local SDK adapter and verification steps are hands-on exercises.
+Run the setup commands above from the repository root. The workflow API uses `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. The default `ds_v1` worker uses the official DeepSeek Harness SDK in read-only mode. Both adapters let the SDK create its own session. Workflow keeps its logical session ID and binds the returned SDK ID to `external_session_id` after the first successful task input. Follow-up steps resume that session. Independent verification remains a hands-on exercise.
 
 Run each package’s `infra/test.sh` for offline regression tests. Add `--all` to include unfinished exercises. Live prompts and worker jobs may incur API charges.
 

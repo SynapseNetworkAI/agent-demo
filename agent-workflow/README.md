@@ -2,7 +2,7 @@
 
 [仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [测试索引](tests/README.md)
 
-任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness 只读执行，以及留给你练习的自研 SDK。
+任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness 只读执行，以及使用独立会话库的自研 SDK。
 
 ## 本地启动
 
@@ -47,15 +47,24 @@ WHERE table_name = 'workflow_steps'
 ORDER BY ordinal_position;
 ```
 
+## 会话绑定与数据库升级
+
+对于时间列已转为文本的旧库，先停止 Worker，在 `agent-workflow/` 执行一次 `../.venv/bin/python infra/init_db.py`，为调用记录补充 `sdk_session_id` 并建立会话唯一索引。已有的 DeepSeek 绑定会保留。尚未绑定的任务仍为空。程序运行时不会建表或自动迁移。
+
+1. `workflow_runs.session_id` 由工作流生成，看板与任务目录使用它。
+2. 适配器首次调用 `start_session()`。它把句柄号写入调用日志，任务的 `external_session_id` 仍为 NULL。
+3. 得到完整的业务回答后，在一个事务中写入 `COMPLETED` 并绑定 `external_session_id`。恢复时只使用 `resume_session(run.external_session_id)`。
+4. 失租、串号或会话丢失时不换新会话。先核对执行记录。详见[设计、时序图与核对 SQL](docs/workflow-harness.md)。
+
 ## 配置与存储边界
 
-- [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。切换到 `local_v1` 前请先补齐[三个手写方法](docs/workflow-process.md#harness)。
+- [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。使用 `local_v1` 前请初始化独立的自研会话库。
 - `--profile` 只选择当前进程处理的队列。`--add` 额外插入一条真实测试任务，依旧按该配置的入队顺序领取。无需调试数据时省略它。`--database` 仅覆盖本次 Worker 的工作流库。
 - 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
 - 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。当前只读预设约束工具操作，单独的目录本身不提供操作系统级隔离。
 - 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
 - `workflow_agent_turns` 只保存身份、外部轮次、状态、字符数与时间。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
-- 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流按 `session_id`、`turn_id` 核验结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
+- 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流根据本库的 SDK 执行凭据核验本轮结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
 
 ## 离线测试
 
@@ -66,7 +75,7 @@ ORDER BY ordinal_position;
 
 [测试脚本](infra/test.sh) 运行所有常规用例和 [官方运行时联调](tests/workflow/runtime_lab.py)。后者在本机回放模型响应，使用临时库和真实 SDK 子进程，覆盖任务提交、领取、只读执行、受阻和会话恢复。无需付费密钥。
 
-`--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器和独立验收练习。尚未完成的练习会返回非零退出码。当前需要补齐 `EngineAgentExecutor.execute`、`_verify`，并让 `_execute` 拒绝来自其他任务或步骤的候选提交。下一步见[学习计划](docs/next-steps.md)。
+`--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器和独立验收练习。尚未完成的练习会返回非零退出码。下一阶段需要补齐 `finish` 的候选提交分支和 `_verify`。下一步见[学习计划](docs/next-steps.md)。
 
 ## 独立安装
 

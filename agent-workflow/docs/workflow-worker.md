@@ -51,15 +51,15 @@ flowchart TD
     U -->|提交成功| G["6 · get 重读并核对租约"]
     G -->|失效| N
     G -->|有效| S["返回 ClaimedStep"]
-    S --> P["_process · 当前手写位置"]
-    P -.-> F["finish 提交执行结果"]
+    S --> P["_process · 分派步骤"]
+    P --> F["finish 提交执行结果"]
 ```
 
 ### 如何判断领取成功
 
-首次领取后应看到 `任务=EXECUTING，版本=2` 和 `状态=RUNNING，owner=worker-01，epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。租期统一使用 `LeasePolicy` 的 30 秒。断点停留太久可能导致核验时租约已过期。
+首次领取后应看到 `任务=EXECUTING，版本=2` 和 `状态=RUNNING，owner=worker-01，epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。自研执行器默认租期为 30 秒，DeepSeek 的租期为请求超时加 60 秒。断点停留太久可能导致核验时租约已过期。
 
-**当前手写边界在 `_process`。** 领取事务提交后，`run_once` 会继续调用 `_process(work)`。这个方法仍保留 `NotImplementedError`，可在这里打断点观察 `work`。此时还没有调用模型或 `finish`，任务仍在执行中，租约到期后可能再次被选中。完整流程只有 `finish` 成功提交后才返回 `True`。
+**下一处手写练习是 `finish` 的 `PATCH_READY` 分支。** `_process` 已接通 Agent 执行。首轮成功后重新查询任务，检查 `external_session_id`。即使已有完整回答，没有可核验的候选时任务也会进入 `BLOCKED`。完整流程只有 `finish` 成功提交后才返回 `True`。
 
 **断点 7**　在 `result = self._process(work)` 处展开 `work.step.kind`。按[分派流程图和引擎时序图](workflow-process.md)先写 `_process`，再用[分组测试](workflow-process.md#tests)分别验证执行和验收。后续再接 `finish`、常驻循环和心跳。以下章节同时描述了这些设计目标。
 
@@ -71,7 +71,7 @@ flowchart TD
 | FastAPI | 任务与步骤快照 | 收到请求时 | 创建、查询，未来处理人工审批 |
 | Worker | `workflow_steps` 联合 `workflow_runs` | 空闲建议每 1 秒一次，有进展立即找下一项 | 找到步骤、竞争领取、处理、提交证据 |
 | 续租心跳 | 当前运行步骤的租约 | 只在耗时步骤执行期间，建议每 10 秒一次 | 保持本次执行权，不领取其他工作 |
-| `engine.run` | 当前会话的消息 | 一轮中每次 `model.decide` 前 | 执行模型与工具循环，返回最终回答 |
+| `engine.run` | 当前会话的消息 | 一轮中每次 `model.decide` 前 | 执行模型与工具循环，返回含最终回答的 `EngineResult` |
 
 **为什么轮询步骤表？** `workflow_runs.status` 表示整张卡的阶段，`workflow_steps.status` 表示一次具体工作能否被领取。首次提交时二者都叫 `PENDING`。第一次测试失败后，卡片可以已经是 `EXECUTING`，而新建的 `execute-2` 仍为 `PENDING`。只查待执行的卡片会漏掉修复和验收。
 
@@ -82,7 +82,7 @@ flowchart LR
     UI["浏览器看板"] -->|提交与查询| API["FastAPI 进程"]
     API --> Board["LocalTaskBoard"]
     Board --> Tasks["SQLiteTaskStore"]
-    Tasks <--> DB[("同一份 SQLite")]
+    Tasks <--> DB[("Workflow 任务库")]
     subgraph Worker["目标架构 · 独立常驻 Worker 进程"]
         Poll["PollingWorker"] --> Runner["DefaultWorkflowRunner"]
         Runner --> Store["SQLiteWorkerStore"]
@@ -93,11 +93,13 @@ flowchart LR
         Heart -->|renew| Store
     end
     Store <--> DB
-    Executor --> SDK["AgentHarness.run"]
+    Executor --> Journal["ExecutionJournal"]
+    Journal <--> DB
+    Executor --> SDK["HarnessSession.run"]
     SDK --> Engine["engine.run"]
     Engine --> Model["Model.decide 与受控工具"]
     SDK --> Session["SessionManager"]
-    Session <--> DB
+    Session <--> SessionDB[("独立的 Harness 会话库")]
 ```
 
 建议先让 FastAPI 和 Worker 使用两个独立进程，复用 [application.toml](../config/application.toml) 的 `workflow.database`。这样浏览器关闭、API 热重载、Worker 重启都不会自动删除任务。先使用现有 SQLite 和标准库，不额外引入消息队列。不要把无限循环放在路由函数或模块顶层。未来若改成多个服务实例，仍需保留原子领取和失租保护。
@@ -114,7 +116,7 @@ flowchart LR
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。常驻循环、停止、续租留作练习 |
 | [executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
-| [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness`、`HarnessResult` | 管理会话与上下文，调用引擎，从本轮新增消息中取得真实编号 |
+| [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness` | 创建或恢复 [HarnessSession](../../agent-harness/src/agent_harness/harness/session.py)，由句柄运行引擎、校验本轮并返回 `RunResult` |
 | [engine.py](../../agent-harness/src/agent_harness/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
 
 **方法写在哪里？** 例如 `WorkflowRunner.run_once` 是约定，真正手写的位置是 `DefaultWorkflowRunner.run_once`。实现类只要满足协议签名即可。`SQLiteWorkerStore` 继承普通类 `SQLiteTaskStore` 是为了复用已有方法。它支持 Worker 所需的最小协议，当前不负责批准和远端写入。
@@ -127,8 +129,8 @@ flowchart LR
 | `claim` | `Lease 或 None` | 拿不到票据时，后续模型调用次数应为零 |
 | `get` | `RunSnapshot 或 None` | 实际任务版本等于票据版本，在步骤集合中找到刚领取的步骤 |
 | `_claim_one` | `ClaimedStep 或 None` | 将票据、最新快照和匹配的步骤交给调度器 |
-| `engine.run` | `str` | 仅当前轮回答，不含候选、审批或工作流状态 |
-| `AgentHarness.run` | `HarnessResult` | 会话、真实轮次与回答，不包含任务状态或 Git 候选 |
+| `engine.run` | `EngineResult` | 引擎生成的轮次号、回答、结束原因与调用次数 |
+| `HarnessSession.run` | `RunResult` | 会话、真实轮次与回答，不包含任务状态或 Git 候选 |
 | `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
 | `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
 | `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
@@ -252,7 +254,8 @@ sequenceDiagram
     participant S as SQLiteWorkerStore
     participant T as transition
     participant A as EngineAgentExecutor
-    participant K as AgentHarness
+    participant J as ExecutionJournal
+    participant K as AgentHarness 与 HarnessSession
     participant E as engine.run
     participant H as SessionManager
     W->>S: next_step 查到 execute-1
@@ -267,12 +270,16 @@ sequenceDiagram
     W->>S: get 重新读取快照
     S-->>W: RunSnapshot
     W->>A: execute，传入已领取的任务和步骤
-    A->>K: run 提问、会话号、工作区
+    A->>K: 首次创建，后续用 external_session_id 恢复
+    K-->>A: SDK 句柄
+    A->>J: 登记 STARTED 与句柄 ID
+    A->>K: session.run(prompt)
     K->>H: 打开主会话，记录原消息数
     K->>E: 传入模型、工具、会话和上下文
-    E-->>K: 最终回答 str
-    K->>H: 识别新增 turn_id，正常退出并保存
-    K-->>A: HarnessResult
+    E-->>K: EngineResult
+    K->>H: 校验引擎返回的 turn_id，正常退出并保存
+    K-->>A: RunResult
+    A->>J: 原子确认 COMPLETED 与首次绑定 external_session_id
     A->>A: 从受控工作区核对候选
     A-->>W: AgentResult
     W->>S: finish 提交票据和 StepResult
@@ -303,18 +310,18 @@ sequenceDiagram
 
 ### 两次事务之间 · 一次 Agent Loop
 
-[执行器](../src/agent_workflow/workflow/executor.py) 只向 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 传入提问、会话号和可选工作区。SDK 负责准备 [引擎](../../agent-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
+[执行器](../src/agent_workflow/workflow/executor.py) 只向 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 传入提问和可选工作区，恢复时提供 SDK 自己的编号。SDK 负责准备 [引擎](../../agent-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
 
 | 输入或输出 | 从哪里取得 | 注意点 |
 | --- | --- | --- |
 | `prompt` | `_build_prompt` 读取标题、验收条件和任务目标 | 修复轮附上匹配候选的失败断言。历史由上下文管理器准备 |
 | `model` | 按统一配置由 [create_model](../../agent-harness/src/agent_harness/models/factory.py) 创建 | SDK 优先使用注入的模型，未注入时才按配置选择 |
 | `tools` | [ToolRegistry.tools](../../agent-harness/src/agent_harness/tools/registry.py) | 模型声明的工具与可执行工具来自同一注册表。项目工作区隔离尚待接入 |
-| `session` | [SessionManager.open](../../agent-harness/src/agent_harness/session/manager.py) 使用 `run.session_id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
+| `session` | [SessionManager.open](../../agent-harness/src/agent_harness/session/manager.py) 使用 SDK 的 `session.id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
 | `context_manager` | [ContextManager.open](../../agent-harness/src/agent_harness/context/manager.py) | 每次模型请求前由引擎调用 `build` |
 | `max_steps / timeout` | `settings.agent` | 分别限制单轮模型决策次数和同步调用边界的时间预算 |
-| `answer` | `engine.run` 返回的字符串 | 只说明本轮对话已经结束 |
-| `turn_id` | 执行前的 `message_count` 定位新增消息，执行后读 `snapshot(start)` | 新增的首条 user 消息和本轮其余消息应共用真实轮次号 |
+| `answer` | `EngineResult.answer`，经 SDK 转为 `RunResult.final_response` | 只说明本轮对话已经结束 |
+| `turn_id` | 从 `EngineResult` 取得，使用 `snapshot(start)` 核对 | 新增的首条 user 消息和本轮其余消息应共用真实轮次号 |
 | `candidate` | `CandidateReader.find` 核对工作区产物 | 检查任务、步骤和完整 SHA。候选缺失时不能宣称可以验收 |
 
 **当前项目最容易踩的坑**　[默认工具注册表](../../agent-harness/src/agent_harness/tools/bootstrap.py) 目前只有磁盘容量查询工具。它不会生成 Git 提交。即使模型给出漂亮的修复建议，这套代码交付流程也应由 `EXECUTION_BLOCKED` 进入 `BLOCKED`。先验证这一条真实路径，就能练习从 PENDING 到一次完整的引擎调用。之后再提供受控候选读取器，验证进入 `VERIFYING` 的路径。
@@ -338,7 +345,7 @@ sequenceDiagram
 
 ## 5. 用一张任务卡核对数据库变化
 
-下面是**教学推演**，使用任务 17、会话 s17、初始修复余额 1。假设每次领取和完成各增加一次版本，续租不改版本。`t1` 和 `t2` 代表引擎生成的不同轮次号。示例覆盖开启验收以后的目标行为。
+下面是**教学推演**，使用任务 17、Workflow 编号 s17、SDK 会话 sdk-90、初始修复余额 1。假设每次领取和完成各增加一次版本，续租不改版本。`t1` 和 `t2` 代表引擎生成的不同轮次号。示例覆盖开启验收以后的目标行为。
 
 | version | 操作 | 任务状态 | 当前步骤与结果 | 余额 | 调用引擎 |
 | ---: | --- | --- | --- | ---: | --- |
@@ -393,7 +400,7 @@ sequenceDiagram
 | 会话保存后、finish 前 | 已有本轮消息，步骤的 turn_id 仍可能为空 | 不能用最后一条消息猜测归属。能核实则复用证据，否则暂停 |
 | finish 成功后、Worker 收到结果前 | 步骤已完成，可能已有下一步 | 重新读取快照，旧票据不允许重复扣预算或再建步骤 |
 
-当前 `engine.run` 内部生成 `turn_id`，`SessionManager` 自动保存与工作流提交分属不同事务。第一版无法保证跨进程崩溃后只调用一次引擎。若未来要自动恢复这段空隙，可讨论在领取阶段持久化尝试编号，再让引擎接收可追踪的关联信息。本次保持引擎接口不变。
+当前 `engine.run` 内部生成 `turn_id`，`SessionManager` 自动保存与工作流提交分属不同事务。如果 SDK 已完成但工作流还未确认就崩溃，`workflow_agent_turns` 会停在 `STARTED`。通过 `sdk_session_id` 追查该次执行，先人工核对，禁止自动重发。
 
 <a id="worker-tests"></a>
 

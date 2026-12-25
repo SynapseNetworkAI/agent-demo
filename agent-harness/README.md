@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎和工具 | [架构](docs/architecture.md) · [手写教程](docs/tutorial.md) · [每轮消息](docs/agent-loop.md) · [工具路由](docs/deepseek-harness-tool-routing.md) |
 | 上下文 | [Token 计量](docs/token-meter.md) · [窗口](docs/context-manager.md#budget-flow) · [增量摘要](docs/context-compressor.md#summary-flow) · [DeepSeek Harness](docs/deepseek-harness-context.md) |
-| 会话与 SDK | [会话生命周期](docs/python-session-manager.md) · [SDK 定义](src/agent_harness/harness/sdk.py) · [E1、E2 练习](tests/harness/harness_lab.py) |
+| 会话与 SDK | [会话生命周期](docs/python-session-manager.md) · [SDK 定义](src/agent_harness/harness/sdk.py) · [会话与引擎回归](tests/harness/harness_lab.py) |
 
 ## 本地启动与测试
 
@@ -31,12 +31,35 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./infra/start.sh --session-id study "我叫什么？"
 ```
 
-[测试脚本](infra/test.sh) 默认运行离线回归。`--all` 额外发现所有 `*_lab.py` 的 unittest 用例，包括待手写的 `AgentHarness._turn_id` 和 `run`。只想调试工具循环与窗口，可以单独运行以下命令。
+[测试脚本](infra/test.sh) 默认运行离线回归。默认回归包括 SDK 会话与结果测试，`--all` 扫描全部 `*_lab.py`。只想调试工具循环与窗口，可以单独运行以下命令。
 
 ```sh
 ../.venv/bin/python -m unittest discover -s tests -t . -k test_disk_round_trip -v
 ../.venv/bin/python -m agent_harness.context.window
 ```
+
+## Python SDK
+
+下例会请求配置中的真实模型。使用 SQLite 自动保存，先按启动说明建库。希望离线调试时运行 `../.venv/bin/python -m unittest tests.harness.harness_lab -v` 即可。
+
+```python
+from agent_harness import AgentHarness, FinishReason
+
+with AgentHarness() as sdk:
+    session = sdk.start_session()
+    first = session.run("记住项目的代号是松树")
+    if first.finish_reason is FinishReason.COMPLETED:
+        saved_id = first.session_id
+        print(first.turn_id, first.final_response, first.usage)
+
+        # 模拟重新打开同一个会话。新一轮会自动读取已保存的对话。
+        followup = sdk.resume_session(saved_id).run("项目的代号是什么？")
+        print(followup.finish_reason, followup.final_response)
+```
+
+[公开入口](src/agent_harness/harness/sdk.py) 负责创建和恢复会话。[会话句柄](src/agent_harness/harness/session.py) 在 `run` 时严格加载需要恢复的历史。历史缺失或只有空会话记录时抛出 `SessionNotFound`，不会静默创建同名空会话。内存或关闭自动保存时仅支持在同一新句柄上继续。每次 `sdk.run(prompt)` 都开启独立对话。
+
+[执行结果](src/agent_harness/harness/result.py) 包含真实轮次号、结束原因、回答、决策次数、本地工具次数和毫秒耗时。DeepSeek 模型返回实际用量时按本轮聚合，缺失时 `usage=None`。空白回答会在保存前被拒绝。模型或存储异常会抛出 `HarnessError`。引擎预算耗尽会返回 `max_steps` 或 `timeout`，不会保存未完成的消息。`cancelled` 为预留枚举。工作流的会话映射见[接入设计](../agent-workflow/docs/workflow-harness.md)。
 
 ## 查看字段说明
 
@@ -107,15 +130,15 @@ sessions = SessionManager()  # 读取缓存的默认配置，也可显式传入 
 model = Mock()
 model.decide.return_value = Answer("记住了。")  # 离线示例，无需 API 密钥
 with sessions.open("study") as session:
-    run("我的名字叫小林", model, {}, session=session)
-    turn_id = session.snapshot()[-1].turn_id
+    result = run("我的名字叫小林", model, {}, session=session)
+    turn_id = result.turn_id
     assert turn_id is not None
     print(session.turn_messages(turn_id))  # 本次提问和回答
 ```
 
 在 SQLite 模式下，`with` 正常结束且开启 `auto_save` 才会写回。异常退出时跳过保存并关闭连接。内存模式每次打开都创建独立会话。只需要临时会话时，可直接调用 `SessionManager.new()`。
 
-默认数据库为 `data/sessions.sqlite3`。[sql/schema.sql](sql/schema.sql) 定义 `sessions`、`messages`、`context_summaries` 与相关索引。`SessionManager.has_saved_turn` 只按会话和轮次核验是否落库，不向工作流返回消息正文。
+默认数据库为 `data/sessions.sqlite3`。[sql/schema.sql](sql/schema.sql) 定义 `sessions`、`messages`、`context_summaries` 与相关索引。`SessionManager.has_saved_turn` 可在引擎侧检查持久化结果。Workflow 消费 SDK 回执，不需要访问消息库。
 
 脚本可以重复执行，保留已有数据。建库脚本默认读取配置中的 `session.database`。纯内存模式使用 `session.storage = "memory"`，无需初始化。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
 

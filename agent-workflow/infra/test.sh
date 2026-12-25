@@ -14,7 +14,7 @@ status=0
 "$python" -m unittest discover -s tests -t . -b || status=1
 # 官方 SDK 连接本机回放服务，不访问付费接口。这个用例也包含在 --all 的练习扫描中。
 if [[ $# -eq 0 ]]; then
-  "$python" -m unittest tests.workflow.runtime_lab -b || status=1
+  "$python" -m unittest tests.workflow.runtime_lab tests.workflow.executor_lab tests.workflow.process_lab.ExecuteTests -b || status=1
 fi
 if [[ "${1:-}" == "--all" ]]; then
   # 包含尚未完成的手写练习，失败时请查看对应的断言或 NotImplementedError。

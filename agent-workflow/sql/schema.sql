@@ -17,11 +17,11 @@ BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS workflow_runs (
     -- 任务自增主键。看板显示 AG-17 时这里存 17，后续步骤、候选和事件都按此编号关联。
     run_id        INTEGER PRIMARY KEY AUTOINCREMENT,  -- 任务编号
-    -- 提交任务时分配，后续修复沿用。自研 SDK 用它恢复历史，外部 SDK 另有 external_session_id。
+    -- 由 Workflow 分配，仅用于任务追踪和工作区隔离，不作为 SDK 会话编号。
     session_id    TEXT NOT NULL UNIQUE CHECK (length(trim(session_id)) > 0),  -- 任务的逻辑会话编号
     -- 工单创建时绑定的服务端执行配置。调整默认值不改变已有任务的 SDK。
     harness_profile TEXT NOT NULL DEFAULT 'local_v1' CHECK (length(trim(harness_profile)) > 0),  -- 任务绑定的执行配置
-    -- DeepSeek 返回的会话标识。首次提交输入前持久化，修复步骤从该会话恢复。
+    -- 所有 SDK 首轮成功返回后绑定自己的会话 ID。后续修复只能恢复此会话。
     external_session_id TEXT CHECK (external_session_id IS NULL OR length(trim(external_session_id)) > 0),  -- 外部 SDK 会话编号
     -- 服务端确认的提交人身份，用于筛选本人任务及区分不同用户的创建请求。
     submitted_by  TEXT NOT NULL,  -- 任务提交人
@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 );
 CREATE INDEX IF NOT EXISTS workflow_board ON workflow_runs(status, updated_at DESC, run_id DESC);
 
+-- 同一执行配置下两个任务不能共用一个 SDK 会话。首次运行前允许多条 NULL。
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_sdk_session
+    ON workflow_runs(harness_profile, external_session_id) WHERE external_session_id IS NOT NULL;
+
 -- WorkflowStep 记录一项工作。同一任务可以有 execute-1、verify-1、execute-2 等多个步骤。
 -- 重领同一步时保留 step_id 并递增 epoch。修复另建步骤、生成新 turn_id，继续使用原会话。
 CREATE TABLE IF NOT EXISTS workflow_steps (
@@ -80,7 +84,7 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     epoch       INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),  -- 领取代次
     -- 仅 RUNNING 有值。将此列与 lease_fraction 合起来比较，达到截止时间后允许接管。
     lease_until    TEXT CHECK (lease_until IS datetime(lease_until, '+0 seconds')),  -- 租约到期时间（UTC+8）
-    -- 仅 EXECUTE 可填写。自研轮次由 SDK 配合 session_id 核验，外部轮次关联 workflow_agent_turns.turn_id。
+    -- 仅 EXECUTE 可填写。两种 SDK 统一关联 workflow_agent_turns 中已确认的 turn_id。
     turn_id     TEXT,  -- 关联的执行轮次编号
     -- 受阻或失败时供看板展示的脱敏原因。没有错误时为空。
     error       TEXT,  -- 脱敏后的失败原因
@@ -98,13 +102,13 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
 );
 CREATE INDEX IF NOT EXISTS workflow_claim ON workflow_steps(status, lease_until, lease_fraction, created_at);
 
--- 只记录外部 SDK 的执行凭据。每个执行步骤只能登记一次调用意图。
+-- 记录所有 SDK 的执行凭据。每个执行步骤只能登记一次调用意图。
 CREATE TABLE IF NOT EXISTS workflow_agent_turns (
     -- 所属任务，关联 workflow_runs.run_id。与 step_id 共同定位一次逻辑执行。
     run_id      INTEGER NOT NULL,  -- 所属任务编号
-    -- 本次外部调用关联的 EXECUTE 步骤。重领同一步应先核对原记录，避免重复调用。
-    step_id     TEXT NOT NULL,  -- 调用外部 SDK 的步骤编号
-    -- 本地追踪编号。用于 StepResult.turn_id，不复用 SDK 的 session_id。
+    -- 本次 SDK 调用关联的 EXECUTE 步骤。重领同一步应先核对原记录，避免重复调用。
+    step_id     TEXT NOT NULL,  -- 调用 SDK 的步骤编号
+    -- STARTED 时生成追踪号。自研完成时替换为引擎真实轮次号，DeepSeek 保留追踪号。
     turn_id     TEXT NOT NULL UNIQUE,  -- 本地执行轮次编号
     -- 登记意图时的租约代次，用于恢复核对。
     epoch       INTEGER NOT NULL CHECK (epoch > 0),  -- 登记调用时的领取代次
@@ -112,7 +116,7 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
     status      TEXT NOT NULL CHECK (status IN ('STARTED', 'COMPLETED')),  -- 外部调用确认状态
     -- 对应 SDK 最后一个 turn/end 的序号。外部编号可能只在该会话内唯一。
     external_turn INTEGER,  -- 外部 SDK 轮次序号
-    -- 发给外部 SDK 的完整提示词字符数，按 len(prompt) 统计，与模型 Token 数分开计量。
+    -- 发给 SDK 的完整提示词字符数，按 len(prompt) 统计，与模型 Token 数分开计量。
     prompt_chars INTEGER NOT NULL CHECK (prompt_chars >= 0),  -- 输入字符数
     -- 最终回答的字符数，按 len(answer) 统计。结果尚未确认时为空，正文留在 SDK 中。
     answer_chars INTEGER CHECK (answer_chars >= 0),  -- 回答字符数
@@ -120,6 +124,8 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
     started_at     TEXT NOT NULL CHECK (started_at IS datetime(started_at, '+0 seconds')),  -- 调用登记时间（UTC+8）
     -- 收到回答并写入 COMPLETED 的时间。仍处于 STARTED 时为空。
     completed_at   TEXT CHECK (completed_at IS datetime(completed_at, '+0 seconds')),  -- 结果确认时间（UTC+8）
+    -- 登记意图时保存句柄 ID，便于中断核查。仅在 COMPLETED 后绑定到 workflow_runs。
+    sdk_session_id TEXT CHECK (sdk_session_id IS NULL OR length(trim(sdk_session_id)) > 0),  -- 本次调用的 SDK 会话编号
     PRIMARY KEY (run_id, step_id),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
     CHECK ((status = 'STARTED' AND completed_at IS NULL AND answer_chars IS NULL)
@@ -257,7 +263,7 @@ VALUES
     ('workflow_runs',  1, 'run_id', '任务编号，例如 AG-17 对应 17'),
     ('workflow_runs',  2, 'session_id', '任务的逻辑会话编号，同一任务的修复轮沿用'),
     ('workflow_runs',  3, 'harness_profile', '任务绑定的执行配置，例如 ds_v1 或 local_v1'),
-    ('workflow_runs',  4, 'external_session_id', '外部 SDK 会话编号，用于恢复外部会话'),
+    ('workflow_runs',  4, 'external_session_id', 'SDK 首轮完成后绑定的会话编号，后续仅凭此编号恢复'),
     ('workflow_runs',  5, 'submitted_by', '任务提交人，由服务端确认身份'),
     ('workflow_runs',  6, 'request_id', '创建任务的幂等键，同一提交人重试时复用'),
     ('workflow_runs',  7, 'title', '任务标题，最多 100 个字符'),
@@ -288,7 +294,7 @@ VALUES
     ('workflow_steps', 12, 'lease_fraction', '租约毫秒尾数，三位数字，与 lease_until 合起来判断到期'),
 
     ('workflow_agent_turns',  1, 'run_id', '所属任务编号，与 step_id 共同标识一次执行'),
-    ('workflow_agent_turns',  2, 'step_id', '调用外部 SDK 的步骤编号，同一步只登记一次'),
+    ('workflow_agent_turns',  2, 'step_id', '调用 SDK 的步骤编号，同一步只登记一次'),
     ('workflow_agent_turns',  3, 'turn_id', '本地执行轮次编号，关联 workflow_steps.turn_id'),
     ('workflow_agent_turns',  4, 'epoch', '登记调用时的领取代次，用于核验提交者的执行权'),
     ('workflow_agent_turns',  5, 'status', '外部调用确认状态，STARTED 已登记，COMPLETED 已确认'),
@@ -297,6 +303,7 @@ VALUES
     ('workflow_agent_turns',  8, 'answer_chars', '回答字符数，未确认时为空'),
     ('workflow_agent_turns',  9, 'started_at', '调用登记时间（UTC+8），登记后才发送输入'),
     ('workflow_agent_turns', 10, 'completed_at', '结果确认时间（UTC+8），STARTED 时为空'),
+    ('workflow_agent_turns', 11, 'sdk_session_id', '调用前记录的 SDK 句柄编号，确认结果后才能绑定到任务'),
 
     ('workflow_candidates',  1, 'run_id', '所属任务编号，与 candidate_sha 组成主键'),
     ('workflow_candidates',  2, 'candidate_sha', '候选提交号，完整 Git 提交哈希'),

@@ -77,7 +77,7 @@
 | [contracts.py](../src/agent_harness/contracts.py) | Call 是待执行请求，Message 是历史记录，Answer 是最终答案。 |
 | [手写教程第 5 步](tutorial.md) | 对照完整实现，检查预算判断、调用 ID、消息顺序和退出条件。 |
 
-以下是循环骨架，省略输入校验和异常分支。`dispatch` 是[教程第 3 步](tutorial.md)中负责查找、解析和执行工具的函数。
+以下学习版只返回文本，省略输入校验和异常分支。项目的 `engine.run` 将文本、`turn_id` 和调用统计封装为 [EngineResult](../src/agent_harness/harness/result.py)，SDK 保存会话后再返回 `RunResult`。`dispatch` 是[教程第 3 步](tutorial.md)中负责查找、解析和执行工具的函数。
 
 ```python
 history = [Message("user", prompt)]

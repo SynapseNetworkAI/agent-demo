@@ -30,6 +30,18 @@ def initialize(target: Path) -> None:
         if any(name == "created_at" and kind.upper() == "INTEGER"
                for _, name, kind, *_ in db.execute("PRAGMA table_info(workflow_runs)")):
             raise ValueError("请先离线执行 infra/migrate_timestamps.py，转换历史毫秒时间戳")
+        # 为已采用文本时间的旧库补充调用时的 SDK 编号。旧版只有 DeepSeek 会写日志。
+        # 在同一离线事务中更新列、索引和字段说明，服务启动与 Worker 都不改表。
+        fields = {row[1] for row in db.execute("PRAGMA table_info(workflow_agent_turns)")}
+        if "turn_id" in fields and "sdk_session_id" not in fields:
+            upgrade = """
+            ALTER TABLE workflow_agent_turns ADD COLUMN sdk_session_id TEXT
+                CHECK (sdk_session_id IS NULL OR length(trim(sdk_session_id)) > 0);
+            UPDATE workflow_agent_turns SET sdk_session_id=(
+                SELECT external_session_id FROM workflow_runs WHERE run_id=workflow_agent_turns.run_id
+            );
+            """
+            schema = schema.replace("BEGIN IMMEDIATE;", "BEGIN IMMEDIATE;" + upgrade, 1)
         db.executescript(schema)
         # 已有表不会被 CREATE TABLE IF NOT EXISTS 改写。离线确认关键字段存在即可。
         db.execute("SELECT harness_profile, external_session_id FROM workflow_runs LIMIT 0")

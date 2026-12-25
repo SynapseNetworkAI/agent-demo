@@ -6,10 +6,13 @@
 
 ```mermaid
 flowchart LR
-    U[调用方] --> E[engine.run]
+    U[调用方] --> SDK[HarnessSession.run]
+    SDK --> E[engine.run]
     E --> H[本次消息历史]
     H -->|只读快照| M[Model.decide]
-    M -->|Answer| F[返回文本]
+    M -->|Answer| F[EngineResult 含真实轮次号]
+    F --> V2[校验完整轮次并保存]
+    V2 --> R2[返回 RunResult]
     M -->|Call| V[检查调用与参数]
     V --> R[按名称查找工具]
     R --> T[Tool]
@@ -29,7 +32,7 @@ flowchart LR
 
 ## 一次运行的状态
 
-局部变量包括有序的 history、已经使用的 call_id 集合、当前轮次和 max_steps。每次调用 run 重新创建它们。history 内部可追加，传给模型时转成 tuple。Message 是冻结的数据类。第一版直接返回字符串，失败通过异常通知调用方。
+局部变量包括有序的 history、已经使用的 call_id 集合、当前轮次和 max_steps。每次调用 run 重新创建它们。history 内部可追加，传给模型时转成 tuple。Message 是冻结的数据类。引擎交回 `EngineResult`。SDK 在保存前核对 `validate_turn(result.turn_id, session.snapshot(start))`，不再从历史中猜测轮次号。CLI 保留纯文本输出。
 
 | 状态 | 动作 | 下一步 |
 | --- | --- | --- |
@@ -68,3 +71,26 @@ flowchart LR
 3. 增加预算和异常类型。测试 max_steps=1 时直接回答成功、请求工具时工具执行次数为零。
 4. 测试非法 JSON、数组参数、未知名称、重复 ID 和工具异常。断言错误可恢复时会写回消息，重复调用不会再次执行。
 5. 接入真实模型。用脱敏的响应样本测试适配器，明确拒绝一轮多调用。离线测试继续独立运行。
+
+
+## SDK 与工作流边界
+
+[AgentHarness](../src/agent_harness/harness/sdk.py) 生成会话号，`start_session()` 不接受外部指定的编号。`resume_session(id)` 返回恢复句柄。执行时若历史缺失，必须停止。一个句柄对应一场对话，一次 `run` 对应一次用户提问，其中可触发多次模型决策和工具调用。
+
+```mermaid
+sequenceDiagram
+    participant U as 调用方
+    participant S as HarnessSession
+    participant E as Engine
+    participant D as SessionManager
+    U->>S: run(prompt)
+    S->>D: 打开 SDK 自己的会话
+    S->>E: run，传入会话与模型
+    E->>E: 生成 turn_id，执行模型和工具循环
+    E-->>S: EngineResult
+    S->>S: validate_turn 核对本轮完整性
+    S->>D: 正常退出后自动保存
+    S-->>U: RunResult
+```
+
+当模型决策用完或超过时间预算，内部异常会跳过会话保存，SDK 再将它转换为带结束原因的结果。工具可能已经产生外部副作用，不能自动重放。其他执行错误统一抛出 `HarnessError` 并保留异常链。独立使用示例见 [README](../README.md)。调用方的绑定事务见[工作流设计](../../agent-workflow/docs/workflow-harness.md)。

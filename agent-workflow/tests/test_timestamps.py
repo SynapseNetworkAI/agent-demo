@@ -24,7 +24,7 @@ class TimestampMigrationTests(unittest.TestCase):
             schema = schema.replace("TEXT NOT NULL" + check, "INTEGER NOT NULL")
             schema = schema.replace("TEXT" + check, "INTEGER")
         schema = "\n".join(line for line in schema.splitlines()
-                           if not line.strip().startswith("lease_fraction TEXT"))
+                           if not line.strip().startswith(("lease_fraction TEXT", "sdk_session_id TEXT")))
         schema = schema.replace("lease_until, lease_fraction, created_at", "lease_until, created_at")
         schema = schema.replace(" AND lease_fraction = '000'", "")
         with closing(sqlite3.connect(self.path)) as db:

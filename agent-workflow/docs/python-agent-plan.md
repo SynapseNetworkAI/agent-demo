@@ -18,7 +18,7 @@
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
-| 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) → [AgentHarness.run](../../agent-harness/src/agent_harness/harness/sdk.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
+| 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
 | 9 | `PollingWorker.run_forever` | 单轮可靠后才接多轮。空闲会等，收到停止信号能退出 |
 | 10 | `renew`、`LeaseHeartbeat`、[接管与恢复](python-agent/03-delivery.md) | 先用可控时钟和双连接测试。过期接管后，旧持有人的提交被拒绝 |
@@ -50,8 +50,8 @@
 ```mermaid
 flowchart TD
     U["DISK-17 · 需求和验收条件"] --> W["外层工作流 · 创建任务并领取步骤"]
-    W --> J["执行器传入提问和会话号"]
-    J --> K["AgentHarness.run 打开会话和上下文"]
+    W --> J["首次创建 SDK 会话，后续按 external_session_id 恢复"]
+    J --> K["HarnessSession.run 打开会话和上下文"]
     K --> A
     subgraph inner["已有内层 · engine.run 每次处理一个提问"]
         A["Session 追加 user，生成 turn_id"] --> B["ContextManager.build 选择本次快照"]
@@ -59,10 +59,11 @@ flowchart TD
         C -->|Call| D["校验步数、调用 ID、工具名和参数"]
         D --> E["执行受控工具，记录请求和结果"]
         E --> B
-        C -->|Answer| F["追加最终回答，返回文本"]
+        C -->|Answer| F["追加最终回答，返回 EngineResult"]
     end
-    F --> L["SDK 核对并保存本轮，返回 HarnessResult"]
-    L --> N{"执行器查到本步候选？"}
+    F --> L["SDK 核对并保存本轮，返回 RunResult"]
+    L --> R["确认本轮，首次绑定 SDK 返回的会话号"]
+    R --> N{"执行器查到本步候选？"}
     N -->|否| X
     N -->|是| V{"独立验收候选 v1"}
     V -->|可修复且仍有预算| W
@@ -118,7 +119,8 @@ agent-demo/
 
 | 字段 | 示例 | 什么时候变化 |
 | --- | --- | --- |
-| `session_id` | `study-17` | 同一次对话可连续追问，跨多轮保持不变 |
+| `session_id` | `study-17` | Workflow 独占的任务追踪编号 |
+| `external_session_id` | `sdk-90` | SDK 首轮成功后绑定，跨步骤复用对话 |
 | `turn_id` | `t1`、`t2` | 每次进入 `run()` 新建。一次提问可有多次模型决策 |
 | `call_id` | `read-1`、`patch-1` | 关联某次助手工具请求与对应结果。重跑模型可能换 ID |
 | `position` / `stop` | `0…7` / `6` | 前者是原始消息顺序，后者是摘要尚未覆盖的第一条位置 |

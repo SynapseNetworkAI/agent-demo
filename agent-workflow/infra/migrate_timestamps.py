@@ -41,9 +41,13 @@ def copy_table(db: sqlite3.Connection, table: str, fields: dict[str, str]) -> No
     names = list(fields)
     if table != "workflow_runs":  # workflow_runs.run_id 本身就是 rowid 的别名。
         names.insert(0, "rowid")
+    original_fields = {row[1] for row in db.execute(f'PRAGMA original.table_info("{table}")')}
     selected = []
     for name in names:
-        if name == "lease_fraction":
+        if name == "sdk_session_id" and name not in original_fields:
+            selected.append("(SELECT external_session_id FROM original.workflow_runs AS r "
+                            "WHERE r.run_id=workflow_agent_turns.run_id)")
+        elif name == "lease_fraction":
             selected.append("lease_tail(lease_until)")
         elif name in TIME_COLUMNS:
             selected.append(f'to_time_text("{name}")')
@@ -78,12 +82,16 @@ def migrate(path: Path) -> None:
         if existing - {(kind, name) for kind, name, _ in objects}:
             raise ValueError("发现额外的表、索引、视图或触发器，请先核对库结构")
         old = {table: columns(db, table) for table in tables}
+        if old.get("workflow_runs", {}).get("created_at") == "TEXT" and old != tables:
+            raise ValueError("时间列已经转换，请运行 infra/init_db.py 补齐执行凭据")
         if old == tables:
             print("时间字段已经是文本，无需重复迁移")
             return
         for table, fields in tables.items():
             previous = {key: "INTEGER" if key in TIME_COLUMNS else kind
                         for key, kind in fields.items() if key != "lease_fraction"}
+            if "sdk_session_id" not in old[table]:
+                previous.pop("sdk_session_id", None)
             if old[table] != previous:
                 raise ValueError(f"{table} 与原版工作流表结构不一致，已停止迁移")
 

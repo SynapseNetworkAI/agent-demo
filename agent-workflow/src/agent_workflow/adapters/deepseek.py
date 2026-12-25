@@ -74,7 +74,7 @@ class DeepSeekHarnessExecutor:
                 session = sdk.resume_session(run.external_session_id, {"permission_mode": "read-only"})
 
             # 写入意图后再发任何输入。期间断电、超时或返回结果不明，都留下 STARTED 供核查。
-            turn_id = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+            invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
             if run.external_session_id is None:
                 permission = session.run("/permission read-only")
                 if permission.finish_reason != "completed" or permission.session_id != session.id:
@@ -85,8 +85,11 @@ class DeepSeekHarnessExecutor:
             if (result.session_id != session.id or result.finish_reason != "completed"
                     or not result.final_response.strip()):
                 raise HarnessFailure("运行未正常结束或缺少最终回答，请核查本轮记录")
-            self.journal.complete(run, step, turn_id, _external_turn(result),
-                                  result.final_response, self.now_ms)
+            # 只读权限命令不建立任务绑定。只有业务输入成功才确认本轮和 SDK 会话。
+            turn_id = self.journal.complete(
+                run, step, invocation, session_id=result.session_id, answer=result.final_response,
+                external_turn=_external_turn(result), clock=self.now_ms,
+            )
 
         # 文本不能证明已经修改代码。未接入受控 Git 读取器时只返回对话，候选始终为空。
         candidate = self.candidates.find(run, step) if self.candidates is not None else None

@@ -5,7 +5,6 @@
 设计、字段示例和故障推演见 docs/workflow-worker.md。
 """
 import sqlite3
-from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,7 +31,6 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
     def __init__(self, path: Path, *,
                  profile: str = "local_v1",
-                 has_saved_turn: Callable[[str, str], bool] | None = None,
                  supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,)) -> None:
         """初始化父类的数据库路径，保存本进程能处理的步骤类型。
 
@@ -45,7 +43,6 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         if not supported_kinds or any(kind is not StepKind.EXECUTE for kind in supported_kinds):
             raise ValueError("当前 Worker 只支持 StepKind.EXECUTE，支持列表不能为空")
         self.supported_kinds = supported_kinds
-        self.has_saved_turn = has_saved_turn
 
     def next_step(self, *, now: int) -> WorkflowStep | None:
         """只读查找一个候选。没有可做的工作时返回 None，不在这里等待或休眠。
@@ -198,7 +195,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         原因，不伪造状态机事件。非法证据要回滚并明确报错，不能当成正常竞争失败。
         本方法不负责保存会话，也不调用模型或其他外部服务。
         """
-        # 框架先接通只读执行器能产生的两个出口。查询到回答但没有候选时正常受阻，
+        # 两种执行器都从工作流的执行记录核对结果。有回答但没有候选时正常受阻，
         # 接管后证据不明时暂停。下面的候选登记、验收分支继续留给你手写。
         if result.event is None or result.event is WorkflowEvent.EXECUTION_BLOCKED:
             return self._stop_execution(ticket, now=now, result=result)
@@ -210,18 +207,10 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
     def _stop_execution(self, ticket: Lease, *, now: int, result: StepResult) -> bool:
         """只处理无候选的停止路径。保留真实轮次，但不生成 VERIFY 或 PR。"""
-        # 本地 SDK 已保存的轮次只追加。先在写事务外核验，避免同时占用两个库的锁。
-        # 事务内仍要检查任务的会话、版本和租约，防止核验期间执行权发生变化。
-        confirmed_session = None
-        if result.turn_id is not None and self.has_saved_turn is not None:
-            snapshot = self.get(ticket.run_id)
-            if snapshot is not None and self.has_saved_turn(snapshot.run.session_id, result.turn_id):
-                confirmed_session = snapshot.run.session_id
-
         timestamp, fraction = lease_parts(now)
         with self._transaction(write=True) as db:
             row = db.execute("""
-                SELECT r.retries_left, r.session_id, r.external_session_id
+                SELECT r.retries_left, r.external_session_id
                 FROM workflow_steps s JOIN workflow_runs r ON r.run_id=s.run_id
                 WHERE s.run_id=? AND s.step_id=? AND s.kind='EXECUTE' AND s.status='RUNNING'
                   AND s.owner=? AND s.epoch=? AND (s.lease_until, s.lease_fraction) > (?, ?) AND r.version=?
@@ -233,14 +222,12 @@ class SQLiteWorkerStore(SQLiteTaskStore):
             if result.candidate or result.report or result.operation:
                 raise ValueError("受阻步骤不能携带候选、报告或交付凭据")
             if result.turn_id is not None:
-                # 两类 SDK 的凭据来源不同，都必须能追溯到本任务。
-                if row["external_session_id"] is not None:
-                    evidence = db.execute("""
-                        SELECT 1 FROM workflow_agent_turns WHERE run_id=? AND step_id=?
-                          AND turn_id=? AND epoch=? AND status='COMPLETED'
-                    """, (ticket.run_id, ticket.step_id, result.turn_id, ticket.epoch)).fetchone() is not None
-                else:
-                    evidence = confirmed_session == row["session_id"]
+                # 统一消费已确认的凭据。工单、步骤、租约代次、轮次及 SDK 会话必须全部匹配。
+                evidence = db.execute("""
+                    SELECT 1 FROM workflow_agent_turns WHERE run_id=? AND step_id=?
+                      AND turn_id=? AND epoch=? AND status='COMPLETED' AND sdk_session_id=?
+                """, (ticket.run_id, ticket.step_id, result.turn_id, ticket.epoch,
+                      row["external_session_id"])).fetchone()
                 if not evidence:
                     raise ValueError("找不到本次执行的轮次凭据")
 

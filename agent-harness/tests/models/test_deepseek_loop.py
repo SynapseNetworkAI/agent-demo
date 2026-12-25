@@ -50,7 +50,7 @@ class DeepSeekLoopTests(unittest.TestCase):
         self.disk.return_value = tuple(round(n * gib) for n in (1858.19, 707.08, 1151.11))
 
     def test_disk_round_trip(self):
-        answer = run(PROMPT, self.model, self.tools, max_steps=2)
+        answer = run(PROMPT, self.model, self.tools, max_steps=2).answer
         self.assertEqual(answer, self.final.choices[0].message.content)
         self.assertIn("1151.11 GiB", answer)
         self.disk.assert_called_once_with("/")
@@ -104,7 +104,7 @@ class DeepSeekLoopTests(unittest.TestCase):
 
     def test_direct_answer_skips_tool(self):
         self.create.side_effect = [self.final]
-        self.assertEqual(run(PROMPT, self.model, self.tools, max_steps=1),
+        self.assertEqual(run(PROMPT, self.model, self.tools, max_steps=1).answer,
                          self.final.choices[0].message.content)
         self.create.assert_called_once()
         self.disk.assert_not_called()

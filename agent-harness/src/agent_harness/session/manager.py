@@ -9,6 +9,10 @@ from .in_memory import InMemorySession
 from .session import Session
 
 
+class MissingSession(LookupError):
+    """严格恢复模式下，未找到指定的存储记录。"""
+
+
 class SessionManager:
     """只持有配置，不在不同任务之间共享可变的会话或数据库连接。"""
 
@@ -31,12 +35,14 @@ class SessionManager:
             return store.has_turn(session_id, turn_id)
 
     @contextmanager
-    def open(self, session_id: str | None = None) -> Iterator[Session]:
+    def open(self, session_id: str | None = None, *, require_existing: bool = False) -> Iterator[Session]:
         """按配置恢复或新建会话。仅在 with 正常结束且开启自动保存时写回。"""
         if session_id is not None and not session_id.strip():
             raise ValueError("会话 ID 不能为空")
 
         config = self.config
+        if require_existing and (session_id is None or config.storage != "sqlite" or not config.database.exists()):
+            raise MissingSession("需要可恢复的持久会话")
         if config.storage == "memory":
             yield self.new(session_id)
             return
@@ -54,6 +60,9 @@ class SessionManager:
         with SQLiteSessionStore(config.database) as store:
             session: Session | None = store.load(session_id) if session_id is not None else None
             if session is None:
+                if require_existing:
+                    # 恢复失败不能返回空历史，否则下一轮会覆盖调用方对会话连续性的预期。
+                    raise MissingSession("未找到要恢复的会话")
                 session = self.new(session_id)
 
             start = session.message_count

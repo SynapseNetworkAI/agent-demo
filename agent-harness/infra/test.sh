@@ -12,6 +12,9 @@ fi
 # 各组独立运行。一组失败也会继续跑其余组，最后保留失败退出码。
 status=0
 "$python" -m unittest discover -s tests -t . -b || status=1
+if [[ $# -eq 0 ]]; then
+  "$python" -m unittest tests.harness.harness_lab -b || status=1
+fi
 if [[ "${1:-}" == "--all" ]]; then
   # 包含尚未完成的手写练习，失败时请查看对应的断言或 NotImplementedError。
   "$python" -m unittest discover -s tests -t . -p '*_lab.py' -b || status=1

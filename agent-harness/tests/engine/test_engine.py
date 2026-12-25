@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from agent_harness.contracts import Answer, Call, Message
 from agent_harness.engine import run
+from agent_harness import FinishReason
 from agent_harness.session.in_memory import InMemorySession
 
 
@@ -19,7 +20,10 @@ class EngineTests(unittest.TestCase):
     @patch("agent_harness.engine.uuid4", return_value="turn-1")
     def test_arguments_and_history(self, new_id):
         self.model.decide.side_effect = [self.call, Answer("结果是 5")]
-        self.assertEqual(run("计算", self.model, self.tools, max_steps=2), "结果是 5")
+        result = run("计算", self.model, self.tools, max_steps=2)
+        self.assertEqual((result.turn_id, result.answer), ("turn-1", "结果是 5"))
+        self.assertIs(result.finish_reason, FinishReason.COMPLETED)
+        self.assertEqual((result.model_calls, result.tool_calls), (2, 1))
         # 模型决策两次，只在进入本轮时生成一次 ID。
         new_id.assert_called_once_with()
         self.tool.assert_called_once_with(a=2, b=3)

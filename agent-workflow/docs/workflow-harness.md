@@ -1,6 +1,6 @@
 # 一个工作流，三种 Agent 执行方式
 
-[项目首页](../../agent-harness/README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../agent-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
+[项目首页](../../README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../agent-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
 
 **已经拆成两个 Python 子项目。** [agent-harness](../../agent-harness/README.md) 提供自研接口，[agent-workflow](../README.md) 负责看板和调度。先读[拆分后的调试与手写路线](next-steps.md)。下图展示完整目标，其中 Codex、可写工作区、验收和交付仍是后续规划。
 
@@ -54,7 +54,7 @@ agent-demo/
 │       ├── api/                       FastAPI 与任务看板
 │       ├── workflow/                  Worker、租约、候选与执行记录
 │       ├── adapters/deepseek.py       官方 SDK 和持久会话
-│       ├── workflow/executor.py       自研 SDK 的适配器练习
+│       ├── workflow/executor.py       自研 SDK 的适配器
 │       ├── bootstrap.py               仅导入选中的 SDK
 │       └── config.py、database.py      工作流配置解析与 SQLite 连接管理
 └── agent-harness/
@@ -62,7 +62,9 @@ agent-demo/
     ├── pyproject.toml
     ├── tests/                         SDK、引擎、会话、上下文和模型适配器
     └── src/agent_harness/
-        ├── harness/sdk.py             自研 SDK 接口与手写入口
+        ├── harness/sdk.py             start_session 和 resume_session
+        ├── harness/session.py         HarnessSession.run 与轮次校验
+        ├── harness/result.py          EngineResult 和 RunResult
         ├── engine.py、contracts.py     Agent Loop 和模型协议
         └── models/、context/、session/、tools/
 ```
@@ -71,35 +73,55 @@ agent-demo/
 
 两边都有“工具”，可以按权限来划分。Harness 可以获得任务工作区内的读写或测试能力。仓库选择、写入范围、可信候选核验、审批决定和 PR 凭据由工作流掌管。用户传入的仓库别名先经白名单解析，避免直接用作路径或命令。
 
-## 3. 从已有的 AgentExecutor 开始
+## 3. 两个 ID 的归属与绑定时机
 
-现有 [runner.py](../src/agent_workflow/workflow/runner.py) 已经有需要的接口，`DefaultWorkflowRunner._execute` 继续使用 `self.executor.execute`。先保留同一份入参和返回值，不再加一个签名相同的接口。
+[任务创建](../src/agent_workflow/workflow/sqlite_tasks.py)只生成 Workflow 的逻辑编号。看板仍然得到 `run_id` 和 `session_id`，不会获得选择 SDK 会话的权限。首次执行时适配器不向 SDK 指定会话号。SDK 返回的编号在它自己的命名空间叫 `session_id`，在任务表中叫 `external_session_id`。
 
-| 层次 | 输入 | 正常返回 | 归属 |
-| --- | --- | --- | --- |
-| `AgentExecutor.execute` | `WorkflowRun`、`WorkflowStep`、关键字 `prompt` | `AgentResult`，含真实轮次、回答、可选候选 | Workflow 的稳定接口 |
-| 自研 `Harness.run` | `prompt`、`session_id` 和可选的 `workspace` | `HarnessResult`，含 `session_id`、`turn_id`、`answer` | 自研库公开 API |
-| 供应商 SDK | 供应商定义的会话或线程、输入和执行选项 | 供应商结果对象 | 只在对应适配器内访问 |
-| `_execute` | 领取后的快照及执行器结果 | `StepResult`，供 `finish` 核验提交 | Workflow |
+| 数据 | 示例 | 谁产生，谁使用 |
+| --- | --- | --- |
+| `workflow_runs.run_id` | 17 | 看板查任务、Worker 领步骤 |
+| `workflow_runs.session_id` | wf-17 | Workflow 分配的追踪号，DeepSeek 用它定位本机目录 |
+| `workflow_runs.harness_profile` | local_v1 | 入队时固定，之后按原配置恢复 |
+| `workflow_runs.external_session_id` | sdk-90 | 首次业务执行成功后绑定。自研对应 `sessions.session_id`，DeepSeek 对应 `session.id` |
+| `workflow_agent_turns.sdk_session_id` | sdk-90 | 请求前暂记的句柄 ID，供中断核对。不能凭 STARTED 宣称绑定成功 |
+| `workflow_steps.turn_id` | t1 | 完成步骤时引用本次已确认的执行记录，与会话编号独立 |
 
-本地执行器使用同步接口。下例只展示本地分支。`settings` 由 [工厂](../src/agent_workflow/bootstrap.py) 通过自研 SDK 的配置入口获取，工作流的数据库选项只影响任务库。
+编号为简写。同一任务第二次提问沿用 wf-17 和 sdk-90，轮次变成 t2。唯一索引保护 `(harness_profile, external_session_id)`，同一配置下两张卡不能持有同一 SDK 会话。恢复失败时保留原绑定，不会另开空白会话。
 
-```python
-from agent_harness import AgentHarness, Harness
-from agent_harness.config import load_settings
-from agent_workflow.workflow.executor import EngineAgentExecutor
+### 两个适配器共用的流程
 
-settings = load_settings()
-harness: Harness = AgentHarness(settings=settings)
-executor = EngineAgentExecutor(harness=harness)
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant A as AgentExecutor 适配器
+    participant J as ExecutionJournal
+    participant S as SDK
+    W->>A: execute(run, step, prompt)
+    alt external_session_id 为空
+        A->>S: start_session()，不提供会话号
+    else 已绑定 sdk-90
+        A->>S: resume_session(sdk-90)
+    end
+    S-->>A: session.id = sdk-90
+    A->>J: begin，校验配置和租约，登记 STARTED
+    Note over J: 首轮的 external_session_id 仍为空
+    A->>S: session.run(prompt)
+    alt 得到匹配的完整回答
+        S-->>A: RunResult
+        A->>J: complete，重新检查执行权和句柄编号
+        Note over J: 同一事务写 COMPLETED，首次绑定 sdk-90
+        A->>A: 读取本步候选提交
+        A-->>W: AgentResult
+        W->>W: 核对候选并提交步骤结果
+    else 异常、会话号错误、未完成或失租
+        A-->>W: ExecutionInterrupted
+        Note over W,J: 不覆盖正式绑定，不自动重放
+    end
 ```
 
-[SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 负责选择模型、打开会话和上下文、调用 `engine.run`、识别真实 `turn_id` 和按配置保存。`workspace` 预留给已授权的工作区工具。自研分支当前没有分配工作目录，默认值为 `None`。[执行器](../src/agent_workflow/workflow/executor.py) 负责核对结果、查找候选并组装 `AgentResult`。新增第三方适配器时，复用同一个工作区检查和结果组装函数，避免各写一套 Git 判断。
+[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。前者用 SDK 返回的真实 `turn_id` 替换调用时的临时追踪号。后者保留追踪号，将仅会话内有效的数字轮次存为 `external_turn`。DeepSeek 第一次发送的只读权限命令不触发绑定。
 
-- **本地适配器**沿用 `EngineAgentExecutor`。本地 SDK 完成会话保存后，原样传回本轮 `turn_id`。原始消息只写一次。
-- **DeepSeek 适配器**使用 `DeepSeekHarness` 高层入口。首次建立会话并执行，后续恢复已绑定的会话。按 SDK 返回的终止结果和事件区分完成、中断、异常。
-- **Codex 适配器**负责线程创建、恢复、执行和结果转换。不要把 Codex 的 Thread 当作自研模型的一条 Message。
-- **公共处理**只在执行正常结束后接受结果。确认候选的 `run_id` 和 `step_id` 同时匹配，再交给验收。仅有回答、无有效候选时保留本轮记录，返回 `EXECUTION_BLOCKED` 并清空候选。超时且执行结果未知，先核对工作区和已有执行记录，不自动改用另一家 SDK 重跑。
+[执行日志](../src/agent_workflow/workflow/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
 
 ## 4. 对照两个官方 Python SDK
 
@@ -114,7 +136,7 @@ executor = EngineAgentExecutor(harness=harness)
 | 重启后修复 | 复用同一份持久目录和工作区，使用 `harness.resume_session(saved_id)` 恢复，再对返回的 Session 调用 `run(...)` |
 | 读取结果 | `RunResult` 提供 `session_id`、`final_response` 和 `finish_reason` 等信息。文本可能为空，检查实际终止结果 |
 
-同名 `start_session` 句柄不能替代显式恢复。恢复失败时应把原因交给工作流，避免自动另开会话。SDK 支持原生命令，向它传入经过应用组装的任务描述，避免将不可信的首段输入直接解释成命令。详见 [SDK 的会话恢复和命令说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk/README.md#run-text-and-commands)。
+DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后续显式恢复，因为仅给 `start_session` 指定同一个 ID 不能保证加载历史。恢复失败时应把原因交给工作流，避免自动另开会话。SDK 支持原生命令，向它传入经过应用组装的任务描述，避免将不可信的首段输入直接解释成命令。详见 [SDK 的会话恢复和命令说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk/README.md#run-text-and-commands)。
 
 ### Codex SDK
 
@@ -122,7 +144,7 @@ executor = EngineAgentExecutor(harness=harness)
 
 | 场景 | 适配器需要知道的接口 |
 | --- | --- |
-| 首次执行 | 在授权工作区中 `codex.thread_start(...)`，保存 `thread.id`，再调用 `thread.run(prompt)` |
+| 首次执行 | 在授权工作区中 `codex.thread_start(...)`，取 `thread.id`，调用 `thread.run(prompt)` 成功后再绑定 |
 | 本进程继续 | 复用同一个 Thread 再调用 `run` |
 | 重启后修复 | 在能读取同一份 Codex 本地状态的环境中调用 `codex.thread_resume(thread_id)` |
 | 读取结果 | 读取 `result.final_response`，另行核对本步骤实际产生的代码变更 |
@@ -136,56 +158,33 @@ executor = EngineAgentExecutor(harness=harness)
 | 配置名 | Worker 事先装配的对象 | 依赖 |
 | --- | --- | --- |
 | `ds_v1` | [DeepSeekHarnessExecutor](../src/agent_workflow/adapters/deepseek.py) | 官方 `deepseek-harness-sdk==0.3.0rc2` 及其同版本运行时 |
-| `local_v1` | [EngineAgentExecutor](../src/agent_workflow/workflow/executor.py) | 工作区 `agent-harness`，三个方法待写 |
+| `local_v1` | [EngineAgentExecutor](../src/agent_workflow/workflow/executor.py) | 工作区 `agent-harness`，已接入自研 SDK |
 | Codex | 设计预留 | 当前未注册，未知后端启动时报错 |
 
 [配置加载器](../src/agent_workflow/config.py) 读取部署设置。[工厂](../src/agent_workflow/bootstrap.py) 在领取前实例化一种适配器。不同执行配置可分别启动一个 Worker。创建事务将配置名保存到工单，重发请求复用原绑定。`next_step` 与 `claim` 使用相同的配置过滤条件。一个实例只会领自己支持的工单。更改默认值不会迁移旧会话。不兼容的配置请使用新名字，旧任务完成前保留其目录和旧配置。
 
-官方 SDK 通过 `start_session` 取得新句柄。调用方先记录外部编号，再使用固定的 `/permission read-only` 切换权限。恢复时显式传入只读策略。应用先组装任务提示词，拒绝将用户输入直接作为原生命令。结果必须匹配会话、终止原因为 `completed` 且有正文。具体检查见[只读接入测试](../tests/workflow/test_harness.py)和[真实进程联调](../tests/workflow/runtime_lab.py)。
+官方 SDK 通过 `start_session` 取得新句柄。调用方先将句柄 ID 暂记到执行日志，再使用固定的 `/permission read-only` 切换权限。恢复时显式传入只读策略。应用先组装任务提示词，拒绝将用户输入直接作为原生命令。结果必须匹配会话、终止原因为 `completed` 且有正文。具体检查见[只读接入测试](../tests/workflow/test_harness.py)和[真实进程联调](../tests/workflow/runtime_lab.py)。
 
-## 6. 用工单 17 推演一次修复
+## 6. 核对一次首次执行与修复
 
-假设当前默认值是 `codex_v1`，首次运行后改为 `ds_v1`。下面的编号仅用于示意。
+| 时刻 | 任务 session_id | 任务 external_session_id | 执行记录 | 可从哪里恢复 |
+| --- | --- | --- | --- | --- |
+| 首次入队 | wf-17 | NULL | 无 | 尚无对话 |
+| 首次发送前 | wf-17 | NULL | execute-1，STARTED，sdk-90 | 结果未确认，先核查 |
+| 业务回答成功 | wf-17 | sdk-90 | execute-1，COMPLETED，t1 | SDK 的 sdk-90 |
+| 修复步骤启动 | wf-17 | sdk-90 | execute-2，STARTED，sdk-90 | 只允许恢复 sdk-90 |
+| 修复回答成功 | wf-17 | sdk-90 | execute-2，COMPLETED，t2 | 同一会话多了一轮 |
 
-| 对象 | 工单 17 首次执行 | 工单 17 修复 | 新工单 18 |
-| --- | --- | --- | --- |
-| 工单与本地逻辑会话 | `17 / s17` | `17 / s17` | `18 / s18` |
-| 执行配置 | `codex_v1` | `codex_v1` | `ds_v1` |
-| 外部会话 | 创建并记录 Thread C17 | 恢复 Thread C17 | 创建 Session D18 |
-| 步骤及领取代次 | `execute-1 / 1` | `execute-2 / 1` | `execute-1 / 1` |
-| 工作流可查的轮次 | `t1` | `t2` | `t3` |
-| 工作区证据 | 提交 A | 在 A 基础上修复，得到 B | 独立工作区 |
-
-```mermaid
-sequenceDiagram
-    participant W as Worker
-    participant DB as 工作流仓储
-    participant A as SDK 适配器
-    participant S as Agent 运行时
-    participant G as 受控工作区
-    W->>DB: 领取 execute-1，读取工单绑定
-    W->>A: 工单 17、步骤和提问
-    A->>S: 创建会话，取得 C17
-    A->>DB: 核对租约，保存首次会话绑定
-    A->>S: 提交本轮输入
-    S->>G: 在授权范围内读写
-    S-->>A: 本轮结果
-    A->>G: 核对实际差异和候选 A
-    A-->>W: 交回 t1、回答和候选
-    W->>DB: finish 复核票据并提交结果
-    Note over W,DB: 另一次调度完成独立验收，A 未通过且允许修复
-    W->>DB: 领取 execute-2，取得同一配置及 C17
-    W->>A: 原任务和本次失败项
-    A->>S: 恢复 C17，再执行一轮
-    S-->>A: 返回修复结果
-    A->>G: 核对新候选 B
-    A-->>W: 交回 t2、回答和候选 B
-    W->>DB: finish 后再独立验收 B
+```sql
+SELECT r.run_id, r.harness_profile, r.session_id, r.external_session_id,
+       t.step_id, t.sdk_session_id, t.status, t.turn_id, t.external_turn
+FROM workflow_runs AS r
+LEFT JOIN workflow_agent_turns AS t ON t.run_id = r.run_id
+WHERE r.run_id = 17
+ORDER BY t.started_at, t.step_id;
 ```
 
-### 当前已经持久化什么
-
-- [建表脚本](../sql/schema.sql) 管理工作流八张表。[自研会话库](../../agent-harness/sql/schema.sql) 独立维护消息和摘要。`workflow_runs` 记录 `harness_profile` 和 `external_session_id`。服务端创建的本地 `session_id` 同时作为目录键，先解析为 UUID，再定位任务目录。浏览器不能直接提供目录。
-- [ExecutionJournal](../src/agent_workflow/workflow/turn_store.py) 复用领取后的任务和步骤快照，在同一写事务内重验配置、任务版本、持有人、代次与期限。`begin` 先绑定并写入 `STARTED`，`complete` 再核对并写入 `COMPLETED`。两者都不推进工作流版本。`(run_id, step_id)` 唯一，遇到不明结果先暂停核对。
-- 记录表仅存本地轮次、外部轮次、状态、文本长度和时间。真实历史留在对应 SDK。`finish` 单独验证租约并提交工作流结果。自动恢复、心跳、有效候选入库和独立验收见[下一阶段计划](next-steps.md)。
-- [离线初始化脚本](../infra/init_db.py) 按 `workflow.database` 选择数据库，执行[工作流建表脚本](../sql/schema.sql)。API 和 Worker 不在运行中建表。
+- SDK 已保存、日志尚为 STARTED 时，按 `sdk_session_id` 和原工作目录核实上次调用。会话库和工作流库不共享事务，不能把缺少回执当成没有执行。
+- 已有 COMPLETED 而步骤尚未提交时，保留绑定与凭据。Worker 对过期接管先暂停，不会自动重发。恢复策略仍需人工核对。
+- 旧工作流库在停止 Worker 后运行 `../.venv/bin/python infra/init_db.py`。它补充日志列、索引与字段说明，从旧版已绑定的记录回填句柄编号，不猜测未绑定任务的历史。
+- 练习入口见[下一步](next-steps.md)。[本地两轮测试](../tests/workflow/executor_lab.py) 在临时库构造修复步骤。[官方 SDK 回放](../tests/workflow/runtime_lab.py) 另启进程恢复会话。自动创建修复步骤、受控 Git 写入和 PR 交付仍需实现。

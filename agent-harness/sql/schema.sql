@@ -11,7 +11,7 @@ BEGIN IMMEDIATE;
 -- Python 对应 session/session.py 的 Session，由 InMemorySession 在运行时持有消息。
 -- 一个会话可以有多轮问答，也允许先保存一个空会话。
 CREATE TABLE IF NOT EXISTS sessions (
-    -- 自研 SDK 首次保存会话时登记。工作流创建任务时只分配编号，后续修复用该编号恢复历史。
+    -- 自研 SDK 生成独立编号，首次成功后登记。对应 Workflow 的 external_session_id。
     session_id TEXT PRIMARY KEY NOT NULL  -- 会话编号
 );
 

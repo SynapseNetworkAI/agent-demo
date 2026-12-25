@@ -1,5 +1,10 @@
-"""自研 Agent Harness SDK 的公开入口，供命令行、工作流及其他 Python 调用方复用。"""
+"""自研 Agent Harness 的公开 Python SDK。"""
+from .errors import HarnessError, SessionNotFound
+from .result import FinishReason, RunResult, TokenUsage
+from .sdk import AgentHarness, Harness
+from .session import HarnessSession
 
-from .sdk import AgentHarness, Harness, HarnessResult
-
-__all__ = ["AgentHarness", "Harness", "HarnessResult"]
+__all__ = [
+    "AgentHarness", "Harness", "HarnessSession", "RunResult", "FinishReason",
+    "TokenUsage", "HarnessError", "SessionNotFound",
+]

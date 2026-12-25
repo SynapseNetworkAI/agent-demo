@@ -200,7 +200,7 @@ flowchart TD
 
 | 已定义的表 | 主要字段 | 用它回答什么 |
 | --- | --- | --- |
-| `workflow_runs` | `run_id` 主键、`session_id`、状态、候选版本、修复余额、行版本 | 重启后从哪一步继续？ |
+| `workflow_runs` | `run_id` 主键、Workflow 的 `session_id`、SDK 的 `external_session_id`、状态、候选版本、修复余额、行版本 | 重启后从哪一步继续？ |
 | `workflow_steps` | `(run_id, step_id)` 主键、步骤状态、owner、epoch、lease_until | 现在谁拥有执行权？ |
 | `workflow_candidates` | 任务、执行步骤、完整提交 SHA、来源分支和差异引用 | 当前在验收哪次修改？ |
 | `workflow_reports` | 任务、候选、报告编号、检查项、结论和证据引用 | 验收器实际检查了什么？ |

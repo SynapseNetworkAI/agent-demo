@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, create_autospec, patch
 
-from agent_harness import engine
 from agent_harness.config import SessionConfig, get_settings as harness_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.harness import AgentHarness
@@ -19,6 +18,7 @@ from agent_workflow.workflow import state
 from agent_workflow.workflow.entities import StepStatus, WorkflowStep
 from agent_workflow.workflow.executor import EngineAgentExecutor
 from agent_workflow.workflow.runner import AgentExecutor
+from agent_workflow.workflow.turn_store import ExecutionJournal
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
 from agent_workflow.workflow.store import StepResult, WorkerStore
@@ -79,7 +79,7 @@ class WorkerEntryTests(unittest.TestCase):
         # 在真正调度前停下，检查 --database 只影响任务库。
         # 启动阶段无需模型密钥，不能因为仅仅构造 Worker 就开始一轮对话。
         with patch.object(DefaultWorkflowRunner, "run_once", autospec=True) as once, \
-                patch.object(AgentHarness, "run", autospec=True) as ask:
+                patch.object(AgentHarness, "start_session", autospec=True) as ask:
             main(["--profile", "local_v1", "--database", str(self.path)])
         once.assert_called_once()
         runner = once.call_args.args[0]
@@ -89,7 +89,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertEqual(runner.store.path, self.path.resolve())
         self.assertEqual(harness.settings.session.database, harness_settings().session.database)
         self.assertNotEqual(harness.settings.session.database, runner.store.path)
-        self.assertIsNotNone(runner.store.has_saved_turn)
+        self.assertEqual(runner.executor.journal.path, runner.store.path)
         self.assertIsNone(runner.executor.workspace)
         ask.assert_not_called()
 
@@ -187,38 +187,49 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
 
     def test_engine_turn_can_be_saved_before_workflow_finish(self):
-        # 先独立观察引擎。真实领取后，用同一个 session_id 跑引擎，暂不经过待写的执行器。
+        # 真实领取与真实 SDK 执行，使用两份独立临时库。Workflow 不查询消息表。
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         work = runner._claim_one("A")
-        session_id = work.snapshot.run.session_id
+        run = work.snapshot.run
+        self.assertIsNone(run.external_session_id)
         session_db = self.path.with_name("sessions.sqlite3")
         prepare_session_database(session_db)
-        sessions = SessionManager(SessionConfig(storage="sqlite", database=session_db, auto_save=True))
+        config = SessionConfig(storage="sqlite", database=session_db, auto_save=True)
+        settings = harness_settings()
+        settings = replace(settings, session=config, context=replace(settings.context, strategy="sliding_window"))
         model = Mock(spec=Model)
+        model.meter = None
         model.decide.side_effect = [Call("c1", "read_limit", "{}"), Answer("边界为 20 GiB")]
         tool = Mock(return_value="20 GiB")
-        with sessions.open(session_id) as session:
-            answer = engine.run("告警边界是多少？", model, {"read_limit": tool}, session=session)
+        harness = AgentHarness(settings=settings, model=model)
+        harness.registry.register("read_limit", tool, description="读取边界", parameters={"type": "object"})
+        executor = EngineAgentExecutor(harness=harness, journal=ExecutionJournal(self.path), now_ms=lambda: 100)
+        result = executor.execute(run, work.step, prompt="告警边界是多少？")
+        updated = self.store.get(self.old)
+        external = updated.run.external_session_id
+        self.assertTrue(external)
+        self.assertNotEqual(external, run.session_id)
+        self.assertEqual(updated, replace(work.snapshot, run=replace(run, external_session_id=external)))
 
-        # 退出 with 后重新打开，确认会话已经落库。此时还没有人把 turn_id 关联到步骤。
-        with sessions.open(session_id) as saved:
+        # 从 SDK 自己的库复查一次完整的问答。此时 finish 尚未执行。
+        sessions = SessionManager(config)
+        with sessions.open(external, require_existing=True) as saved:
             messages = saved.snapshot()
-        self.assertEqual(answer, "边界为 20 GiB")
+        self.assertEqual(result.answer, "边界为 20 GiB")
         self.assertEqual(model.decide.call_count, 2)
         tool.assert_called_once_with()
         self.assertEqual([m.role for m in messages], ["user", "assistant", "tool", "assistant"])
         self.assertEqual([m.call_id for m in messages], [None, "c1", "c1", None])
-        self.assertTrue(messages[0].turn_id)
-        self.assertEqual({m.turn_id for m in messages}, {messages[0].turn_id})
-        self.assertEqual(self.store.get(self.old), work.snapshot)
+        self.assertEqual({m.turn_id for m in messages}, {result.turn_id})
+        self.assertFalse(sessions.has_saved_turn(run.session_id, result.turn_id))
 
-        # 两个文件没有跨库外键。先拒绝伪造的轮次，真实轮次经过 SDK 校验后才能完成步骤。
-        store = SQLiteWorkerStore(self.path, has_saved_turn=sessions.has_saved_turn)
-        result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, turn_id=messages[0].turn_id)
+        # 伪造的轮次不能冒用当前任务的凭据。真实轮次只允许提交一次。
+        outcome = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, turn_id=result.turn_id)
         with self.assertRaisesRegex(ValueError, "轮次凭据"):
-            store.finish(work.ticket, now=101, result=replace(result, turn_id="other"))
-        self.assertEqual(store.get(self.old), work.snapshot)
-        self.assertTrue(store.finish(work.ticket, now=102, result=result))
-        self.assertEqual(store.get(self.old).steps[0].turn_id, messages[0].turn_id)
-        with sessions.open(session_id) as saved:
+            self.store.finish(work.ticket, now=101, result=replace(outcome, turn_id="other"))
+        self.assertEqual(self.store.get(self.old), updated)
+        self.assertTrue(self.store.finish(work.ticket, now=102, result=outcome))
+        self.assertFalse(self.store.finish(work.ticket, now=103, result=outcome))
+        self.assertEqual(self.store.get(self.old).steps[0].turn_id, result.turn_id)
+        with sessions.open(external) as saved:
             self.assertEqual(saved.snapshot(), messages)

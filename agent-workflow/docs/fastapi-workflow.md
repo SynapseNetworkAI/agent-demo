@@ -8,7 +8,7 @@
 
 **已接通**　本机单用户看板已经可以提交任务并查询列表、详情和时间线。FastAPI 将带会话编号的任务、步骤和事件一起保存到工作流库，提交成功返回 `202`。没有 Worker 时，任务会停留在 `PENDING`。
 
-**留给你手写**　自研 SDK、租约续期、候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
+**留给你手写**　租约续期、候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
 
 **卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。启动 Worker 即可从已有队列领取一步。`--add` 只增加测试数据，常驻轮询留到后续练习。
 
@@ -30,17 +30,18 @@
 
 ```text
 run_id = 17                            工作流与看板的共同标识
-└── session_id = s17                   该任务的主会话
-    ├── turn_id = t1                   execute-1
-    │   0  user       首轮任务
-    │   1  assistant  请求读取文件      call_id = read-1
-    │   2  tool       文件内容          call_id = read-1
-    │   3  assistant  请求写入候选      call_id = patch-1
-    │   4  tool       候选 A 的引用     call_id = patch-1
-    │   5  assistant  首轮回答
-    └── turn_id = t2                   execute-2
-        6  user       附上 R1 的失败断言，请修复候选 A
-        7  …          本轮后续消息
+└── session_id = s17                   Workflow 的逻辑会话
+    └── external_session_id = sdk-90   首轮完成后绑定的 SDK 会话
+        ├── turn_id = t1                   execute-1
+        │   0  user       首轮任务
+        │   1  assistant  请求读取文件      call_id = read-1
+        │   2  tool       文件内容          call_id = read-1
+        │   3  assistant  请求写入候选      call_id = patch-1
+        │   4  tool       候选 A 的引用     call_id = patch-1
+        │   5  assistant  首轮回答
+        └── turn_id = t2                   execute-2
+            6  user       附上 R1 的失败断言，请修复候选 A
+            7  …          本轮后续消息
 ```
 
 `position` 在会话内递增。`seq` 在工作流事件内递增，验收或审批也会产生事件。一个 `request_id` 标识一次 HTTP 命令，浏览器重发同一命令复用它。`operation_id` 标识一次远端写入，查结果时沿用。CLI 纯聊天可以只有 Session，没有任务。若以后支持一个任务多条独立实验分支，再引入任务与会话的关联表。
@@ -69,15 +70,17 @@ flowchart LR
     W["WorkflowRunner.run_once"] -->|领取与完成| Store
     Store -->|校验事件| ST["transition 纯状态机"]
     W -->|EXECUTE| X["AgentExecutor"]
-    X --> K["AgentHarness.run"]
+    X -->|首次创建或按外部 ID 恢复| K["HarnessSession.run"]
+    X --> J["ExecutionJournal 记录调用与绑定"]
+    J <--> DB
     K --> E["engine.run"]
     E --> C["ContextManager.build"]
     C --> M{"Model.decide"}
     M -->|Call| T["受控工具"]
     T -->|请求与结果追加到 Session| C
     M -->|Answer| E
-    E -->|回答文本| K
-    K -->|HarnessResult| X
+    E -->|EngineResult| K
+    K -->|RunResult| X
     K <-->|恢复与保存| H[("sessions.sqlite3 会话与消息")]
     W -->|VERIFY| V["Verifier 独立验收"]
     W -->|DELIVER 或 RECONCILE| G["DraftGateway 写入或核对"]
@@ -95,7 +98,7 @@ flowchart LR
 | [workflow/worker.py](../src/agent_workflow/workflow/worker.py) | `PollingWorker` 管外层轮询，`DefaultWorkflowRunner.run_once` 一次处理一步 |
 | [workflow/sqlite_worker.py](../src/agent_workflow/workflow/sqlite_worker.py) | 领取与完成分别使用短事务，在事务中核对票据并调用状态机 |
 | [workflow/executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor` 调用 SDK，再核对可选候选 |
-| [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `AgentHarness` 组装引擎参数，核对真实轮次，按配置保存会话 |
+| [harness/session.py](../../agent-harness/src/agent_harness/harness/session.py) | `HarnessSession` 组装引擎参数，核对真实轮次，按配置保存会话 |
 | [engine.py](../../agent-harness/src/agent_harness/engine.py) | 继续复用 `run` 同步循环。引擎不需要了解卡片、审批或 PR |
 
 `Protocol` 只声明调用方可依赖的方法。你可以先写满足签名的内存测试替身，再写 SQLite 实现。不要实例化协议本身。`dataclass` 负责保存数据，`BaseModel` 在 HTTP 边界校验格式，数据库约束负责最后一层数据关系。
@@ -116,7 +119,7 @@ sequenceDiagram
     A-->>UI: 202 PENDING
     W->>DB: claim execute-1，首次 CLAIMED
     DB-->>W: Lease
-    W->>E: execute，打开 s17，提交首轮目标
+    W->>E: 首次 start_session，提交首轮目标，成功后绑定 sdk-90
     E-->>W: AgentResult，t1 与候选 A
     W->>DB: finish PATCH_READY，登记 verify-1
     W->>DB: claim verify-1
@@ -124,7 +127,7 @@ sequenceDiagram
     V-->>W: R1，20 GiB 用例失败
     W->>DB: finish TEST_FAILED，扣一次预算并排入 execute-2
     W->>DB: claim execute-2
-    W->>E: 仍打开 s17，补充 R1 中的失败断言
+    W->>E: 恢复 sdk-90，补充 R1 中的失败断言
     E-->>W: AgentResult，t2 与候选 B
     W->>DB: finish PATCH_READY，登记 verify-2
     W->>DB: claim verify-2
@@ -138,16 +141,7 @@ sequenceDiagram
 
 ### 执行器如何通过 SDK 复用引擎
 
-[执行器](../src/agent_workflow/workflow/executor.py) 调用一次 `self.harness.run`。第 1 至 4 步由 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 管理，第 5 步回到执行器和 Worker，第 6 步属于后续验收。调用时序图见[练习 E](workflow-process.md#harness)。
-
-1. 参考 [run_from_config](../../agent-harness/src/agent_harness/engine.py) 的组装顺序。用统一配置建立工具注册表和模型，传入该任务允许使用的工具。现有默认工具只查询磁盘空间，代码编辑要另做受控工作区。可先用[离线回放](python-agent/replay.md)理解工具如何留下候选。
-2. 对照 [SessionManager.open](../../agent-harness/src/agent_harness/session/manager.py) 与 [ContextManager.open](../../agent-harness/src/agent_harness/context/manager.py)。第一轮和修复轮都传 `run.session_id`。持久任务使用 SQLite 且开启 `auto_save`，不能用默认 CLI 示例里固定的会话 ID。
-3. 进入上下文后记住 `start = session.message_count`。向引擎传入 `prompt`、`model`、`registry.tools()`、`max_steps`、`timeout`、`session` 和 `context_manager`。当前任务的 `retries_left` 只控制外层修复次数，`max_steps` 才控制本轮决策步数。
-4. 引擎返回 `str`。检查 `session.snapshot(start)` 的第一条新增消息为 `user` 且有 `turn_id`，把该编号带回步骤。不要再生成一个 UUID 假装是这次提问的编号。退出 `with` 并确认保存成功后才能向 Worker 报告这轮已保存。
-5. 从受控工作区按 `run_id + step_id` 找到候选并核对真实 SHA。即使模型文本说“已完成”，没有候选也应走 `EXECUTION_BLOCKED`。模型收到的上下文可裁剪或摘要，验收仍需查看指定版本的原始证据。
-6. 独立验收确定失败才发 `TEST_FAILED`。余额充足时保留当前候选 A 与失败报告 R1 的关联，把最小失败信息交给下一轮。等候选 B 落库后再切换当前指针。余额耗尽则进入 `BLOCKED`。证据缺失先保存 `INCONCLUSIVE` 与错误，暂停调度，当前状态机尚无对应迁移，不要把环境故障当成程序缺陷消耗余额。
-
-**需要留意的崩溃窗口**　会话保存和 `finish` 是两次提交。若在两者之间退出，可能已有 t1 但步骤还没登记它。恢复先查旧步骤的工作区、候选和会话证据。没有可靠关联时暂停人工核实，不能仅凭最后一条消息猜测归属。若要自动恢复这段空隙，下一版可让引擎接受预分配的轮次编号，并在领取时先持久化关联。本次保持引擎签名不变。
+[自研适配器](../src/agent_workflow/workflow/executor.py) 首次调用 `start_session()`，修复时调用 `resume_session(run.external_session_id)`，再使用 `session.run(prompt)`。返回完整回答后，适配器核对 ID、轮次和结束原因，同一事务确认执行记录与首次会话绑定。Worker 只使用 `AgentResult`。详见[会话绑定设计](workflow-harness.md)。
 
 ## 4. 接口与看板字段
 
@@ -230,13 +224,11 @@ flowchart TD
 
 ## 5. SQLite 数据模型
 
-[工作流 SQL](../sql/schema.sql) 管理 8 张任务表。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。图中任务与会话的虚线表示逻辑关联。创建任务时先分配唯一的 `session_id`，自研 SDK 在第一次成功保存时才创建对应的会话。外部 SDK 使用自己的会话存储。
-
-本地执行结束时，Worker 在任务写事务外调用 `SessionManager.has_saved_turn(session_id, turn_id)`，随后在工作流事务内重新检查会话编号、租约与版本。两个库没有跨库外键，也没有共同的提交点。若消息保存成功后进程退出，应先核对执行凭据，避免重复调用模型或工具。
+[工作流 SQL](../sql/schema.sql) 管理 8 张任务表。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
 
 ```mermaid
 erDiagram
-    sessions |o..o| workflow_runs : "通过 session_id 逻辑关联"
+    sessions |o..o| workflow_runs : "通过 external_session_id 关联"
     sessions ||--o{ messages : "按 position 排序"
     sessions ||..o{ context_summaries : "按策略存检查点"
     workflow_runs ||--o{ workflow_steps : "执行与验收"

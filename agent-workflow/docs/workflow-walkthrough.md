@@ -27,8 +27,8 @@ flowchart TD
     State --> Commit["提交任务、步骤和事件"]
     Tx -->|修复或接管| Commit
     Commit --> Get["get 重读并核验租约"]
-    Get -->|租约有效| Work["_process · 待手写"]
-    Work -.->|EXECUTE| Engine["EngineAgentExecutor<br/>通过 SDK 调用 engine.run"]
+    Get -->|租约有效| Work["_process · 按步骤分派"]
+    Work -->|EXECUTE| Engine["EngineAgentExecutor<br/>通过 SDK 调用 engine.run"]
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
@@ -66,7 +66,7 @@ worker.main()
         │   ├── store.claim()              返回租约 Lease，竞争失败则停止
         │   └── store.get()                领取提交后，重读快照并核对票据
         ├── _process()                     在写事务外处理，长任务需要续租
-        │   ├── EXECUTE → _execute() → EngineAgentExecutor.execute() → AgentHarness.run() → engine.run()
+        │   ├── EXECUTE → _execute() → EngineAgentExecutor.execute() → HarnessSession.run() → engine.run()
         │   └── VERIFY  → _verify()  → Verifier.verify()
         └── store.finish()                 保存本步结果，必要时登记下一步
 ```
@@ -146,14 +146,15 @@ sequenceDiagram
 
 ### engine.run 在哪一层？
 
-[EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) 将提问和 `run.session_id` 交给 [AgentHarness.run](../../agent-harness/src/agent_harness/harness/sdk.py)。按[手写练习 E](workflow-process.md#harness)，SDK 打开主会话，构造上下文管理器，再调用 [engine.run](../../agent-harness/src/agent_harness/engine.py#L14)。这里有两层循环。
+[EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) 首次让 SDK 创建会话，后续只用 `external_session_id` 恢复。`s17` 是 Workflow 的追踪号，示例里的 SDK 句柄编号为 `sdk-90`。按[执行时序](workflow-process.md#harness)跟到 `session.run(prompt)`，从这里开始才会进入引擎。这里有两层循环。
+
 
 | 循环 | 每次处理的单位 | 什么时候结束这一次？ |
 | --- | --- | --- |
 | Worker 外层 | 一个工作流步骤，例如 `execute-1` | 提交结果、没有可做的工作或失去执行权 |
 | Agent 内层 | 一次模型决策 | `Call` 触发工具执行并追加历史，继续请求模型。`Answer` 结束本轮，超时或步数耗尽则中断 |
 
-`engine.run` 返回回答字符串。SDK 从新增消息识别真实的 `turn_id` 并按配置保存会话，执行器再核对当前步骤产生的候选。模型即使回答“已经修好”，没有有效候选也不能触发 `PATCH_READY`。此时应走 `EXECUTION_BLOCKED → BLOCKED`。验收步骤检查具体候选和测试报告，不生成新的模型轮次。
+`engine.run` 返回 `EngineResult`。SDK 用结果中的 `turn_id` 校验新增消息并按配置保存会话，执行器再核对当前步骤产生的候选。模型即使回答“已经修好”，没有有效候选也不能触发 `PATCH_READY`。此时应走 `EXECUTION_BLOCKED → BLOCKED`。验收步骤检查具体候选和测试报告，不生成新的模型轮次。
 
 <a id="trace"></a>
 
@@ -168,7 +169,7 @@ sequenceDiagram
 | 引擎完成首轮，执行器核实候选，仓储提交 | PATCH_READY | VERIFYING | 保存候选 A 和轮次 t1，安排 `verify-1` |
 | Worker 领取验收步骤 | 无 | VERIFYING | `verify-1` 进入 RUNNING |
 | 验收器发现 20 GiB 仍然告警，仓储提交 | TEST_FAILED | EXECUTING | 保存失败报告，余额 1 → 0，安排 `execute-2` |
-| Worker 领取修复步骤 | 无 | EXECUTING | `execute-2` 进入 RUNNING，复用会话 s17 |
+| Worker 领取修复步骤 | 无 | EXECUTING | `execute-2` 进入 RUNNING，恢复 SDK 会话 sdk-90 |
 | 引擎完成修复，执行器核实新候选，仓储提交 | PATCH_READY | VERIFYING | 保存候选 B 和轮次 t2，安排 `verify-2` |
 | Worker 领取第二次验收 | 无 | VERIFYING | `verify-2` 检查 B，不能沿用 A 的报告 |
 | 验收通过，仓储提交 | VERIFIED | WAITING_APPROVAL | 保存 B 的报告，释放 Worker，等待用户 |

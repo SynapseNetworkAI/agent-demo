@@ -6,6 +6,8 @@ from openai.types.chat.chat_completion import Choice
 from agent_harness.config import ModelConfig, get_settings
 from agent_harness.context.token_meter import create_token_meter
 from agent_harness.contracts import Answer, Call, History, Message, Model
+from agent_harness.harness.result import TokenUsage
+from agent_harness.harness.usage import record_usage
 from agent_harness.models.chat_messages import to_chat_messages
 from agent_harness.tools.bootstrap import create_default_registry
 from agent_harness.tools.registry import ToolRegistry
@@ -76,8 +78,11 @@ class DeepSeekModel(Model):
         print("系统指纹：", response.system_fingerprint)
         print("结束原因：", choice.finish_reason)
 
-        if response.usage is not None:
-            print(f"实际输入 Token={response.usage.prompt_tokens}")
+        usage = response.usage
+        record_usage(None if usage is None else TokenUsage(
+            input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
+        ))
         return choice
 
     def generate_text(self, messages: History, *, max_tokens: int) -> str:

@@ -41,7 +41,7 @@
 
 ## 领取完成后，怎样单独测试 _process
 
-[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。`*_lab.py` 需要显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
+[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。默认脚本包含 SDK 与执行器回归。独立验收用例仍需显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
 
 ## 自研 Harness SDK 从哪里开始
 
@@ -49,8 +49,8 @@
 
 | 顺序 | 方法 | 测试类 |
 | --- | --- | --- |
-| E1 | `AgentHarness._turn_id` | `tests.harness.harness_lab.TurnIdTests` |
-| E2 | `AgentHarness.run` | `tests.harness.harness_lab.HarnessRunTests` |
+| E1 | `validate_turn` | `tests.harness.harness_lab.TurnIdTests` |
+| E2 | `HarnessSession.run` | `tests.harness.harness_lab.HarnessRunTests` |
 | E3 | `EngineAgentExecutor.execute` | `tests.workflow.executor_lab.AdapterTests` |
 | 串联 | 真实引擎、会话与候选核验 | `tests.workflow.executor_lab.EngineExecutorTests` 和 `ProcessEngineTests` |
 

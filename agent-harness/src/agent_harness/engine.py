@@ -7,25 +7,35 @@ from uuid import uuid4
 from agent_harness.config import load_settings
 from agent_harness.context import ContextManager
 from agent_harness.contracts import Model, Tool, Message, Answer, Call
+from agent_harness.harness.errors import DeadlineExceeded, StepLimitReached
+from agent_harness.harness.result import EngineResult, FinishReason
 from agent_harness.session import Session, SessionManager
 
 
 # tools 按名称登记本次可用的工具。星号后的 max_steps 只能按关键字传入。
 def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int = 8,
         timeout: float | None = None, session: Session | None = None,
-        context_manager: ContextManager | None = None) -> str:
-    """执行一次独立任务，返回最终文本。实现步骤见 docs/architecture.md。"""
+        context_manager: ContextManager | None = None) -> EngineResult:
+    """执行一次提问，交回真实轮次、回答和调用次数。会话的提交由外层负责。"""
+    if type(max_steps) is not int or max_steps <= 0:
+        raise ValueError("max_steps 必须是正整数")
+    turn_id = str(uuid4())
+    model_calls = tool_calls = 0
+
+    def outcome(reason: FinishReason, answer: str = "") -> EngineResult:
+        return EngineResult(turn_id=turn_id, answer=answer, finish_reason=reason,
+                            model_calls=model_calls, tool_calls=tool_calls)
+
     # 同步调用无法在中途强制取消，返回后检查时间，再决定是否继续。
     deadline = monotonic() + timeout if timeout is not None else None
 
     def check_timeout() -> None:
         if deadline is not None and monotonic() >= deadline:
-            raise TimeoutError("任务超过 agent.timeout 时间预算")
+            raise DeadlineExceeded(outcome(FinishReason.TIMEOUT))
 
     # 直接调用 run 时可以省略会话，此时只在当前任务内保留消息。
     history = session if session is not None else SessionManager.new()
     # 一次 run 对应一次用户提问。在循环外生成一次，后续每次模型决策都沿用这个 ID。
-    turn_id = str(uuid4())
     history.append(Message("user", prompt, turn_id=turn_id))
     executed_call_ids = {m.call_id for m in history.snapshot() if m.role == "tool"}
 
@@ -39,10 +49,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
         else:
             request_history = history.snapshot()
 
-        print("完整历史消息数量：", history.message_count)
-        print("实际发送消息数量：", len(request_history))
-        print("发送的轮次：", [m.turn_id for m in request_history])
-
+        model_calls += 1
         decision = model.decide(request_history)
         check_timeout()
 
@@ -59,7 +66,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
                     turn_id=turn_id,
                 )
             )
-            return decision.text
+            return outcome(FinishReason.COMPLETED, decision.text)
 
         if isinstance(decision, Call):
 
@@ -75,9 +82,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
             # 最后一轮不再执行工具
             # 因为已经没有下一轮可以读取工具结果
             if step == max_steps - 1:
-                raise RuntimeError(
-                    "已达到最大模型决策次数"
-                )
+                raise StepLimitReached(outcome(FinishReason.MAX_STEPS))
 
             # ==================================================
             # 第六步：查找本地工具
@@ -141,10 +146,9 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
             # 第九步：执行本地工具
             # ==================================================
 
-            print(f"正在执行本地工具：{decision.name}")
-
             # 真正执行 Python 函数
             check_timeout()
+            tool_calls += 1
             result = tool(**arguments)
             check_timeout()
 
@@ -154,7 +158,6 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
                     "工具执行结果必须为字符串"
                 )
 
-            print("工具执行成功")
             # ==================================================
             # 第十步：将工具执行结果写回上下文
             # ==================================================
@@ -181,7 +184,7 @@ def run(prompt: str, model: Model, tools: Mapping[str, Tool], *, max_steps: int 
             # 3. 本地工具执行结果
             continue
 
-    raise RuntimeError("未在指定步数内完成任务")
+    raise StepLimitReached(outcome(FinishReason.MAX_STEPS))
 
 
 def run_from_config(prompt: str, *, config_path: str | Path | None = None,
@@ -203,13 +206,14 @@ def run_from_config(prompt: str, *, config_path: str | Path | None = None,
         if model.meter is not None:
             print("对话输入阈值：", manager.threshold_tokens, "工具定义估值：", manager.tool_tokens,
                   "近期原文保留目标：", manager.retain_tokens)
+        # 命令行快捷入口仍只显示最终文本，SDK 使用完整的 EngineResult。
         return run(
             prompt, model, registry.tools(),
             max_steps=steps,
             timeout=settings.agent.timeout,
             session=session,
             context_manager=manager,
-        )
+        ).answer
 
 
 if __name__ == "__main__":
