@@ -27,7 +27,9 @@ def initialize(target: Path) -> None:
         if tables.intersection({"sessions", "messages", "context_summaries"}):
             raise ValueError("检测到自研会话表，请为 agent-workflow 指定独立数据库")
         db.executescript(schema)
+        # 已有表不会被 CREATE TABLE IF NOT EXISTS 改写。离线确认关键字段存在即可。
         db.execute("SELECT harness_profile, external_session_id FROM workflow_runs LIMIT 0")
+        db.execute("SELECT turn_id FROM workflow_agent_turns LIMIT 0")
         if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone():
             raise RuntimeError("数据库完整性检查失败，请核查数据库")
     print("已完成离线建表与完整性检查", target)

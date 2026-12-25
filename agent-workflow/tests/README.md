@@ -62,6 +62,7 @@
 
 | 被测类或函数 | 测试文件 | 关注点 |
 | --- | --- | --- |
+| [工作流连接](../src/agent_workflow/database.py) / [离线建库](../infra/init_db.py) | [test_database.py](test_database.py) · [test_init_db.py](test_init_db.py) | 运行时只打开已有文件并启用外键，建表与结构检查只在离线执行 |
 | [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
 | [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |

@@ -56,7 +56,7 @@ agent-demo/
 │       ├── adapters/deepseek.py       官方 SDK 和持久会话
 │       ├── workflow/executor.py       自研 SDK 的适配器练习
 │       ├── bootstrap.py               仅导入选中的 SDK
-│       └── config.py、database.py      独立的配置解析和只读元数据检查
+│       └── config.py、database.py      工作流配置解析与 SQLite 连接管理
 └── agent-harness/
     ├── config/、sql/、data/、infra/    自研模型、分词器、会话库与命令行
     ├── pyproject.toml

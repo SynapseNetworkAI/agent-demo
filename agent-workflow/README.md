@@ -22,6 +22,17 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./infra/start.sh worker --profile ds_v1
 ```
 
+## 查看字段说明
+
+在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。已有数据库可重新运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图，保留原表和数据。
+
+```sql
+SELECT column_name, description
+FROM column_descriptions
+WHERE table_name = 'workflow_steps'
+ORDER BY ordinal_position;
+```
+
 ## 配置与存储边界
 
 - [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。切换到 `local_v1` 前请先补齐[三个手写方法](docs/workflow-process.md#harness)。

@@ -21,6 +21,24 @@ class InitDatabaseTests(unittest.TestCase):
             cwd=self.root, capture_output=True, text=True, timeout=10,
         )
 
+    def test_column_descriptions_match_every_business_column(self):
+        # 仅在临时库中对照真实字段。新增列时若漏写、重写或写错序号，测试就会失败。
+        result = self.initialize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with closing(sqlite3.connect(self.database)) as db:
+            expected = db.execute("""
+                SELECT t.name, c.cid + 1, c.name
+                FROM sqlite_master AS t JOIN pragma_table_info(t.name) AS c
+                WHERE t.type = 'table' AND t.name NOT GLOB 'sqlite_*'
+            """).fetchall()
+            rows = db.execute("""
+                SELECT table_name, ordinal_position, column_name, description
+                FROM column_descriptions
+            """).fetchall()
+        self.assertCountEqual([row[:3] for row in rows], expected)
+        for table, _, column, description in rows:
+            self.assertRegex(description, r"[一-鿿]", f"{table}.{column} 缺少中文说明")
+
     def test_initialize_twice_creates_only_project_tables(self):
         for _ in range(2):
             result = self.initialize()

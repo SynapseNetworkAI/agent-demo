@@ -5,16 +5,15 @@ from pathlib import Path
 
 
 def open_database(path: Path) -> sqlite3.Connection:
-    """仅打开已离线初始化的库。mode=rw 防止路径错误时创建空文件。"""
+    """只负责打开现有任务库并配置连接。建表和结构校验交给 infra/init_db.py。"""
     path = Path(path).expanduser().resolve()
     if not path.is_file():
-        raise FileNotFoundError(f"请先用 sql/schema.sql 初始化 {path}")
+        raise FileNotFoundError(f"请先用 infra/init_db.py 离线初始化 {path}")
+    # mode=rw 防止文件被移走后意外创建空库。
     db = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)
     try:
+        # 外键约束按连接生效，每条新连接都要开启。
         db.execute("PRAGMA foreign_keys = ON")
-        # 只校验本模块读取的字段。不在业务事务里建表或升级已有表。
-        db.execute("SELECT harness_profile, external_session_id FROM workflow_runs LIMIT 0")
-        db.execute("SELECT turn_id FROM workflow_agent_turns LIMIT 0")
     except sqlite3.Error:
         db.close()
         raise
