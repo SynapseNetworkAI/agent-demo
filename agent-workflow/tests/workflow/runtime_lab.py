@@ -20,7 +20,7 @@ from deepseek_harness import DeepSeekHarness
 from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path
-from agent_workflow.config import load_settings
+from agent_workflow.config import PermissionMode, load_settings
 from agent_workflow.workflow.worker import main
 from tests.sqlite_fixture import prepare_database
 
@@ -30,6 +30,18 @@ class LocalMessages(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        # 只读模型列表由领取前检查使用。本机端点接收测试密钥，不触发真实推理。
+        if self.path != "/models" or self.headers.get("Authorization") != "Bearer offline-test":
+            self.send_error(403)
+            return
+        body = json.dumps({"object": "list", "data": [{"id": "DeepSeek-V4.1-Flash-1214"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         if self.path != "/v1/messages":
@@ -60,7 +72,19 @@ class LocalMessages(BaseHTTPRequestHandler):
 class RuntimeTests(unittest.TestCase):
     def test_http_submit_run_once_and_resume_after_restart(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), LocalMessages))
+        # 仅记录方法和路径，区分领取前的 GET 与运行时自己的推理请求。
+        requests: list[tuple[str, str]] = []
+
+        class RecordingMessages(LocalMessages):
+            def do_GET(self):
+                requests.append(("GET", self.path))
+                super().do_GET()
+
+            def do_POST(self):
+                requests.append(("POST", self.path))
+                super().do_POST()
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), RecordingMessages))
         Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         # 子进程只继承本用例的隔离环境。模型地址强制指向本机，即使开发机设置过真实密钥。
@@ -73,7 +97,8 @@ class RuntimeTests(unittest.TestCase):
         db = root / "test.sqlite3"
         prepare_database(db)
         profile = replace(settings.profile("ds_v1"), home_root=root / "home",
-                          workspace_root=root / "work", request_timeout_seconds=15)
+                          workspace_root=root / "work", request_timeout_seconds=15,
+                          permission_mode=PermissionMode.READ_ONLY, health_check_enabled=True)
         settings = replace(settings, database=db, default_profile=profile.name, profiles={profile.name: profile})
         self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=settings))
         self.enterContext(patch("agent_workflow.workflow.worker.get_settings", return_value=settings))
@@ -87,11 +112,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(submitted.status_code, 202)
         run_id = submitted.json()["run_id"]
         main([])  # 正常的队列查询和领取，不指定任务号。
+        self.assertEqual(requests[0], ("GET", "/models"))
+        # 本例不调用工具且模型一次成功。其他任务的 SDK 内部模型请求数可能更多。
+        self.assertEqual(requests.count(("POST", "/v1/messages")), 1)
+        first_requests = requests.copy()
         detail = http.get(f"/api/tasks/{run_id}").json()
         self.assertEqual(detail["status"], "BLOCKED")
         # 再启动一次，既不产生新卡，也不重复向 SDK 提交已经处理的任务。
         main([])
         self.assertEqual(http.get(f"/api/tasks/{run_id}").json(), detail)
+        self.assertEqual(requests, first_requests)  # 空队列不创建会话，也不探测模型。
         with closing(sqlite3.connect(db)) as conn:
             self.assertEqual(conn.execute("SELECT run_id FROM workflow_runs").fetchall(), [(run_id,)])
             sid, external = conn.execute("SELECT session_id, external_session_id FROM workflow_runs").fetchone()

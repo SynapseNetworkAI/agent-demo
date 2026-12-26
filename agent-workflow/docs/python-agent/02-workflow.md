@@ -150,16 +150,20 @@ PY
 
 **先跟程序走一遍。** 按 [PyCharm 调试指南](../workflow-worker.md#debug) 从队列中领取一步，在 `_claim_one` 中观察 `step` 和 `ticket`，回到 `run_once` 看 `work`。先在看板创建任务，确认 FastAPI 和 Worker 使用同一个工作流库。`--database` 只覆盖 Worker 的数据库路径。
 
+**观察领取前检查。** 先用 [执行器健康检查](../workflow-harness.md#health) 的 `--check` 模式观察 `initialize → health_check → close`。回到普通模式，让[离线测试](../../tests/workflow/test_health.py)中的执行器检查失败。确认 `claim` 没有执行，说明为什么不能把这次失败计入 `attempt_no`。用 [权限测试](../../tests/workflow/test_harness.py) 核对两种会话路径都只提交一次业务输入。
+
 **再跟进事务。** 步入 [SQLiteWorkerStore](../../src/agent_workflow/workflow/sqlite_worker.py) 的 `claim`，观察 `state.transition` 计算下一状态，再看事务如何保存它。用[临时库实验](../workflow-walkthrough.md#offline)区分状态计算和写入，再做[双连接竞争实验](../workflow-claim.md)。
 
 ```mermaid
 flowchart TD
     A["看板提交任务 17"] --> B["SQLite 保存 PENDING 任务和 execute-1"]
-    M["worker.main"] --> R["run_once → _claim_one"]
+    M["worker.main → initialize"] --> R["run_once → _claim_one"]
     R --> C["next_step 只读查询"]
     B -->|候选数据| C
     C -->|无候选| D["本轮结束，稍后再查"]
-    C -->|找到候选| E["claim 在写事务内复查"]
+    C -->|找到候选| Ready{"健康检查通过或已关闭？"}
+    Ready -->|否| D
+    Ready -->|是| E["claim 在写事务内复查"]
     E -->|已被领取或已不符合条件| D
     E -->|符合首次领取条件| F["任务进入 EXECUTING<br/>步骤进入 RUNNING<br/>写入租约和领取事件"]
     E -->|接管已过期的 RUNNING| F2["保留任务阶段，更新持有人与租约<br/>增加 epoch 和任务版本，记录接管"]
@@ -175,7 +179,15 @@ flowchart TD
     G -->|票据失效| D
 ```
 
-这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`，之后再考虑[中断重试](../workflow-recovery.md#recovery)。
+这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`。
+
+### 接着手写执行日志
+
+1. 从 [ExecutionJournal.latest](../execution-journal.md#latest) 开始。用 `LatestTests` 观察接管后如何读到上一代的凭据。
+2. 对照 [503、429 和 401 三组回放](../execution-journal.md#harness-replay)，提取终态，统一失败对象，再写失败事务。先完成暂停与阻塞。
+3. 依据[恢复决策图](../execution-journal.md#decisions)判断能否重做，补齐退避和重排，最后把新分支接入 Worker。具体命令按[七步学习计划](../execution-journal.md#journal-path)执行。
+
+**面试自测**　同一个 `session.run` 内出现两次 HTTP 请求时，`attempt_no` 是否增加？若旧 Worker 已经创建草稿 PR 但没收到响应，新 Worker 应当先核实什么？
 
 ### 进阶推演 · 过期后谁能提交
 

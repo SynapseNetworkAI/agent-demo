@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from agent_harness import Harness
+    from agent_harness import AgentHarness
 
 from .entities import Candidate, WorkflowRun, WorkflowStep
-from .runner import AgentResult, ExecutionInterrupted
+from .health import check_model_service
+from .runner import AgentResult, ExecutionInterrupted, HealthCheckResult
 from .turn_store import ExecutionJournal
 
 
@@ -27,13 +28,35 @@ class CandidateReader(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class EngineAgentExecutor:
-    """本地 SDK 适配器。Workflow 仅依赖公开的会话操作和 RunResult。"""
+    """本地 SDK 适配器。这里读取自研配置和运行结果，Worker 只依赖 AgentExecutor。"""
 
-    harness: "Harness"
+    harness: "AgentHarness"
     journal: ExecutionJournal
     now_ms: Callable[[], int]
     workspace: Path | None = None
     candidates: CandidateReader | None = None
+
+    def initialize(self) -> None:
+        """由自研 SDK 确认会话可以跨进程恢复，并与 Workflow 的数据库分开。"""
+        self.harness.require_persistence(separate_from=self.journal.path)
+
+    def health_check(self) -> HealthCheckResult:
+        """沿用自研 SDK 已加载的配置，不重新读取 TOML，不执行 decide 或工具。"""
+        settings = self.harness.settings
+        if not settings.session.database.is_file():
+            return HealthCheckResult(False, "自研会话库不存在，请先离线初始化")
+        if self.harness.model is not None:
+            # 手写或离线模型由调用方直接注入，不能转而探测 TOML 里配置的付费服务。
+            return HealthCheckResult(True, "会话库存在，已注入模型，跳过外部模型探测")
+        config = settings.model
+        if config.provider == "openai":
+            # 当前项目保留了 OpenAIModel.decide 手写入口，避免领取后才失败。
+            return HealthCheckResult(False, "自研 OpenAI 适配器的模型调用尚未实现")
+        return check_model_service(base_url=config.base_url, api_key_env=config.api_key_env,
+                                   model=config.model, timeout=config.timeout)
+
+    def close(self) -> None:
+        """自研 SDK 在每轮执行结束时已释放连接，当前不持有长期资源。"""
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
         """首次让 SDK 生成编号，后续只使用绑定的编号恢复，失败时不改用新会话。"""

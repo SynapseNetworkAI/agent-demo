@@ -20,12 +20,29 @@ class ExecutionJournal(SQLiteTaskStore):
     """一次登记对应一行。第一次调用与成功确认已接通，后续练习见 docs/execution-journal.md。"""
 
     def latest(self, run_id: int, step_id: str) -> AgentAttempt | None:
-        """练习 1。查询本步骤最后一次登记，没有记录时返回 None。
+        """练习 1。返回指定工单、指定步骤最近登记的一次 Agent 尝试。
 
-        按 run_id 和 step_id 同时过滤，再按 attempt_no 降序取一条。时间可能
-        同秒，epoch 也可能跳号。把时间、枚举和 retryable 转成领域对象类型。
-        这是供 Worker 决策的快照。写事务内复查时复用同一连接，不在锁内再调此方法。
+        Worker 接管后需要先找回上次留下的证据，再交给 RecoveryManager 判断。
+        本方法只读日志，不领取、不调用 SDK、不判断能否重试，也不改变任何状态。
+        查询成功且没有匹配行才返回 None。数据库异常或记录损坏应向上传播，
+        否则调用方可能把“无法核实”误判成“从未执行”。
+
+        例如第 1 代发出请求，第 2 代只核查，第 3 代再次登记。此时应返回
+        attempt_no 为 2、epoch 为 3 的整条记录，无论它是否已经完成。
+        调试入口见 tests.workflow.journal_lab.LatestTests。
         """
+        # 1. 沿用父类 SQLiteTaskStore 的只读事务。连接已配置 sqlite3.Row，
+        #    可以按列名取值。只查 workflow_agent_turns，无需连接工单或步骤表。
+        # 2. 用参数绑定同时限定 run_id 和 step_id。不同工单都可能有 execute-1。
+        #    按 attempt_no 从大到小只取第一条。时间可能同秒，epoch 可能跳号。
+        #    不过滤 status、当前 epoch 或配置，否则会把未决尝试或旧配置的证据漏掉。
+        # 3. 用 fetchone 区分没有行与有行但 turn_id 为空。STARTED 也是有效记录。
+        # 4. 参考 sqlite_tasks._step 和 _fields。先将日期文本还原为毫秒并保留
+        #    NULL，再将 status、非空 error_code 转成 AttemptStatus、AttemptErrorCode，
+        #    把 SQLite 的 0/1 转为真正的 bool。枚举定义在同包的 entities.py。
+        # 5. 按字段名构造只读 AgentAttempt。它要求关键字参数，不能依赖表的列顺序。
+        #    这里返回的只是查询时的快照。以后在 begin 等写事务中复查时，应把查询
+        #    抽成接收已有 db 的私有方法，避免调用 latest 又打开另一条连接。
         raise NotImplementedError("练习 1：读取最近的执行尝试")
 
     def _check(self, db: sqlite3.Connection, run: WorkflowRun, step: WorkflowStep, now: int) -> None:
@@ -77,7 +94,7 @@ class ExecutionJournal(SQLiteTaskStore):
         return invocation
 
     def check_before_input(self, run: WorkflowRun, step: WorkflowStep, clock: Callable[[], int]) -> None:
-        """首次权限设置也可能阻塞，发出实际任务前再次确认执行权。"""
+        """登记与发送之间仍可能失租。新会话和恢复会话均在发送业务输入前复核。"""
         with self._transaction() as db:
             self._check(db, run, step, clock())
 

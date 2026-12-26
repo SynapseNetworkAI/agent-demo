@@ -34,8 +34,27 @@ class AgentResult:
     candidate: Candidate | None  # 工作区核实的本步提交。只有文本回答时可为空。
 
 
+@dataclass(frozen=True, slots=True)
+class HealthCheckResult:
+    """一次就绪检查的结果。只描述此刻能否领取工作，不能替代 Agent 的执行回执。"""
+
+    healthy: bool  # False 时保留排队状态，不产生租约、执行尝试或失败事件。
+    message: str   # 可以直接写入日志的短句，不能携带密钥、请求地址或远端错误正文。
+
+
 class AgentExecutor(Protocol):
     """Worker 的执行接口。每种适配器自行处理所用 SDK 的输入与结果。"""
+
+    def initialize(self) -> None:
+        """Worker 启动时检查静态依赖。可以重复调用，不创建任务会话或发送模型请求。
+
+        缺少运行时、会话库未隔离等部署问题应在进入队列前报错。
+        """
+        ...
+
+    def health_check(self) -> HealthCheckResult:
+        """只读探测当前执行后端。由 Worker 控制检查频率，适配器不自行循环重试。"""
+        ...
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
         """处理一次 EXECUTE。首次成功时绑定 SDK 会话，后续恢复它并返回本轮凭据与最终回答。
@@ -45,6 +64,10 @@ class AgentExecutor(Protocol):
 
         本协议不持有数据库写锁，也不负责把任务状态改成 VERIFYING。
         """
+        ...
+
+    def close(self) -> None:
+        """退出 Worker 时释放资源。初始化中途失败时也应能安全调用。"""
         ...
 
 

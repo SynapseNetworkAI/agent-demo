@@ -1,7 +1,7 @@
 """在 PyCharm 直接 Debug 本文件，或运行 python -m agent_workflow.workflow.worker。
 
 先从前端提交任务，由 FastAPI 写入 SQLite。Worker 只领取已有步骤，每次最多处理一步。
-沿 main → run_once → _claim_one → claim → state.transition 跟踪真实状态变化。
+沿 main → initialize → run_once → _claim_one → 健康检查 → claim 跟踪真实状态变化。
 导入模块不会写入数据库。执行步骤可提交候选并登记验收步骤，独立验收仍为手写练习。
 """
 
@@ -18,6 +18,7 @@ from time import time_ns
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
 from agent_workflow.workflow.entities import StepKind, StepStatus, Verdict, WorkflowStep
+from agent_workflow.workflow.health import HealthMonitor
 from agent_workflow.workflow.runner import AgentExecutor, AgentResult, ExecutionInterrupted, Verifier, WorkflowRunner
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowState, WorkflowEvent
@@ -142,6 +143,7 @@ class DefaultWorkflowRunner:
     now_ms: ClockMs
     verifier: Verifier | None = None
     policy: LeasePolicy = LeasePolicy()
+    health: HealthMonitor = field(default_factory=HealthMonitor)  # 每个 Worker 独立缓存，不跨配置共享。
 
     def run_once(self, worker: str) -> bool:
         """一次最多处理一个步骤。无候选或竞争失败立即返回 False，不在这里 sleep。
@@ -190,7 +192,7 @@ class DefaultWorkflowRunner:
         return self.store.finish(ticket, now=self.now_ms(), result=result)
 
     def _claim_one(self, worker: str) -> ClaimedStep | None:
-        """调用 next_step 找候选，调用 claim 竞争，再用 get 取领取后的新快照。
+        """用 next_step 找候选，检查执行器后调用 claim 竞争，再用 get 取领取后的新快照。
 
         分别为查询与领取读取当前毫秒数。重新检查任务版本、步骤编号、持有人、
         代次、状态和期限。若已不属于本 Worker 就停止，不能继续使用旧查询结果。
@@ -201,6 +203,12 @@ class DefaultWorkflowRunner:
         step = self.store.next_step(now=self.now_ms())
         if step is None:
             logger.info("_claim_one | 没有候选，跳过 claim")
+            return None
+
+        # next_step 的读事务已经结束，检查模型服务时没有占用写锁、租约或尝试次数。
+        # 不健康时保留原队列，下轮再来。检查期间其他 Worker 可能已经领取同一步，
+        # 所以后面必须重新取时，并由 claim 在事务内复查候选。
+        if not self.health.ready(self.executor):
             return None
 
         # 只有拿到候选才能确定要领哪个 (run_id, step_id)。
@@ -403,25 +411,40 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="从前端已提交的任务中领取一个步骤并执行")
     parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
     parser.add_argument("--profile", help="仅领取此配置的任务，默认使用 harness.default_profile")
+    parser.add_argument("--check", action="store_true", help="只检查执行器和模型连通性，不访问工作队列")
     args = parser.parse_args(argv)
 
     settings = get_settings()
     if args.database is not None:
         settings = replace(settings, database=args.database.resolve())
 
-    # API 在入队时固定执行配置。Worker 只领取相同配置的任务，领取成功后才调用 SDK。
+    # API 在入队时固定执行配置。Worker 只领取相同配置的任务，领取成功后才创建业务会话。
     profile = settings.profile(args.profile)
     executor = create_executor(settings, profile, now_ms)
-    store = SQLiteWorkerStore(settings.database, profile=profile.name)
-
-    # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
-    policy = LeasePolicy()
-    if isinstance(profile, DeepSeekProfile):
-        policy = replace(policy, ttl_ms=(profile.request_timeout_seconds + 60) * 1000)
     logger.info("执行配置=%s，后端=%s", profile.name, profile.backend)
-    runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=now_ms, policy=policy)
-    committed = runner.run_once("worker-01")
-    logger.info("本轮是否已提交步骤结果=%s", committed)
+    try:
+        executor.initialize()
+        if args.check:
+            # 手动诊断绕过自动检查开关与缓存。即使工作流库尚未建表也能检查外部后端。
+            result = executor.health_check()
+            print(result.message)
+            if not result.healthy:
+                raise SystemExit(1)
+            return
+
+        store = SQLiteWorkerStore(settings.database, profile=profile.name)
+        # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
+        policy = LeasePolicy()
+        if isinstance(profile, DeepSeekProfile):
+            policy = replace(policy, ttl_ms=(profile.request_timeout_seconds + 60) * 1000)
+        health = HealthMonitor(enabled=profile.health_check_enabled, interval=profile.health_check_interval)
+        runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=now_ms, policy=policy,
+                                       health=health)
+        committed = runner.run_once("worker-01")
+        logger.info("本轮是否已提交步骤结果=%s", committed)
+    finally:
+        # 空队列、初始化中断、手动检查失败和执行异常都要释放执行器持有的资源。
+        executor.close()
 
 
 if __name__ == "__main__":

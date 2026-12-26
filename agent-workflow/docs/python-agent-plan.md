@@ -2,7 +2,7 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**第 06 题下一步是[执行日志与有限重试](execution-journal.md)。** 心跳、首次登记与成功确认已接入。按[调试顺序](next-steps.md)先手写 `latest`，再写重试策略、失败事务、到期领取和旧结果采纳。
+**第 06 题从 [ExecutionJournal.latest](execution-journal.md#latest) 继续。** 心跳、首次登记与成功确认已接入。对照[三组 SDK 故障回放](execution-journal.md#harness-replay)，先让 Workflow 记录准确的失败事实，再决定能否重试。按[七步手写顺序](execution-journal.md#journal-path)逐项调试。
 
 <a id="worker-path"></a>
 
@@ -12,6 +12,7 @@
 
 | 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
 | --- | --- | --- |
+| 0 | [执行器初始化与健康检查](workflow-harness.md#health) | 先用 `--profile ds_v1 --check` 观察模型列表检查。再通过[离线测试](../tests/workflow/test_health.py)核对失败时没有领取、没有尝试记录。对比新建和恢复会话如何指定同一权限 |
 | 1 | [main](workflow-worker.md#debug) | 在前端提交任务。Worker 启动后调用 `run_once("worker-01")`，只处理队列中的一步 |
 | 2 | `DefaultWorkflowRunner.run_once` | `work is None` 时返回 `False`，不会执行或提交 |
 | 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
@@ -22,8 +23,12 @@
 | 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
 | 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
-| 11 | [执行记录与失败原因](execution-journal.md) | [日志练习](../tests/workflow/journal_lab.py)的前三组验证按步骤读取、退避、失败分类和事务回滚 |
-| 12 | [并发接管](workflow-recovery.md#takeover) → 恢复与有限重试 | B 先赢得领取，再决定恢复、暂停或重试。恢复成功和结果未知时均不重发。技术重试与验收修复分开计数 |
+| 11a | [ExecutionJournal.latest](execution-journal.md#latest) | 仅按工单和步骤查最近的尝试。两条 `LatestTests` 通过，能解释空行与空字段的区别 |
+| 11b | [解析 DeepSeek 事件](execution-journal.md#harness-replay) → [统一失败对象](execution-journal.md#failure-evidence) | 能识别中途失败后成功的 429 和终止本轮的 401。模型内部重试不增加 Workflow 尝试数 |
+| 11c | [ExecutionJournal.record_failure](execution-journal.md#failure-transaction) | 先验证暂停、阻塞、票据和回滚。延迟重排留到 12b |
+| 12a | [RecoveryManager.decide](execution-journal.md#decisions) | 用执行凭据和预算区分首次执行、采纳、暂停、阻塞与可重试，无需询问模型 |
+| 12b | [RetryPolicy.next_retry_at](execution-journal.md#retry-clock) | 完成退避时间计算和 11c 的重排分支。`PolicyTests` 和 `FailureTests` 两组通过 |
+| 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 先验证重领和成功采纳，再接通 `run_once`。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
 | 13 | `PollingWorker.run_forever` | 退避到期后重新竞争。等待时不持写锁，收到停止信号能退出 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
 | 15 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
@@ -55,7 +60,12 @@
 
 ```mermaid
 flowchart TD
-    U["DISK-17 · 提交任务和验收条件"] --> W["竞争领取已入队的执行步骤"]
+    U["DISK-17 · 提交任务和验收条件"] --> Q["next_step 查询候选"]
+    Init["Worker 初始化执行器"] --> Q
+    Q -->|空队列| Idle
+    Q -->|有候选| Ready{"执行器健康或已关闭检查？"}
+    Ready -->|否| Idle
+    Ready -->|是| W["竞争领取已入队的执行步骤"]
     W -->|未领到| Idle["结束本轮，等待调度"]
     W -->|领取并核对成功| Lease["启动心跳"]
     Lease -->|首次领取| Budget{"还有执行尝试预算吗"}
@@ -110,7 +120,7 @@ flowchart TD
 | 日程 | 练习 | 当天留下的成果 | 合上代码后要能回答 |
 | --- | --- | --- | --- |
 | [周四 · 5 小时](python-agent/01-runtime.md) | 01 预算、02 窗口、03 工具循环、04 增量摘要 | 两轮请求记录、一次摘要、一个可复现的故障 | 为什么第二次提问时有 7 条原文，只发 2 条，回答后又保存了 8 条？ |
-| [周五 · 5 小时](python-agent/02-workflow.md) | 05 状态机、06 Worker 租约、07 审批事务与 Outbox | 重启能继续的任务、过期写入被拒绝的测试 | 会话已经保存，为什么还要任务表？ |
+| [周五 · 5 小时](python-agent/02-workflow.md) | 05 状态机、06 Worker 租约、07 审批事务与 Outbox | 两条日志查询测试、过期写入被拒绝的测试、三组 SDK 事件对照 | 为什么 429 重试成功只留一条尝试，收到 401 却可能仍是 STARTED？ |
 | [周六 · 5 小时](python-agent/03-delivery.md) | 08 恢复确认、09 事件归并、10 工具权限、11 草稿核对 | 一个丢失响应后仍然只创建一次的案例 | 远端查不到和远端查询失败有什么区别？ |
 | [周日 · 4 小时 45 分钟](python-agent/04-evaluation.md) | 12 独立验收、13 指标、14 全链路编排 | 正常与失败轨迹、评测表、60 分钟模拟面试 | 模型说修好了，为什么你敢让人评审？ |
 

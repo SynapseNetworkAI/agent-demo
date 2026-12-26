@@ -13,7 +13,7 @@ case "${1:-api}" in
     exec "$python" -m agent_workflow.workflow.worker "$@"
     ;;
   *)
-    echo "用法: $0 [api [--host 127.0.0.1 --port 8000] | worker [--profile ds_v1]]" >&2
+    echo "用法: $0 [api [--host 127.0.0.1 --port 8000] | worker [--profile ds_v1] [--check]]" >&2
     exit 2
     ;;
 esac

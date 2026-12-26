@@ -12,7 +12,8 @@ from deepseek_harness import RunResult
 
 from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
 from agent_workflow.bootstrap import create_executor
-from agent_workflow.config import load_settings
+from agent_workflow.config import PermissionMode, load_settings
+from agent_workflow.workflow.runner import HealthCheckResult
 from agent_workflow.workflow.entities import Candidate, StepStatus
 from agent_workflow.workflow.executor import CandidateReader
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
@@ -36,18 +37,21 @@ class ExecutorTests(unittest.TestCase):
         prepare_database(db)
         self.settings = replace(load_settings(), database=db)
         self.profile = replace(self.settings.profile("ds_v1"), home_root=self.root / "home",
-                               workspace_root=self.root / "work")
+                               workspace_root=self.root / "work", permission_mode=PermissionMode.READ_ONLY)
         self.worker = SQLiteWorkerStore(db, profile=self.profile.name)
         self.local = SQLiteWorkerStore(db)
         self.db = self.enterContext(closing(sqlite3.connect(db)))
         self.clock = Mock(return_value=50)
         self.executor = create_executor(self.settings, self.profile, self.clock)
+        # 单元测试只替换探测网络边界，避免读取本机凭据。真实 HTTP 回放在 runtime_lab。
+        self.probe = self.enterContext(patch("agent_workflow.adapters.deepseek.check_model_service",
+                                              return_value=HealthCheckResult(True, "离线就绪")))
         self.runner = DefaultWorkflowRunner(store=self.worker, executor=self.executor, now_ms=self.clock)
         self.factory = self.enterContext(patch("agent_workflow.adapters.deepseek.DeepSeekHarness", autospec=True))
         self.sdk = self.factory.return_value.__enter__.return_value
         self.session = self.sdk.start_session.return_value
         self.session.id = "remote-17"
-        self.session.run.side_effect = [response("preset read-only"), response()]
+        self.session.run.return_value = response()
 
     def claim(self):
         run_id = submit_task(self.worker, "remote", now=1)
@@ -71,7 +75,7 @@ class ExecutorTests(unittest.TestCase):
         run_id = submit_task(self.worker, "new", now=1)
 
         def observe(prompt):
-            # 即使只读权限已设置成功，在业务回答返回前也只能看到调用意图。
+            # 权限已在启动参数里设置，在唯一一次业务输入收到回答前只能看到调用意图。
             self.assertIsNone(self.worker.get(run_id).run.external_session_id)
             self.assertEqual(self.db.execute(
                 "SELECT status, sdk_session_id FROM workflow_agent_turns"
@@ -94,8 +98,9 @@ class ExecutorTests(unittest.TestCase):
             "SELECT turn_id, status, external_turn, answer_chars FROM workflow_agent_turns"
         ).fetchone(), (step.turn_id, "COMPLETED", 7, 2))
         self.assertIsNone(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone())
-        self.assertEqual(self.session.run.call_args_list[0].args, ("/permission read-only",))
-        self.assertIn(snapshot.run.title, self.session.run.call_args_list[1].args[0])
+        self.session.run.assert_called_once()
+        self.assertIn(snapshot.run.title, self.session.run.call_args.args[0])
+        self.assertEqual(self.factory.call_args.kwargs["env"], {"DSH_PERMISSION_MODE": "read-only"})
         self.assertEqual(self.factory.call_args.kwargs["cwd"],
                          str(self.profile.workspace_root / snapshot.run.session_id))
         self.factory.return_value.__exit__.assert_called_once()
@@ -136,28 +141,53 @@ class ExecutorTests(unittest.TestCase):
         remote.run.assert_called_once_with("上次测试没有通过")
         self.assertEqual(result.answer, "完成")
 
+    def test_workspace_write_applies_to_both_fresh_and_restored_sessions(self):
+        # 不能只改首次启动的默认值，否则恢复时可能静默沿用旧权限。
+        executor = replace(self.executor, profile=replace(self.profile, permission_mode=PermissionMode.WORKSPACE_WRITE))
+        first = self.claim()
+        executor.execute(first.snapshot.run, first.step, prompt="检查")
+        self.session.run.assert_called_once_with("检查")
+        self.assertEqual(self.factory.call_args.kwargs["env"], {"DSH_PERMISSION_MODE": "workspace-write"})
+        second = submit_task(self.worker, "restored", now=2)
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET external_session_id='sdk-2' WHERE run_id=?", (second,))
+        work = self.runner._claim_one("worker")
+        remote = self.sdk.resume_session.return_value
+        remote.id = "sdk-2"
+        remote.run.return_value = response(session_id=remote.id)
+        executor.execute(work.snapshot.run, work.step, prompt="继续")
+        self.sdk.resume_session.assert_called_once_with("sdk-2", {"permission_mode": "workspace-write"})
+        remote.run.assert_called_once_with("继续")
+
     def test_rejects_returned_diagnostics_and_refuses_replay(self):
         work = self.claim()
-        self.session.run.side_effect = [response(), response("错误信息", "error")]
+        self.session.run.return_value = response("错误信息", "error")
         with self.assertRaises(HarnessFailure):
             self.executor.execute(work.snapshot.run, work.step, prompt="修复")
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(work.snapshot.run, work.step, prompt="再来一次")
-        self.assertEqual(self.session.run.call_count, 2)
+        self.session.run.assert_called_once_with("修复")
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
-    def test_expired_during_permission_check_never_sends_task(self):
+    def test_expired_after_begin_never_sends_task(self):
         work = self.claim()
-
-        def slow_permission(prompt):
-            self.clock.return_value = work.ticket.lease_until
-            return response()
-
-        self.session.run.side_effect = slow_permission
+        # 第一次读取时间发生在 begin，第二次发生在 check_before_input。
+        self.clock.side_effect = [50, work.ticket.lease_until]
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(work.snapshot.run, work.step, prompt="不可发出")
-        self.session.run.assert_called_once_with("/permission read-only")
+        self.session.run.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_restored_session_also_checks_lease_immediately_before_input(self):
+        work = self.claim()
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET external_session_id='remote-17'")
+        self.sdk.resume_session.return_value.id = "remote-17"
+        self.clock.side_effect = [50, work.ticket.lease_until]
+        with self.assertRaises(ExecutionConflict):
+            self.executor.execute(self.worker.get(work.ticket.run_id).run, work.step, prompt="不可发出")
+        self.sdk.resume_session.return_value.run.assert_not_called()
 
     def test_resume_error_never_opens_a_new_session(self):
         work = self.claim()
@@ -191,11 +221,12 @@ class ExecutorTests(unittest.TestCase):
         self.assertFalse(self.worker.finish(work.ticket, now=work.ticket.lease_until,
                                            result=StepResult(event=WorkflowEvent.EXECUTION_BLOCKED)))
 
-    def test_permission_failure_prevents_task_input(self):
+    def test_runtime_start_failure_prevents_task_input(self):
         task = submit_task(self.worker, "denied", now=1)
-        self.session.run.side_effect = [response("敏感诊断", "error")]
+        self.factory.return_value.__enter__.side_effect = PermissionError("敏感诊断")
         self.assertTrue(self.runner.run_once("worker"))
-        self.session.run.assert_called_once_with("/permission read-only")
+        self.session.run.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone(), (0,))
         step, = self.worker.get(task).steps
         self.assertNotIn("敏感诊断", step.error)
         self.assertIsNone(step.turn_id)
@@ -222,11 +253,11 @@ class ExecutorTests(unittest.TestCase):
         self.db.execute("DROP TRIGGER fail_event")
         self.assertTrue(self.worker.finish(work.ticket, result=result, now=56))
         self.assertFalse(self.worker.finish(work.ticket, result=result, now=57))
-        self.assertEqual(self.session.run.call_count, 2)
+        self.session.run.assert_called_once()
 
     def test_no_binding_when_result_belongs_to_another_session(self):
         work = self.claim()
-        self.session.run.side_effect = [response("permission"), response(session_id="other")]
+        self.session.run.return_value = response(session_id="other")
         with self.assertRaises(HarnessFailure):
             self.executor.execute(work.snapshot.run, work.step, prompt="检查")
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
@@ -249,4 +280,4 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(second.snapshot.run, second.step, prompt="不可跨任务继续")
         self.assertIsNone(self.worker.get(second.ticket.run_id).run.external_session_id)
-        self.assertEqual(self.session.run.call_count, 2)
+        self.session.run.assert_called_once_with("首次执行")

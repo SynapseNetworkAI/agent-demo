@@ -8,10 +8,15 @@ default_profile = "ds_v1"    # 只影响新建任务。切换到自研手写版�
 
 [harness.profiles.local_v1]
 backend = "local"
+health_check_enabled = true  # 有候选时，领取前检查自研 SDK 的会话库和模型服务
+health_check_interval = 60   # 同一 Worker 进程复用检查结果的秒数，成功和失败都缓存
 
 [harness.profiles.ds_v1]
 backend = "deepseek_harness"
 model = "DeepSeek-V4.1-Flash-1214"
 home_root = "data/dsh"             # 每张卡分配独立的运行时目录，修复时复用
-workspace_root = "data/workspaces" # 每张卡的只读目录，不会把网页提供的仓库名当作路径
+workspace_root = "data/workspaces" # 每张卡的独立目录，不把网页提供的仓库名当作路径
+permission_mode = "read-only"      # 默认只读。准备好隔离的代码副本后可选 workspace-write
 request_timeout_seconds = 120
+health_check_enabled = true  # 只请求模型列表，不发送测试提问，不创建会话
+health_check_interval = 60   # 单位为秒。单次运行的 Worker 每次启动都会重新检查

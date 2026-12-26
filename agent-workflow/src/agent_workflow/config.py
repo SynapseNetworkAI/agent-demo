@@ -2,7 +2,7 @@
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
 from pathlib import Path
@@ -13,24 +13,46 @@ class Backend(StrEnum):
     DEEPSEEK = "deepseek_harness"
 
 
+class PermissionMode(StrEnum):
+    """服务端允许的工作区权限。任务标题、模型回答和前端参数都不能指定权限。"""
+
+    READ_ONLY = "read-only"              # 代码阅读、需求分析，默认使用。
+    WORKSPACE_WRITE = "workspace-write"  # 允许在授权的独立工作区修改代码。
+
+
 @dataclass(frozen=True, slots=True)
-class LocalProfile:
-    """只在选中自研 SDK 时才解析其模型、工具和上下文配置。"""
+class ExecutorProfile:
+    """健康检查属于执行配置。不同后端独立决定检查哪些依赖。"""
 
     name: str
+    health_check_enabled: bool = field(default=True, kw_only=True)
+    health_check_interval: int = field(default=60, kw_only=True)  # 进程内复用结果的秒数。
+
+    def __post_init__(self) -> None:
+        # bool 是 int 的子类，不能把 true 当成等待 1 秒，也不接受字符串 "false"。
+        if type(self.health_check_enabled) is not bool:
+            raise ValueError(f"{self.name}.health_check_enabled 必须是布尔值")
+        if type(self.health_check_interval) is not int or self.health_check_interval <= 0:
+            raise ValueError(f"{self.name}.health_check_interval 必须是正整数秒")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalProfile(ExecutorProfile):
+    """只在选中自研 SDK 时才解析其模型、工具和上下文配置。"""
+
     backend: Backend = Backend.LOCAL
 
 
 @dataclass(frozen=True, slots=True)
-class DeepSeekProfile:
+class DeepSeekProfile(ExecutorProfile):
     """运行时数据与任务文件分开存放。只允许服务端配置，禁止从用户问题拼路径。"""
 
-    name: str
     model: str
     home_root: Path
     workspace_root: Path
     request_timeout_seconds: int
     backend: Backend = Backend.DEEPSEEK
+    permission_mode: PermissionMode = PermissionMode.READ_ONLY
 
 
 Profile = LocalProfile | DeepSeekProfile
@@ -68,8 +90,14 @@ def load_settings(path: Path | None = None) -> WorkflowSettings:
         if not name.strip():
             raise ValueError("执行配置名不能为空")
         backend = Backend(spec["backend"])
+        health = {
+            "health_check_enabled": spec.get("health_check_enabled", True),
+            "health_check_interval": spec.get("health_check_interval", 60),
+        }
         if backend is Backend.LOCAL:
-            profiles[name] = LocalProfile(name)
+            if "permission_mode" in spec:
+                raise ValueError(f"{name}.permission_mode 仅用于 DeepSeek Harness，不能约束自研工具")
+            profiles[name] = LocalProfile(name, **health)
             continue
         timeout = spec["request_timeout_seconds"]
         if type(timeout) is not int or timeout <= 0 or not spec["model"].strip():
@@ -78,7 +106,13 @@ def load_settings(path: Path | None = None) -> WorkflowSettings:
         work = (root / spec["workspace_root"]).resolve()
         if home.is_relative_to(work) or work.is_relative_to(home):
             raise ValueError("运行时数据与工作区目录不能重叠")
-        profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout)
+        # 兼容未指定权限的配置。拼错或越权的值在启动时拒绝，不能沿用 SDK 的默认写权限。
+        try:
+            mode = PermissionMode(spec.get("permission_mode", PermissionMode.READ_ONLY))
+        except ValueError:
+            raise ValueError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from None
+        profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout,
+                                         permission_mode=mode, **health)
     settings = WorkflowSettings(source, (root / Path(database).expanduser()).resolve(),
                                 config["default_profile"], profiles)
     settings.profile()

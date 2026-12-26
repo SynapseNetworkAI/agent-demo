@@ -2,7 +2,7 @@
 
 [仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [执行日志与有限重试](docs/execution-journal.md) · [测试索引](tests/README.md)
 
-任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness 只读执行，以及使用独立会话库的自研 SDK。
+任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness（默认只读，权限可配置）和使用独立会话库的自研 SDK。
 
 ## 本地启动
 
@@ -19,8 +19,16 @@ uv sync --locked --all-packages --all-extras --python 3.12
 [启动脚本](infra/start.sh) 默认只运行 [FastAPI](http://127.0.0.1:8000/docs)。另开终端按 [前端说明](../agent-web/README.md) 启动看板。提交任务后，在本目录的第三个终端启动一次 Worker。真实任务会向官方服务发送任务内容并可能产生费用，先在本机设置 `DEEPSEEK_API_KEY`。只想学习时可用下方的离线测试。
 
 ```sh
+# 只检查本机运行时和模型列表，不领取任务
+./infra/start.sh worker --profile ds_v1 --check
+
+# 按默认配置执行队列中的一步
 ./infra/start.sh worker
 ```
+
+[执行器配置](config/application.toml)按 profile 生效。`ds_v1.permission_mode` 默认 `read-only`，准备好隔离代码副本后可选 `workspace-write`。创建和恢复会话时直接指定权限，每次只提交业务输入。`local_v1` 使用自研 SDK，可用 `./infra/start.sh worker --profile local_v1 --check` 检查会话库和模型服务。
+
+[健康检查](docs/workflow-harness.md#health)默认开启。有候选时才在领取前检查，失败保留原队列。`health_check_interval = 60` 表示同一个 Runner 对成功和失败结果均复用 60 秒。重启进程会重新检查。列表可访问不保证推理一定成功。
 
 ## 时间格式与旧库迁移
 
@@ -65,7 +73,7 @@ ORDER BY ordinal_position;
 - [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。使用 `local_v1` 前请初始化独立的自研会话库。
 - 在前端点「新建任务」并提交，FastAPI 负责入队。Worker 每次只从已有队列领取一步，队列为空时退出。`--profile` 选择执行配置，`--database` 仅覆盖本次 Worker 的工作流库。调试看板任务时，API 和 Worker 需要指向同一个库。
 - 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
-- 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。当前只读预设约束工具操作，单独的目录本身不提供操作系统级隔离。
+- 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。权限预设约束工具操作，单独的目录本身不提供操作系统级隔离。
 - 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
 - `workflow_agent_turns` 按尝试保存调用编号和回执，预留失败分类、脱敏文案和采纳代次。首次调用可用，失败记录、自动重试与接管恢复见[手写练习](docs/execution-journal.md)。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
 - 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流根据本库的 SDK 执行凭据核验本轮结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。

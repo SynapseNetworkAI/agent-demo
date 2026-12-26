@@ -24,7 +24,5 @@ def create_executor(settings: WorkflowSettings, profile: Profile,
         raise RuntimeError("请安装 agent-workflow 的 local 可选依赖") from exc
     from .workflow.executor import EngineAgentExecutor
 
-    # SDK 自己决定持久化方式，Workflow 只要求可恢复并与任务库隔离。
-    harness = AgentHarness()
-    harness.require_persistence(separate_from=settings.database)
-    return EngineAgentExecutor(harness=harness, journal=journal, now_ms=now_ms)
+    # 工厂只负责装配。执行器的统一 initialize 入口负责检查 SDK 持久化与隔离要求。
+    return EngineAgentExecutor(harness=AgentHarness(), journal=journal, now_ms=now_ms)

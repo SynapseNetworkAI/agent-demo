@@ -17,7 +17,7 @@ from agent_workflow.config import get_settings
 from agent_workflow.workflow import state
 from agent_workflow.workflow.entities import StepStatus, WorkflowStep
 from agent_workflow.workflow.executor import EngineAgentExecutor
-from agent_workflow.workflow.runner import AgentExecutor
+from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult
 from agent_workflow.workflow.turn_store import ExecutionJournal
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
@@ -33,6 +33,7 @@ class WorkerTests(unittest.TestCase):
         # 把时钟固定在查询和领取两个时刻，测试不用等待，也能发现误用旧时间的情况。
         self.store = create_autospec(WorkerStore, instance=True, spec_set=True)
         self.executor = create_autospec(AgentExecutor, instance=True, spec_set=True)
+        self.executor.health_check.return_value = HealthCheckResult(True, "离线就绪")
         self.runner = DefaultWorkflowRunner(
             store=self.store, executor=self.executor, now_ms=Mock(side_effect=[100, 120]),
             policy=LeasePolicy(ttl_ms=5000, renew_interval_ms=1000),
@@ -43,6 +44,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIs(self.runner.run_once("A"), False)
         # 精确比较调用列表，同时排除 claim、get 和 finish。
         self.assertEqual(self.store.method_calls, [call.next_step(now=100)])
+        self.executor.health_check.assert_not_called()
         self.executor.execute.assert_not_called()
 
     def test_lost_claim_does_not_execute_or_commit(self):
@@ -66,6 +68,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.old = submit_task(self.store, "earlier", now=1)
         self.before = self.store.get(self.old)
         self.executor = create_autospec(AgentExecutor, instance=True, spec_set=True)
+        self.executor.health_check.return_value = HealthCheckResult(True, "离线就绪")
 
     def run_python(self, *args: str) -> str:
         root = Path(__file__).resolve().parents[2]

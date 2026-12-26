@@ -16,8 +16,11 @@
 | PyCharm 运行参数 | 领取范围 |
 | --- | --- |
 | 留空 | 读取和 API 相同的配置，按 `harness.default_profile` 调度。没有可领的步骤时直接退出 |
+| `--profile ds_v1 --check` | [只检查执行器和模型列表](workflow-harness.md#health)，不访问任务队列，不创建会话 |
 | `--profile local_v1` | 只处理创建时已绑定自研 SDK 的任务。调试新卡先将默认配置改成 `local_v1` 并重启 API，再在前端提交 |
 | `--database 路径` | 只覆盖 Worker 的数据库路径。调试看板任务时必须与 API 的实际数据库一致 |
+
+先在 `executor.initialize()` 看本机运行时与目录，再在 `self.health.ready(self.executor)` 观察领取前检查。空队列会跳过这个断点。若出现「执行器暂不可用」，当前步骤还没有被这个 Worker 领取。检查密钥和服务地址后可用 `--check` 单独验证。
 
 日志中出现「开始调用 Agent」表示已走到执行器，「Agent 返回」表示已得到轮次。查看 `workflow_agent_turns.status` 和看板事件可核对后续结果。只读运行即使取得完整回答，缺少可核验的 Git 候选时也会进入 `BLOCKED`。
 
@@ -36,10 +39,12 @@
 flowchart TD
     A["前端提交任务"] --> C["FastAPI · POST /api/tasks"]
     C --> B[("SQLite 队列 · PENDING")]
-    M["1 · Worker main 调用 run_once"] --> R["2 · _claim_one"]
+    M["1 · Worker main 初始化执行器，调用 run_once"] --> R["2 · _claim_one"]
     B -->|读取已有步骤| Q
     R --> Q["3 · next_step<br/>选最早可领取的步骤"]
-    Q -->|有候选| L["4 · claim 取得写锁并复查"]
+    Q -->|有候选| Check{"执行器健康或已关闭检查？"}
+    Check -->|否| N
+    Check -->|是| L["4 · claim 取得写锁并复查"]
     Q -->|无候选| N["返回 False"]
     L -->|已被领取| N
     L -->|首次领取| T["5 · state.transition<br/>PENDING + CLAIMED → EXECUTING"]
@@ -116,6 +121,8 @@ flowchart LR
 | [sqlite_worker.py](../src/agent_workflow/workflow/sqlite_worker.py) | `SQLiteWorkerStore` | 已有 `next_step / claim / renew / finish`。复习[续租和提交共用的票据条件](workflow-recovery.md#renew) |
 | [state.py](../src/agent_workflow/workflow/state.py) | `transition` | 接收状态和事件枚举，返回下一状态枚举，不读写数据库 |
 | [runner.py](../src/agent_workflow/workflow/runner.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
+| [health.py](../src/agent_workflow/workflow/health.py) | `HealthMonitor`、`check_model_service` | 控制领取前的检查频率，验证凭据和模型列表，不发送推理请求 |
+| [deepseek.py](../src/agent_workflow/adapters/deepseek.py) | `DeepSeekHarnessExecutor` | 按配置传递会话权限，记录调用意图，发送业务输入并确认结果 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。[独立心跳](workflow-recovery.md#heartbeat)已接入，常驻调度留待后续 |
 | [executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
@@ -129,6 +136,7 @@ flowchart LR
 | 调用位置 | 返回类型 | 在断点里检查什么 |
 | --- | --- | --- |
 | `next_step` | `WorkflowStep 或 None` | 应该看到 execute-1。查到这一行时还没有执行权 |
+| `health.ready(executor)` | `bool` | 只有找到候选才走到这里。开启自动检查时看 `HealthCheckResult` 的布尔值、诊断信息与缓存期限 |
 | `claim` | `Lease 或 None` | 拿不到票据时，后续模型调用次数应为零 |
 | `get` | `RunSnapshot 或 None` | 实际任务版本等于票据版本，在步骤集合中找到刚领取的步骤 |
 | `_claim_one` | `ClaimedStep 或 None` | 将票据、最新快照和匹配的步骤交给调度器 |
@@ -156,7 +164,13 @@ classDiagram
     }
     class AgentExecutor {
         <<interface>>
+        initialize()
+        health_check()
         execute()
+        close()
+    }
+    class HealthMonitor {
+        ready(executor)
     }
     class DefaultWorkflowRunner {
         run_once()
@@ -173,13 +187,16 @@ classDiagram
     WorkerStore <|.. SQLiteWorkerStore
     WorkflowRunner <|.. DefaultWorkflowRunner
     AgentExecutor <|.. EngineAgentExecutor
+    AgentExecutor <|.. DeepSeekHarnessExecutor
+    DefaultWorkflowRunner --> HealthMonitor
+    HealthMonitor --> AgentExecutor
     PollingWorker --> WorkflowRunner
     DefaultWorkflowRunner --> WorkerStore
     DefaultWorkflowRunner --> AgentExecutor
     DefaultWorkflowRunner --> Verifier
     DefaultWorkflowRunner --> LeaseHeartbeat
     EngineAgentExecutor --> CandidateReader
-    EngineAgentExecutor --> Harness
+    EngineAgentExecutor --> AgentHarness
     Harness <|.. AgentHarness
 ```
 
@@ -192,7 +209,9 @@ flowchart TD
     A["run_forever 检查停止信号"] -->|已停止| End["收尾退出"]
     A -->|继续| B["run_once 通过 _claim_one 调用 next_step"]
     B -->|无候选| Idle["返回 False，空闲等待"]
-    B -->|找到候选| C["claim 短事务 A"]
+    B -->|找到候选| Ready{"执行器检查通过或已关闭？"}
+    Ready -->|否| Idle
+    Ready -->|是| C["claim 短事务 A"]
     C -->|被抢先领取| Idle
     C -->|已提交 Lease| D["get 重读任务与步骤"]
     D -->|票据已失效| Lost["只保留诊断，退出本轮"]
@@ -268,6 +287,10 @@ sequenceDiagram
     participant E as engine.run
     participant H as SessionManager
     W->>S: next_step 查到 execute-1
+    opt 自动检查开启且缓存失效
+        W->>A: 通过 HealthMonitor 调用 health_check
+        A-->>W: 检查通过，继续竞争领取
+    end
     W->>S: claim 申请执行权
     rect rgb(235, 240, 250)
         Note over S,T: 事务 A 取得写锁并重读任务与步骤

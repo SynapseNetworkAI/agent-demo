@@ -2,14 +2,34 @@
 
 [启动与安装](../README.md) · [原四天计划与 14 道题](python-agent-plan.md) · [自研 SDK 时序图](workflow-process.md#harness) · [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py)
 
-**现在先手写 [ExecutionJournal.latest](../src/agent_workflow/workflow/turn_store.py)。** 打开[中断与重试教程](execution-journal.md)，先沿同一条尝试观察 `STARTED → COMPLETED`，再按 5 组练习补齐失败和接管逻辑。下面的命令从仓库根目录执行。
+**只写 [ExecutionJournal.latest](../src/agent_workflow/workflow/turn_store.py)，先让两条 [LatestTests](../tests/workflow/journal_lab.py) 通过。** 先读[如何查出最后一次登记](execution-journal.md#latest)。在 PyCharm 里观察空结果、`STARTED`、同一行更新后的 `COMPLETED`，再核对同秒两次尝试的序号。下面的命令从仓库根目录执行。
 
 ```sh
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_execution_journal -v)
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.journal_lab.LatestTests -v)
 ```
 
-第一组应通过。第二组是待手写的验收用例，当前会提示 `NotImplementedError`。不用开服务或调用模型。需要复习时可看[心跳时序图](workflow-recovery.md#heartbeat)和下方第 1～3 步，第 4 步给出后续顺序。
+第一组回归应通过。第二组在填入实现前会提示 `NotImplementedError`。两组均使用临时 SQLite，不用开服务、升级开发库或调用模型。
+
+### 写 latest 前，先观察已经接通的执行器
+
+1. 从仓库根目录运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_health tests.workflow.test_harness -v)`。测试不访问真实模型。在 [worker.main](../src/agent_workflow/workflow/worker.py) 看 `initialize`，在 `_claim_one` 看 `health.ready`。说明为什么健康检查失败时不会新增 `workflow_agent_turns`。
+2. 需要检查本机配置时，运行 `(cd agent-workflow && ./infra/start.sh worker --profile ds_v1 --check)`。它用当前环境的凭据访问模型列表，不提交任务。对照[检查流程图](workflow-harness.md#health)，说出这个检查无法保证什么。
+3. 在 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 观察首次启动的 `DSH_PERMISSION_MODE` 和恢复时的 `permission_mode`，再检查 `check_before_input` 与唯一一次 `session.run(prompt)` 的先后顺序。比较领取前认证失败和 `begin` 后推理失败各能读到哪些日志。
+
+### 第 06 题的七个练习步骤
+
+| 顺序 | 打开哪里 | 练完应能解释什么 |
+| ---: | --- | --- |
+| 1 | [latest](execution-journal.md#latest) | 为什么第 4 代接管可能只读到 `attempt_no=2`、`epoch=3` |
+| 2 | [DeepSeek 事件回放](execution-journal.md#harness-replay) | 503、429 重试成功后为何只有一条日志，401 为什么还停在 `STARTED` |
+| 3 | [AttemptFailure](execution-journal.md#failure-evidence) | 如何区分提供方的 `AUTH` 和工作流的 `SDK_REJECTED`，如何携带调用编号 |
+| 4 | [record_failure](execution-journal.md#failure-transaction) | 如何用最终票据写入一次失败，先完成未知暂停、永久阻塞、重复提交保护和回滚 |
+| 5 | [RecoveryManager.decide](execution-journal.md#decisions) | 为什么已成功但未提交的结果要核实采纳，外部结果不明时要暂停 |
+| 6 | [RetryPolicy.next_retry_at](execution-journal.md#retry-clock) | 如何计算等待时间并补齐第 4 步的延迟入队分支，运行完整 `PolicyTests` 和 `FailureTests` |
+| 7 | [重新领取](execution-journal.md#retry-queue)与[采纳旧结果](execution-journal.md#adoption) | 先测到期领取和旧回执，再将适配器接入 `run_once`。失租或已采纳时均不重发 |
+
+下面第 1～3 步用来复习现有调用链。需要检查租约时，另看[心跳时序图](workflow-recovery.md#heartbeat)。第 4 步是整个项目后续的学习路线。
 
 ## 第 1 步，观察 SDK 怎样返回一轮结果
 
@@ -30,14 +50,20 @@
 
 ```mermaid
 flowchart TD
-    A[领取 EXECUTE 并核对快照] --> P{首次领取这一步吗}
-    P -->|是| B{任务已绑定 SDK 会话吗}
+    Boot[初始化执行器，查找候选] --> Gate{有候选且通过或关闭检查吗}
+    Gate -->|否| Skip[不领取，不产生尝试]
+    Gate -->|是| A[领取 EXECUTE 并核对快照]
+    A --> P{首次领取这一步吗}
+    P -->|是| Init[官方 SDK 子进程设置 DSH_PERMISSION_MODE]
+    Init --> B{任务已绑定 SDK 会话吗}
     P -->|否| H[当前先请求暂停，等待核对]
     B -->|否| C[start_session]
-    B -->|是| D[resume_session]
+    B -->|是| D[resume_session 显式传入权限]
     C --> E[登记 STARTED]
     D --> E
-    E --> F[执行 session.run]
+    E --> Lease{发送前仍持有租约吗}
+    Lease -->|否| H
+    Lease -->|是| F[执行一次 session.run]
     F -->|成功| G[原子确认回执与绑定]
     F -->|结果不确定| H
     H --> T{finish 复核票据}
@@ -70,8 +96,8 @@ flowchart TD
 | --- | --- | --- |
 | 1 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | 12 个练习用例全部通过。旧票据到期、过时或被接管都不能再续租 |
 | 2 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 模拟慢调用、最后一次续租正在写入和异常退出。停止后取最新票据给 `finish` |
-| 3 | [执行日志与失败原因](execution-journal.md) | 先查最近一次登记，再写纯决策和失败事务。失租、重复提交、事件写入失败都不能部分落库 |
-| 4 | [有限重试与成功采纳](../tests/workflow/journal_lab.py) | 重试到期后再领取，采纳成功不增加尝试次数。最后接入 Worker，保持未知结果不重发 |
+| 3 | [执行日志与失败原因](execution-journal.md#journal-path) | 先查日志，再读 SDK 事件，统一失败对象并原子落库。未知结果先暂停 |
+| 4 | [有限重试与成功采纳](execution-journal.md#decisions) | 通过程序核实重做条件，补齐退避与领取。最后接入 Worker，采纳旧结果不消耗次数 |
 | 5 | [PollingWorker.run_forever](workflow-worker.md#worker-tests) | 等待期间释放写锁。到达重试时间后重新参与领取，停止信号可唤醒等待 |
 | 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。确认旧调用停止后再切换 Harness，保留技术尝试次数 |
 | 7 | [独立验收与修复](python-agent/04-evaluation.md) | 增加 `VERIFY` 的领取与快照验证，再写 `_verify`。修复保留会话，新步骤有新的轮次号 |

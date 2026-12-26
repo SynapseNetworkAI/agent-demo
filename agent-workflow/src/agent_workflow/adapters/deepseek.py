@@ -1,5 +1,6 @@
 """DeepSeek Harness 适配器。官方 SDK 自己运行 Agent Loop，不再调用自研 engine.run。"""
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,11 +8,13 @@ from uuid import UUID
 
 from deepseek_harness import DeepSeekHarness, RunResult
 from deepseek_harness.errors import HarnessError
+from deepseek_harness_runtime import resolve_bundled_launch_args
 
-from ..config import DeepSeekProfile
+from ..config import DeepSeekProfile, PermissionMode
 from ..workflow.entities import WorkflowRun, WorkflowStep
 from ..workflow.executor import CandidateReader
-from ..workflow.runner import AgentResult, ExecutionInterrupted
+from ..workflow.health import check_model_service
+from ..workflow.runner import AgentResult, ExecutionInterrupted, HealthCheckResult
 from ..workflow.turn_store import ExecutionJournal
 
 
@@ -47,8 +50,29 @@ class DeepSeekHarnessExecutor:
     now_ms: Callable[[], int]
     candidates: CandidateReader | None = None
 
+    def initialize(self) -> None:
+        """只检查本机依赖。领取后才能确定工单对应的 dsh_home 和工作区。"""
+        # 用官方运行时自己的解析器检查当前平台的可执行文件、辅助程序和资源。
+        # 不启动共享子进程，不为健康检查创建空 Session。
+        resolve_bundled_launch_args()
+        for root in (self.profile.home_root, self.profile.workspace_root):
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not os.access(root, os.W_OK | os.X_OK):
+                raise PermissionError("DeepSeek 运行时目录或工作区不可写")
+
+    def health_check(self) -> HealthCheckResult:
+        """与 SDK 读取同一组环境变量，探测模型列表，不运行 Agent。"""
+        return check_model_service(
+            base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            api_key_env="DEEPSEEK_API_KEY", model=self.profile.model,
+            timeout=self.profile.request_timeout_seconds,
+        )
+
+    def close(self) -> None:
+        """每次执行的 with 已关闭专属 SDK 子进程，执行器本身没有常驻资源。"""
+
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
-        """一次已领取的 EXECUTE 只提交一条任务输入。只读权限命令是应用固定的控制消息。"""
+        """一次已领取的 EXECUTE 只提交一条业务输入，不允许前端切换原生权限。"""
         if run.harness_profile != self.profile.name or step.run_id != run.run_id:
             raise ValueError("任务与执行配置或步骤不匹配")
         if not prompt.strip() or prompt.lstrip().startswith("/"):
@@ -62,33 +86,31 @@ class DeepSeekHarnessExecutor:
     def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
         home = _task_dir(self.profile.home_root, run.session_id)
         workspace = _task_dir(self.profile.workspace_root, run.session_id)
-        # 密钥由官方 SDK 从进程环境读取。工作区默认为新建的只读目录，不自动复制宿主仓库。
+        # 新会话在创建时确定权限。仅给本次 SDK 子进程注入预设，不改变进程全局环境，
+        # 也不从任务内容或前端参数读取。独立工作区初始为空，不自动复制宿主仓库。
+        mode = PermissionMode(self.profile.permission_mode).value
         with DeepSeekHarness(
             dsh_home=str(home), cwd=str(workspace), model=self.profile.model,
             request_timeout_seconds=self.profile.request_timeout_seconds,
+            env={"DSH_PERMISSION_MODE": mode},
         ) as sdk:
             if run.external_session_id is None:
                 session = sdk.start_session()
             else:
-                # 恢复失败必须报错。偷偷创建另一个会话会丢失上一轮的真实执行历史。
-                session = sdk.resume_session(run.external_session_id, {"permission_mode": "read-only"})
+                # 旧会话可能已保存另一种权限，恢复时再次明确指定当前策略。
+                # 恢复失败必须报错，不能创建新会话绕过旧历史。
+                session = sdk.resume_session(run.external_session_id, {"permission_mode": mode})
 
-            # 写入意图后再发任何输入。期间断电、超时或返回结果不明，都留下 STARTED 供核查。
+            # 先登记，再复核执行权。权限已在初始化时设置，新会话与恢复会话共用这一条路径。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
-            # 日志练习 3。权限命令与业务输入属于同一次登记。区分权限被明确拒绝、
-            # 任务发送前的暂时失败、发送后没有可靠回执三种情况。保留 invocation，
-            # 只传递脱敏分类。失租或 begin 冲突不能标记成这次 SDK 执行失败。
-            if run.external_session_id is None:
-                permission = session.run("/permission read-only")
-                if permission.finish_reason != "completed" or permission.session_id != session.id:
-                    raise HarnessFailure("未能启用只读权限")
-                self.journal.check_before_input(run, step, self.now_ms)
+            self.journal.check_before_input(run, step, self.now_ms)
+            # 日志练习 3。区分发送前的失租和发送后未取得回执，保留本次 invocation。
             result = session.run(prompt)
             # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
             if (result.session_id != session.id or result.finish_reason != "completed"
                     or not result.final_response.strip()):
                 raise HarnessFailure("运行未正常结束或缺少最终回答，请核查本轮记录")
-            # 只读权限命令不建立任务绑定。只有业务输入成功才确认本轮和 SDK 会话。
+            # 只有业务输入成功才确认本轮和 SDK 会话。
             turn_id = self.journal.complete(
                 run, step, invocation, session_id=result.session_id, answer=result.final_response,
                 external_turn=_external_turn(result), clock=self.now_ms,

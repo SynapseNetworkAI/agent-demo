@@ -2,7 +2,7 @@
 
 [项目首页](../../README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../agent-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
 
-**已经拆成两个 Python 子项目。** [agent-harness](../../agent-harness/README.md) 提供自研接口，[agent-workflow](../README.md) 负责看板和调度。先读[拆分后的调试与手写路线](next-steps.md)。下图展示完整目标，其中 Codex、可写工作区、验收和交付仍是后续规划。
+**已经拆成两个 Python 子项目。** [agent-harness](../../agent-harness/README.md) 提供自研接口，[agent-workflow](../README.md) 负责看板和调度。先读[拆分后的调试与手写路线](next-steps.md)。下图展示完整目标，其中 Codex、自动准备代码副本、独立验收和交付仍是后续规划。
 
 ## 1. 先确定你要替换的是哪一层
 
@@ -19,8 +19,14 @@
 flowchart TD
     UI["agent-web 提交任务"] --> API["agent-workflow · FastAPI"]
     API --> DB["任务入队，保存执行配置"]
-    DB --> W["Worker 领取一个 EXECUTE"]
-    W --> R["按工单配置选择 AgentExecutor"]
+    Boot["Worker 按配置装配执行器并 initialize"] --> Q["next_step 只读查找匹配的步骤"]
+    DB --> Q
+    Q -->|有候选| Gate{"健康检查通过或已关闭？"}
+    Q -->|空队列| Idle["本轮不领取"]
+    Gate -->|否| Idle
+    Gate -->|是| W{"claim 成功且快照匹配？"}
+    W -->|否| Idle
+    W -->|是| R["首次 EXECUTE 使用已装配的 AgentExecutor"]
     R -->|local| L["本地适配器"]
     R -->|deepseek_harness| D["DeepSeek 适配器"]
     R -->|codex| C["Codex 适配器"]
@@ -97,6 +103,7 @@ sequenceDiagram
     participant J as ExecutionJournal
     participant S as SDK
     W->>A: execute(run, step, prompt)
+    Note over A,S: DeepSeek 启动子进程时注入 DSH_PERMISSION_MODE
     alt external_session_id 为空
         A->>S: start_session()，不提供会话号
     else 已绑定 sdk-90
@@ -105,6 +112,9 @@ sequenceDiagram
     S-->>A: session.id = sdk-90
     A->>J: begin，校验配置和租约，登记 STARTED
     Note over J: 首轮的 external_session_id 仍为空
+    opt DeepSeek 适配器
+        A->>J: check_before_input 再次复核租约
+    end
     A->>S: session.run(prompt)
     alt 得到匹配的完整回答
         S-->>A: RunResult
@@ -119,7 +129,7 @@ sequenceDiagram
     end
 ```
 
-[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。DeepSeek 第一次发送的只读权限命令不触发绑定。
+[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。权限在 SDK 创建或恢复会话时确定。只有业务回答通过校验后才确认绑定。
 
 [执行日志](../src/agent_workflow/workflow/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
 
@@ -163,7 +173,74 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 
 [配置加载器](../src/agent_workflow/config.py) 读取部署设置。[工厂](../src/agent_workflow/bootstrap.py) 在领取前实例化一种适配器。不同执行配置可分别启动一个 Worker。创建事务将配置名保存到工单，重发请求复用原绑定。`next_step` 与 `claim` 使用相同的配置过滤条件。一个实例只会领自己支持的工单。更改默认值不会迁移旧会话。不兼容的配置请使用新名字，旧任务完成前保留其目录和旧配置。
 
-官方 SDK 通过 `start_session` 取得新句柄。调用方先将句柄 ID 暂记到执行日志，再使用固定的 `/permission read-only` 切换权限。恢复时显式传入只读策略。应用先组装任务提示词，拒绝将用户输入直接作为原生命令。结果必须匹配会话、终止原因为 `completed` 且有正文。具体检查见[只读接入测试](../tests/workflow/test_harness.py)和[真实进程联调](../tests/workflow/runtime_lab.py)。
+<a id="health"></a>
+
+### 5.1 执行器的生命周期
+
+[AgentExecutor 协议](../src/agent_workflow/workflow/runner.py) 让 [Worker](../src/agent_workflow/workflow/worker.py) 只关心四个操作。Worker 启动时尚未领到任务，无法确定该用哪张卡的目录。因此要区分**初始化执行器**和**初始化某张卡的 Harness**。
+
+| 操作 | 时机 | 作用 |
+| --- | --- | --- |
+| `initialize()` | Worker 启动，每个执行器一次，可重复调用 | 官方版解析随包运行时，准备并检查根目录。自研版确认使用可持久化的独立会话库。初始化错误会阻止调度 |
+| `health_check()` | 主动检查，或发现候选之后 | 返回 `HealthCheckResult(healthy, message)`。只检查可用性，不创建业务会话 |
+| `execute(run, step, prompt=...)` | 已取得租约，允许执行 | 为这张卡创建或恢复会话，登记尝试并提交业务输入。成功返回 `AgentResult` |
+| `close()` | `main` 的 `finally` | 保证退出时走清理入口。现有适配器已在每次执行结束时关闭子进程或连接，没有额外常驻资源 |
+
+```mermaid
+flowchart TD
+    Init["选 profile → initialize"] --> Mode{"仅检查 --check？"}
+    Mode -->|是| Manual["强制 health_check，输出结果，成功退出 0，失败退出 1"]
+    Mode -->|否| Read["next_step，读完即释放连接"]
+    Read -->|无候选| End["结束本轮"]
+    Read -->|有候选| Auto{"health_check_enabled？"}
+    Auto -->|否| Lock
+    Auto -->|是| Cache{"同一执行器的检查结果仍有效？"}
+    Cache -->|是| OK
+    Cache -->|否| Check["health_check，缓存成功或失败"]
+    Check --> OK{"healthy？"}
+    OK -->|否| End
+    OK -->|是| Lock["重新取时，claim 在写事务中复查"]
+    Lock -->|竞争失败| End
+    Lock -->|领取成功| Exec["核验快照、启动心跳、处理步骤、提交结果"]
+    Exec --> End
+    End --> Close["finally 调用 close"]
+    Manual --> Close
+```
+
+### 5.2 权限从哪里来
+
+下面是 [application.toml](../config/application.toml) 中 `[harness.profiles.ds_v1]` 的部分配置。模型、目录和超时沿用该节其他字段。
+
+```toml
+permission_mode = "read-only"
+health_check_enabled = true
+health_check_interval = 60
+```
+
+1. [配置加载器](../src/agent_workflow/config.py) 将权限解析成 `PermissionMode`，允许 `read-only` 和 `workspace-write`。省略时默认只读。未知模式在启动时被拒绝。`local_v1` 有独立的检查开关和间隔，自研工具的授权不走官方权限预设。
+2. [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 为每张卡选择专属的 `dsh_home` 和 `cwd`。构造 `DeepSeekHarness` 时传入 `env={"DSH_PERMISSION_MODE": mode}`，只影响本次 SDK 子进程。首次直接 `start_session()`。已有会话可能保存着旧预设，因此恢复使用 `resume_session(external_session_id, {"permission_mode": mode})`。
+3. 取得句柄后执行 `begin → check_before_input → session.run(prompt) → complete`。发送前失去执行权就停止。每次业务尝试只提交一次任务输入，取消单独的权限命令。SDK 内部可以多次调用模型和工具。会话号、结束原因 `completed` 和非空正文都通过检查后才确认结果。
+
+只读适合分析任务。需要写文件时，先为任务准备隔离的代码副本，再启用 `workspace-write`。目录默认是空的，授权写入不会自动检出仓库、生成提交或批准 PR。任务保存的是配置名，原地提高该配置权限会影响后续恢复的会话。建议给可写任务分配新配置名，保留旧配置供原任务使用。
+
+对应官方 SDK 版本 `0.3.0rc2` 的[运行时配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/bundle/base/cordis.patch.yml)、[权限预设](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/interaction/permission-presets/README.md)和 [Python 接口](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/python/sdk/src/deepseek_harness/api.py)可用于对照升级时的行为。
+
+### 5.3 领取前能确认什么
+
+从 `agent-workflow/` 目录执行以下任一命令。`--check` 即使关闭自动检查也会主动探测，不读取任务队列，不登记执行尝试。
+
+```sh
+./infra/start.sh worker --profile ds_v1 --check
+./infra/start.sh worker --profile local_v1 --check
+```
+
+- 官方版使用 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）。[探测代码](../src/agent_workflow/workflow/health.py) 带认证请求 [GET /models](https://api-docs.deepseek.com/zh-cn/api/list-models/)，HTTP 超时参数最多 5 秒，禁止跳转。不会发送测试提问。缺密钥、401、403、429、超时、空模型列表或响应格式异常都会失败，诊断不输出密钥和响应正文。
+- 模型网关可能仅列出别名。列表中存在可用编号但没有精确匹配时，返回通过并提示核对模型名。检查只验证列表接口，无法保证推理接口权限、额度或本次工具执行成功。
+- 自研版检查会话库文件，再按自研 SDK 的模型配置探测服务。注入测试模型时跳过外部网络，当前尚未实现的 OpenAI 适配器会返回不可用。
+- `HealthMonitor` 使用单调时钟。同一个 Runner 在 0 秒检查失败，第 10 秒再次遇到候选仍跳过领取，第 60 秒可以再次检查。成功结果也按相同间隔复用。没有后台探测线程。当前命令每次只处理一步，重新启动进程会重新检查。关闭自动探测可用于仅支持推理、不提供模型列表的网关。
+- 检查时尚未取得执行权。检查失败不改 `owner`、`epoch` 或步骤状态，也不消耗尝试次数。其他 Worker 可能在检查期间领取任务，需要 `claim` 重新核验。领取后仍靠心跳、[执行日志](execution-journal.md)和 `finish` 处理执行中断。
+
+可从[权限与会话测试](../tests/workflow/test_harness.py)、[健康检查测试](../tests/workflow/test_health.py)和[官方 SDK 本地回放](../tests/workflow/runtime_lab.py)核对上述行为。
 
 ## 6. 核对一次首次执行与修复
 
