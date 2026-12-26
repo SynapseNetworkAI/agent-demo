@@ -37,6 +37,7 @@ interface DialogProps {
 // native dialog 负责背景不可操作和键盘焦点约束。卸载前先关闭，焦点回到原触发按钮。
 function Modal({ label, close, children, wide, busy }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null)
+  const backdropPointer = useRef<number | null>(null)
   useLayoutEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
@@ -51,8 +52,24 @@ function Modal({ label, close, children, wide, busy }: DialogProps) {
         e.preventDefault()
         if (!busy) close()
       }}
+      // 拖选文字时如果在弹窗外松手，浏览器可能把 click 派发给共同祖先 dialog。
+      // 只接受同一指针在遮罩上按下、松开的点击，避免复制文字时丢掉整份表单。
+      onPointerDown={(e) => {
+        backdropPointer.current =
+          !busy && e.button === 0 && e.target === e.currentTarget ? e.pointerId : null
+      }}
+      onPointerUp={(e) => {
+        if (backdropPointer.current !== e.pointerId || e.target !== e.currentTarget) {
+          backdropPointer.current = null
+        }
+      }}
+      onPointerCancel={() => {
+        backdropPointer.current = null
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) close()
+        const clickedBackdrop = backdropPointer.current !== null && e.target === e.currentTarget
+        backdropPointer.current = null
+        if (clickedBackdrop && !busy) close()
       }}
     >
       <div className="dialog-content">

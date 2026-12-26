@@ -51,6 +51,72 @@ test.beforeEach(async ({ page }) => {
   await expect(page.getByText('本地服务')).toBeVisible()
 })
 
+test('拖选验收条件时在遮罩上松开鼠标，仍能继续填写', async ({ page }) => {
+  const criteria = '复制这一行，再继续填写下一行。'
+  const form = await openForm(page, '拖选文本', criteria)
+  const field = form.getByLabel('验收条件')
+  const box = await field.boundingBox()
+  if (!box) throw new Error('未找到验收条件输入框')
+  // 从文本框内开始拖选，鼠标移出弹窗后松开。浏览器可能把 click 派发给共同祖先 dialog。
+  await page.mouse.move(box.x + 100, box.y + 20)
+  await page.mouse.down()
+  await page.mouse.move(3, box.y + 20, { steps: 12 })
+  await page.mouse.up()
+  await expect(form).toBeVisible()
+  await expect(field).toHaveValue(criteria)
+  // 继续使用刚才拖选的文本，检查选区和剪贴板快捷键也没有被关闭逻辑打断。
+  const selected = await field.evaluate((el: HTMLTextAreaElement) =>
+    el.value.slice(el.selectionStart, el.selectionEnd),
+  )
+  expect(selected.length).toBeGreaterThan(0)
+  await page.keyboard.press('ControlOrMeta+c')
+  const title = form.getByLabel('任务标题')
+  await title.selectText()
+  await title.press('ControlOrMeta+v')
+  await expect(title).toHaveValue(selected)
+  await expect(field).toHaveValue(criteria)
+})
+
+test('从遮罩拖入表单不关闭，单击遮罩或按 Esc 仍可关闭并恢复焦点', async ({ page }) => {
+  const create = page.getByRole('button', { name: '新建任务', exact: true }).first()
+  await create.click()
+  const form = page.getByRole('dialog', { name: '新建任务' })
+  await centered(page, form)
+  const box = await form.getByLabel('任务标题').boundingBox()
+  if (!box) throw new Error('未找到标题输入框')
+  await page.mouse.move(3, box.y + 12)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 20, box.y + 12, { steps: 12 })
+  await page.mouse.up()
+  await expect(form).toBeVisible()
+  await page.mouse.click(3, 3)
+  await expect(form).toHaveCount(0)
+  await expect(create).toBeFocused()
+  await create.click()
+  await form.getByLabel('任务标题').focus()
+  await page.keyboard.press('Escape')
+  await expect(form).toHaveCount(0)
+  await expect(create).toBeFocused()
+})
+
+test('切换标签页后可以把任务标题粘贴到验收条件，原有内容保留', async ({ page, context }) => {
+  const title = '复制并粘贴任务内容'
+  const form = await openForm(page, title, '第一行')
+  await form.getByLabel('任务标题').selectText()
+  await page.keyboard.press('ControlOrMeta+c')
+  const other = await context.newPage()
+  await page.bringToFront()
+  const field = form.getByLabel('验收条件')
+  await field.focus()
+  await field.press('End')
+  await field.press('Enter')
+  await field.press('ControlOrMeta+v')
+  await expect(field).toHaveValue('第一行\n' + title)
+  await expect(form.getByLabel('任务标题')).toHaveValue(title)
+  await expect(form.getByLabel('任务类型')).toHaveValue('优化')
+  await other.close()
+})
+
 test('真实 FastAPI 受理，居中显示任务和事件，刷新后会话与执行步骤不变', async ({ page }) => {
   const title = '优化上下文窗口裁剪策略'
   const criteria = '按剩余预算裁剪，保证同一轮中的工具请求和返回结果配对。'
