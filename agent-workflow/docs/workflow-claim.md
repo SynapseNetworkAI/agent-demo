@@ -4,14 +4,14 @@
 
 **从 [worker.main 的第 3 个断点](workflow-worker.md#debug) 进入 `next_step`。** 默认从 SQLite 队列中选择最早符合条件的步骤。先在前端看板提交任务，确认卡片为 `PENDING`，再启动 Worker。在 `claim` 中跟进首次领取的 `state.transition`，再检查任务版本、步骤代次和事件。双连接竞争请使用 [ClaimTests](../tests/workflow/test_workflow_lease.py)。
 
-本文描述 [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) 要实现和验证的行为。若不确定 `next_step` 在整个调度流程中的位置，先看[任务与步骤的区别](workflow-walkthrough.md#state-and-step)和[查询检查表](workflow-walkthrough.md#next-step)。对照下面四处已有代码，可以直接找到每一步的输入和输出。
+本文描述 [SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 要实现和验证的行为。若不确定 `next_step` 在整个调度流程中的位置，先看[任务与步骤的区别](workflow-walkthrough.md#state-and-step)和[查询检查表](workflow-walkthrough.md#next-step)。对照下面四处已有代码，可以直接找到每一步的输入和输出。
 
 | 先读哪里 | 带着什么问题读 |
 | --- | --- |
-| [SQLiteTaskStore.create、get、_transaction](../src/agent_workflow/workflow/sqlite_tasks.py) | 任务提交后写了哪些行？读和写分别怎样打开事务？ |
-| [WorkflowRun、WorkflowStep、StepKind、StepStatus](../src/agent_workflow/workflow/entities.py) | 整张卡与一次具体工作的状态分别存在哪里？ |
-| [WorkerStore 和 Lease](../src/agent_workflow/workflow/store.py) | 查询返回什么？成功领取后需要把哪些字段交给调用方？ |
-| [建表脚本](../sql/schema.sql) 与 [transition](../src/agent_workflow/workflow/state.py) | 数据库已经约束了什么？哪些业务规则仍要在写事务中检查？ |
+| [SQLiteTaskStore.create、get、_transaction](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) | 任务提交后写了哪些行？读和写分别怎样打开事务？ |
+| [WorkflowRun、WorkflowStep、StepKind、StepStatus](../src/agent_workflow/workflow/domain/entities.py) | 整张卡与一次具体工作的状态分别存在哪里？ |
+| [WorkerStore 和 Lease](../src/agent_workflow/workflow/domain/store.py) | 查询返回什么？成功领取后需要把哪些字段交给调用方？ |
+| [建表脚本](../sql/schema.sql) 与 [transition](../src/agent_workflow/workflow/domain/state.py) | 数据库已经约束了什么？哪些业务规则仍要在写事务中检查？ |
 
 ## 1. 从一张已提交的卡片开始
 
@@ -81,7 +81,7 @@ flowchart TD
 
 - **先过滤再取一条**。队首是本机不支持的 VERIFY 时，后面的 EXECUTE 仍有机会执行。按 `workflow_steps.created_at` 排序，用复合主键打破时间相同的并列。
 - **分清过期与结束**。`lease_until <= now` 代表旧租约失效，原步骤仍是 RUNNING。检查同任务的其他运行步骤时，排除候选自己，但要把其他已过期的 RUNNING 行也算进去。这样不会绕过待恢复的原步骤去启动下一步。
-- **只映射步骤的列**。两张表都有 `status`、`created_at` 和 `updated_at`。可以只选步骤表的字段，按 [get 的转换方式](../src/agent_workflow/workflow/sqlite_tasks.py) 恢复 `StepKind`、`StepStatus`。整张卡的状态才用 `WorkflowState`。
+- **只映射步骤的列**。两张表都有 `status`、`created_at` 和 `updated_at`。可以只选步骤表的字段，按 [get 的转换方式](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 恢复 `StepKind`、`StepStatus`。整张卡的状态才用 `WorkflowState`。
 - **第一次断点**。连续查两次应得到相同的步骤。此时 `owner` 仍为空，`epoch` 仍为 0，任务版本和时间线也不变。不要在这里等待或运行引擎。
 
 ## 3. 用一次短写事务领取
@@ -128,7 +128,7 @@ flowchart TD
 
 **最容易写错的地方是提前返回。** 父类用 SQLite 连接的上下文管理器提交或回滚。还没有任何写入时，可以在发现竞争失败后返回 `None`。如果步骤已经写入而任务更新失败，在事务内部直接 `return None` 会正常退出，可能提交半份结果。应让异常离开事务触发回滚，再在事务外把明确的并发冲突转为 `None`。真实数据库错误继续交给外层处理。参见 [Python sqlite3 连接上下文管理器](https://docs.python.org/zh-cn/3.12/library/sqlite3.html#how-to-use-the-connection-context-manager)。
 
-领取事务内不调用模型、工具或测试程序。等提交成功，再由 [DefaultWorkflowRunner._claim_one](../src/agent_workflow/workflow/worker.py) 调用 `get`，核对新快照与票据。拿不到票据或核对失败，本轮不进入引擎。
+领取事务内不调用模型、工具或测试程序。等提交成功，再由 [DefaultWorkflowRunner._claim_one](../src/agent_workflow/workflow/scheduling/runner.py) 调用 `get`，核对新快照与票据。拿不到票据或核对失败，本轮不进入引擎。
 
 ## 4. 为什么两个 Worker 同时查询也只有一个赢家
 
@@ -217,4 +217,4 @@ sequenceDiagram
 ../.venv/bin/python -m unittest tests.workflow.test_workflow_lease -v
 ```
 
-**领取练习完成的标志**是能解释两件事。两个人为什么都看得见同一张卡，却只有一人能持有未到期的租约？当 A 崩溃、B 接管后，为什么 A 再回来也写不进去？第一问靠领取事务，第二问还需要 `finish` 检查票据。下一步回到 [`_claim_one`](../src/agent_workflow/workflow/worker.py) 的成功分支，重读快照，核对票据并返回 `ClaimedStep`。在 `run_once` 看清 `work` 里的数据，再按[手写顺序](python-agent-plan.md#worker-path)继续。
+**领取练习完成的标志**是能解释两件事。两个人为什么都看得见同一张卡，却只有一人能持有未到期的租约？当 A 崩溃、B 接管后，为什么 A 再回来也写不进去？第一问靠领取事务，第二问还需要 `finish` 检查票据。下一步回到 [`_claim_one`](../src/agent_workflow/workflow/scheduling/runner.py) 的成功分支，重读快照，核对票据并返回 `ClaimedStep`。在 `run_once` 看清 `work` 里的数据，再按[手写顺序](python-agent-plan.md#worker-path)继续。

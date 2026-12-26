@@ -8,11 +8,11 @@ from time import time_ns
 from uuid import UUID, uuid4
 
 from agent_workflow.config import get_settings
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.turn_store import ExecutionJournal
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
 
 
 def now() -> int:

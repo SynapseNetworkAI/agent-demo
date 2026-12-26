@@ -16,14 +16,16 @@ from tempfile import TemporaryDirectory
 from threading import Event, current_thread
 from unittest.mock import Mock, call, create_autospec, patch
 
-from agent_workflow.workflow import worker
+from agent_workflow.workflow.scheduling import heartbeat, runner
 from agent_workflow.workflow.diagnostics import exception_trace
-from agent_workflow.workflow.errors import LeaseRenewalError
-from agent_workflow.workflow.runner import AgentExecutor, ExecutionInterrupted, WorkerOutcome
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.store import StepResult, WorkerStore
-from agent_workflow.workflow.worker import DefaultWorkflowRunner, LeaseHeartbeat, LeasePolicy
+from agent_workflow.workflow.domain.errors import LeaseRenewalError
+from agent_workflow.workflow.domain.errors import ExecutionInterrupted
+from agent_workflow.workflow.execution.contracts import AgentExecutor, WorkerOutcome
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.domain.store import StepResult, WorkerStore
+from agent_workflow.workflow.scheduling.heartbeat import LeaseHeartbeat, LeasePolicy
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.process_lab import claimed
 from tests.workflow.test_workflow_lease import submit_task
@@ -34,7 +36,7 @@ TIMEOUT = 5
 
 
 class TickSignal(Event):
-    """替代 worker 模块创建的停止信号。每个预设时刻代表一次等待超时。
+    """替代心跳模块创建的停止信号。每个预设时刻代表一次等待超时。
 
     例如给出 11_125 和 21_125，前两次 wait 立即返回 False，第三次真正等 stop。
     这样可以检查秒和毫秒的换算，同时保留真实的线程切换和 set 唤醒行为。
@@ -72,9 +74,9 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.policy = LeasePolicy(ttl_ms=30_000, renew_interval_ms=10_000)
 
     def make_heartbeat(self, *ticks):
-        # 只替换 worker.py 已导入的 Event，绝不修改 threading.Thread 自己的同步机制。
+        # 只替换 heartbeat.py 已导入的 Event，绝不修改 threading.Thread 自己的同步机制。
         self.signal = TickSignal(*ticks)
-        self.enterContext(patch.object(worker, "Event", return_value=self.signal))
+        self.enterContext(patch.object(heartbeat, "Event", return_value=self.signal))
         # 自测断言失败时也唤醒等待线程，避免残留线程影响下一项练习。
         self.addCleanup(self.release_thread)
         return LeaseHeartbeat(store=self.store, ticket=self.ticket, policy=self.policy,
@@ -283,7 +285,7 @@ class RunnerHeartbeatTests(unittest.TestCase):
         self.result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="没有候选提交")
         self.process = self.enterContext(patch.object(DefaultWorkflowRunner, "_process",
                                                        return_value=self.result))
-        self.factory = self.enterContext(patch.object(worker, "LeaseHeartbeat", autospec=True))
+        self.factory = self.enterContext(patch.object(runner, "LeaseHeartbeat", autospec=True))
         self.heartbeat = self.factory.return_value
         self.heartbeat.stop.return_value = self.latest
 

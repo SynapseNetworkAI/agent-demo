@@ -16,8 +16,8 @@ from ..adapters.deepseek_archive import verify_paused
 from ..adapters.messages import read_messages
 from ..config import get_settings
 from ..workflow.diagnostics import exception_trace
-from ..workflow.sqlite_tasks import SQLiteTaskStore
-from ..workflow.state import WorkflowState
+from ..workflow.persistence.sqlite_tasks import SQLiteTaskStore
+from ..workflow.domain.state import WorkflowState
 from .board import LocalTaskBoard
 from .service import TaskBoard
 from .schemas import (

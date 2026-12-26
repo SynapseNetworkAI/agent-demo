@@ -53,7 +53,7 @@ FastAPI 成功受理后，工单进入 `PENDING`。首步为 `execute-1`，用�
 | [Dialogs.tsx](../src/Dialogs.tsx) | 居中弹窗展示实时快照，事件和轮次消息按需加载 |
 | [api/main.py](../../agent-workflow/src/agent_workflow/api/main.py) | 依赖注入，限制本地用户，区分请求格式、冲突和数据库异常 |
 | [api/board.py](../../agent-workflow/src/agent_workflow/api/board.py) | `LocalTaskBoard` 实现 [TaskBoard 协议](../../agent-workflow/src/agent_workflow/api/service.py)，构造对外可见的数据 |
-| [workflow/sqlite_tasks.py](../../agent-workflow/src/agent_workflow/workflow/sqlite_tasks.py) | 保证创建事务原子性和请求去重，读取步骤、当前候选与事件 |
+| [workflow/persistence/sqlite_tasks.py](../../agent-workflow/src/agent_workflow/workflow/persistence/sqlite_tasks.py) | 保证创建事务原子性和请求去重，读取步骤、当前候选与事件 |
 
 ```mermaid
 classDiagram

@@ -2,8 +2,8 @@
 
 from dataclasses import replace
 
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
-from agent_workflow.workflow.recovery import RecoveryAction, RecoveryManager
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
+from agent_workflow.workflow.domain.recovery import RecoveryAction, RecoveryManager
 from tests.workflow.test_execution_journal import JournalFixture
 
 

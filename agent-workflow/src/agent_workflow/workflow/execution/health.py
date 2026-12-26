@@ -9,8 +9,8 @@ from time import monotonic
 
 import httpx
 
-from .diagnostics import exception_trace
-from .runner import AgentExecutor, HealthCheckResult
+from ..diagnostics import exception_trace
+from .contracts import AgentExecutor, HealthCheckResult
 
 logger = logging.getLogger(__name__)
 

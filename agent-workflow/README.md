@@ -6,7 +6,7 @@ FastAPI 接收任务、查询状态与消息、受理手动重试。Worker 从 S
 
 ## 本地运行
 
-下面的命令在 `agent-workflow/` 下执行。两个 Python 包共用仓库根目录的 `.venv`。第一次先同步依赖，再离线建库。已有旧库先看[迁移说明](#database)。
+下面的命令在 `agent-workflow/` 下执行。两个 Python 包共用仓库根目录的 `.venv`。第一次先同步依赖，再离线建库。数据位置见[统一数据目录](#data-root)。
 
 ```sh
 uv sync --locked --all-packages --all-extras --python 3.12
@@ -19,18 +19,50 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 ### 先核对配置
 
-在 [config/application.toml](config/application.toml) 的现有配置段中修改。配置文件放在 `config/` 时，相对路径从该目录的上一级解析。放在其他目录时，从文件所在目录解析。换机时请先修改工作根目录，当前仓库使用开发机上的绝对路径。
+在 [config/application.toml](config/application.toml) 的现有配置段中修改。配置文件放在 `config/` 时，相对路径从该目录的上一级解析。放在其他目录时，从文件所在目录解析。`~` 展开为运行服务的用户主目录。如果 API 和 Worker 使用不同账号，应显式配置同一绝对路径。
 
 | 配置 | 用途 |
 | --- | --- |
-| `workflow.database` | API 与 Worker 共用 `data/workflow.sqlite3`。`--database` 只覆盖本次 Worker 的路径 |
-| `workflow.workspace_root` | 工作根目录。可改为 `"data/workspaces"`，子目录 `repositories/` 缓存 Git 裸仓库，`runs/` 放临时副本，`evidence/` 保存验收证据 |
+| `workflow.data_root` | API 与 Worker 共用的数据根目录，默认 `~/.agent_workflow/data`。`--database` 只覆盖本次命令的 SQLite 文件 |
 | `workflow.repositories` | 只登记受信任、允许自动交付的完整 GitHub 地址。表单支持 HTTPS、SSH URL 和 `git@github.com:组织/仓库.git`，不接收本机路径 |
 | `harness.default_profile` | 新任务默认绑定 `ds_v1`。改默认值只影响后续提交，旧任务仍要用原配置名领取 |
-| `harness.profiles.ds_v1` | 官方 DeepSeek Harness。当前模型 `deepseek-flash`，权限 `workspace-write`，运行记录位于 `data/dsh/<session_id>/`。省略权限配置时使用只读模式 |
+| `harness.profiles.ds_v1` | 官方 DeepSeek Harness。当前模型 `deepseek-flash`，权限 `workspace-write`。省略权限配置时使用只读模式 |
 | `harness.profiles.local_v1` | 自研 SDK，使用独立的 [Harness 配置](../agent-harness/config/application.toml)。需先初始化会话库并开启 SQLite 自动保存，当前适合对话、工具和会话调试 |
 
 可用 `AGENT_WORKFLOW_CONFIG` 指定外部 TOML，`AGENT_WORKFLOW_PYTHON` 指定解释器绝对路径。更改配置后重启 API 和 Worker。若只运行 `ds_v1`，无需初始化自研 SDK 的会话库，也无需单独启动 DeepSeek 源码工程。
+
+<a id="data-root"></a>
+
+### 统一数据目录
+
+在 [application.toml](config/application.toml) 中设置 `workflow.data_root`。API 和 Worker 共用这个目录，配置变更后重启两个进程。
+
+```toml
+[workflow]
+data_root = "~/.agent_workflow/data"
+```
+
+```text
+~/.agent_workflow/data/
+├── workflow.sqlite3                 任务、步骤、执行凭据、验收结果和事件
+├── workspace/
+│   ├── repositories/                Git 裸仓库与任务引用
+│   ├── runs/                        每次领取独立的临时工作树
+│   └── evidence/                    验收报告与测试证据
+└── dsh/<session_id>/                DeepSeek 运行数据和历史会话
+```
+
+[配置加载器](src/agent_workflow/config.py) 只解析路径。读取配置不会建库或搬文件。新环境用 `infra/init_db.py` 离线初始化。`--database` 适合检查独立练习库，仍然共用原来的工作区和归档。要隔离整套环境，用 `AGENT_WORKFLOW_CONFIG` 指向另一份配置并设置独立的 `data_root`。自研 `agent-harness` 的会话库仍由它自己管理。
+
+### 日常脚本
+
+| 文件 | 用途 |
+| --- | --- |
+| [env.sh](infra/env.sh) | 为启动和测试脚本定位 Python 解释器及源码目录 |
+| [init_db.py](infra/init_db.py) | 离线创建当前版本的表和索引，刷新字段说明并检查完整性 |
+| [start.sh](infra/start.sh) | 启动 API 或 Worker，向对应程序传递命令行参数 |
+| [test.sh](infra/test.sh) | 运行默认回归，传 `--all` 时同时运行全部练习 |
+| [verify.Dockerfile](infra/verify.Dockerfile) | 构建独立验收环境 |
 
 <a id="verification"></a>
 
@@ -63,6 +95,36 @@ gh auth status --hostname github.com
 ./infra/start.sh worker --profile ds_v1 --watch
 ```
 
+## 按功能查找工作流代码
+
+[worker.py](src/agent_workflow/workflow/worker.py) 是命令行和 PyCharm 的入口，负责解析参数、数据库预检、装配依赖和关闭执行器。直接运行文件或在 PyCharm 中用脚本模式启动时，参数留空会持续轮询。`python -m agent_workflow.workflow.worker` 与 `./infra/start.sh worker` 默认只执行一步，追加 `--watch` 才持续轮询。显式传入 `--check-db` 只检查数据库。
+
+| 想看什么 | 代码入口 |
+| --- | --- |
+| 哪些状态允许迁移，什么情况可以重试 | `domain/` 下的 [实体](src/agent_workflow/workflow/domain/entities.py)、[状态机](src/agent_workflow/workflow/domain/state.py)、[恢复决策](src/agent_workflow/workflow/domain/recovery.py)、[验收规则](src/agent_workflow/workflow/domain/verification.py) 和 [仓储协议](src/agent_workflow/workflow/domain/store.py) |
+| Worker 何时领取、续租、提交 | `scheduling/` 下的 [轮询](src/agent_workflow/workflow/scheduling/polling.py)、[单步调度](src/agent_workflow/workflow/scheduling/runner.py) 和 [心跳](src/agent_workflow/workflow/scheduling/heartbeat.py) |
+| 如何对接 Agent 和检查服务 | `execution/` 下的 [协议和结果](src/agent_workflow/workflow/execution/contracts.py)、[执行器](src/agent_workflow/workflow/execution/executor.py) 和 [健康检查](src/agent_workflow/workflow/execution/health.py)。DeepSeek、Git、测试环境和 GitHub 的具体调用在 [adapters](src/agent_workflow/adapters/) |
+| 数据在哪个事务里变化 | `persistence/` 下的 [任务读写](src/agent_workflow/workflow/persistence/sqlite_tasks.py)、[领取与续租](src/agent_workflow/workflow/persistence/sqlite_worker.py)、[执行日志](src/agent_workflow/workflow/persistence/turn_store.py) 和 [阶段提交](src/agent_workflow/workflow/persistence/completion.py) |
+
+```mermaid
+flowchart TD
+    API["FastAPI 提交任务"] --> DB[("workflow.sqlite3")]
+    CLI["worker.main 装配依赖"] -->|单次| RUN["scheduling.runner.run_once"]
+    CLI -->|--watch| POLL["scheduling.polling"]
+    POLL --> RUN
+    RUN -->|查找、领取、提交| STORE["persistence.sqlite_worker"]
+    RUN -->|执行期间续租| HB["scheduling.heartbeat"]
+    HB --> STORE
+    RUN -->|判断是否能重试| REC["domain.recovery"]
+    RUN -->|执行、验收、交付| EXEC["execution.contracts + adapters"]
+    EXEC -->|记录 Agent 调用| JOURNAL["persistence.turn_store"]
+    STORE -->|核对状态变化| STATE["domain.state.transition"]
+    STORE --> DB
+    JOURNAL --> DB
+```
+
+调试单个任务时，从 `worker.main` 步入 `DefaultWorkflowRunner.run_once`，再跟到 `_claim_one → _process → finish`。持续轮询只在外面多一层 `PollingWorker.run_forever`。状态机仍可从 `agent_workflow.workflow` 直接导入。
+
 ## 按一次任务追踪执行
 
 假设开发后第一次验收未通过，修复后通过。下表中的每一行都需要 Worker 单独领取。成功路径若首次验收就通过，会跳过第 4、5 行。
@@ -80,11 +142,11 @@ gh auth status --hostname github.com
 - **验收**　验收程序在独立副本中查找 Python 测试。必须有实际运行的新增测试且全部通过。`FAIL` 表示有失败项，默认还可修复一次。`INCONCLUSIVE` 表示证据不足，按限次重验处理。没有有效的通过报告不能交付。
 - **核对**　PR 写入后若响应丢失，工单进入 `UNKNOWN`，Worker 自动领取 `RECONCILE` 核对原操作。不会因为网络超时重复创建 PR。审批和前端主动核对接口仍返回 501，自动交付链路不依赖这两个接口。
 
-[状态转换](src/agent_workflow/workflow/state.py) · [步骤分派](src/agent_workflow/workflow/worker.py) · [Git 工作区](src/agent_workflow/adapters/workspace.py) · [验收与交付事务](src/agent_workflow/workflow/completion.py) · [GitHub 网关](src/agent_workflow/adapters/github.py)
+[状态转换](src/agent_workflow/workflow/domain/state.py) · [步骤分派](src/agent_workflow/workflow/scheduling/runner.py) · [Git 工作区](src/agent_workflow/adapters/workspace.py) · [验收与交付事务](src/agent_workflow/workflow/persistence/completion.py) · [GitHub 网关](src/agent_workflow/adapters/github.py)
 
 ## 失败、重试与接管
 
-[Worker](src/agent_workflow/workflow/worker.py) 先通过 `next_step()` 找候选。执行类步骤在领取前检查模型服务，`claim()` 在写事务中重新检查资格，领取后由心跳续租。最终提交会再次核对持有人、代次和租约。`run_once()` 返回 [WorkerOutcome](src/agent_workflow/workflow/runner.py)，其中 `COMPLETED` 表示这一步已提交，整张工单是否完成要看 `workflow_runs.status`。
+[Worker](src/agent_workflow/workflow/scheduling/runner.py) 先通过 `next_step()` 找候选。执行类步骤在领取前检查模型服务，`claim()` 在写事务中重新检查资格，领取后由心跳续租。最终提交会再次核对持有人、代次和租约。`run_once()` 返回 [WorkerOutcome](src/agent_workflow/workflow/execution/contracts.py)，其中 `COMPLETED` 表示这一步已提交，整张工单是否完成要看 `workflow_runs.status`。
 
 | 问题 | 应怎样处理 |
 | --- | --- |
@@ -108,31 +170,21 @@ gh auth status --hostname github.com
 | `workflow_agent_turns.sdk_session_id` | 本次实际调用使用的 SDK 会话。查询历史以它为准 |
 | `turn_id` 和 `external_turn` | 自研 SDK 直接按轮次 ID 查询。DeepSeek 使用工作流追踪号定位记录，再按外部会话内的数字轮次读取归档 |
 
-[消息接口](docs/fastapi-workflow.md#turn-messages)只读已确认的执行轮次。工具请求和返回通过 `call_id` 配对，隐藏工具参数、原始结果和推理块，正文做脱敏和长度限制。API 需要能读取对应的会话库或 Worker 的 `home_root`，DeepSeek 归档还需要 `zstd`。没有可展示的原文时返回 `200 []`，轮次不可访问时返回 `404`，归档损坏或存储不可读时返回 `503`。工作流库只保留调用凭据，单靠它无法还原对话。
+[消息接口](docs/fastapi-workflow.md#turn-messages)只读已确认的执行轮次。工具请求和返回通过 `call_id` 配对，隐藏工具参数、原始结果和推理块，正文做脱敏和长度限制。API 需要能读取对应的会话库或 Worker 的 `<data_root>/dsh/`，DeepSeek 归档还需要 `zstd`。没有可展示的原文时返回 `200 []`，轮次不可访问时返回 `404`，归档损坏或存储不可读时返回 `503`。工作流库只保留调用凭据，单靠它无法还原对话。
 
 <a id="database"></a>
 
-## 时间格式与旧库迁移
+## 数据库时间格式
 
 [工作流库](sql/schema.sql)的 8 张表保存任务和执行凭据。时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
 
 租约到期需要精确到毫秒。例如 `lease_until = '2026-12-25 11:09:10'`、`lease_fraction = '203'` 表示在该秒的第 203 毫秒到期。Worker 比较这两列，避免提前接管。`epoch` 是领取代次，首次领取为 1，接管后递增。
 
-旧库升级前先停止使用该库的 API 和 Worker，在 `agent-workflow/` 下按库版本选择命令。运行时不会自动改表。
-
-```sh
-# 已是文本时间，旧执行日志每步一条或步骤缺少 purpose 时，脚本会备份并迁移
-../.venv/bin/python infra/init_db.py
-
-# 更早的整数时间库，用这一条同时迁移时间和执行日志
-../.venv/bin/python infra/migrate_timestamps.py
-```
-
-[离线迁移脚本](infra/migrate_timestamps.py) 默认读取配置中的库，也可用 `--database data/worker-practice.sqlite3` 指定练习库。脚本在数据库同目录的 `backups/` 中保存完整原库，再用一个事务转换数据，核对行内容、外键和完整性。失败会回滚，重复运行会跳过已迁移的库。
+建库脚本可以对当前版本的库重复执行，保留已有业务数据。它不会转换时间字段或重建已有业务表。运行时只使用已建好的数据库。
 
 ## 查看字段说明
 
-在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。完成升级后可重复运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图。
+在 DBeaver 刷新 `workflow.sqlite3` 连接，打开「视图 → column_descriptions → 数据」，或运行下方查询。[建表 SQL](sql/schema.sql) 在字段旁标注中文名称，上方注释解释用途。可重复运行 `../.venv/bin/python infra/init_db.py` 刷新说明视图。
 
 ```sql
 SELECT column_name, description
@@ -164,8 +216,8 @@ uv sync --locked --package agent-workflow --extra local --no-dev
 独立安装后可通过 `AGENT_WORKFLOW_CONFIG` 指向部署目录的 `config/application.toml`。配置内相对路径以 `config` 的上级目录为基准。测试套件同时覆盖两种后端，运行全套测试需完整环境。
 ## English
 
-Run the setup commands above from `agent-workflow/`. The API and Worker share the workflow SQLite file. Initialize it offline and keep the local Harness session database separate. Configure the workspace root and trusted GitHub URLs before running any tasks. The API only queues work.
+Run the setup commands above from `agent-workflow/`. The API and Worker share the workflow SQLite file. Initialize it offline and keep the local Harness session database separate. Set `workflow.data_root` once for `workflow.sqlite3`, `workspace/` and `dsh/`. The default is `~/.agent_workflow/data`. Register trusted GitHub URLs before running any tasks. The API only queues work.
 
-The default `ds_v1` Worker claims a single step per invocation. Use `./infra/start.sh worker --profile ds_v1 --watch` to poll continuously. Development, test writing and repair use separate SDK sessions. Verification runs Python tests against the exact candidate commit. Once GitHub confirms the draft PR and head SHA, the task reaches `READY`. Merging remains manual.
+Running `worker.py` directly without arguments starts polling. The module and shell entry points process one step by default. Use `./infra/start.sh worker --profile ds_v1 --watch` to poll continuously. Development, test writing and repair use separate SDK sessions. Verification runs Python tests against the exact candidate commit. Once GitHub confirms the draft PR and head SHA, the task reaches `READY`. Merging remains manual.
 
 The board can requeue eligible failed steps and read sanitized turn messages. The API needs access to the original SDK storage and `zstd` for DeepSeek archives. The [delivery guide](docs/automated-development.md) and [API guide](docs/fastapi-workflow.md) cover setup, recovery and troubleshooting in Chinese.

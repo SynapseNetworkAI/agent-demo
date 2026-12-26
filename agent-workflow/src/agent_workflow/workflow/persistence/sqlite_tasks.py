@@ -9,17 +9,33 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from ..database import open_database
-from ..db_time import TIME_COLUMNS, db_time, unix_ms
-from .entities import (
-    AgentAttempt, AttemptErrorCode, AttemptStatus, Approval, Candidate, CheckResult, Decision, DeliveryOperation, DeliveryStatus,
-    OutboxEvent, StepKind, StepPurpose, StepStatus, TaskSpec, VerificationReport, Verdict, WorkflowRun,
-    TurnReference, WorkflowStep,
+from ...database import open_database
+from ...db_time import TIME_COLUMNS, db_time, unix_ms
+from ..domain.entities import (
+    AgentAttempt,
+    Approval,
+    AttemptErrorCode,
+    AttemptStatus,
+    Candidate,
+    CheckResult,
+    Decision,
+    DeliveryOperation,
+    DeliveryStatus,
+    OutboxEvent,
+    StepKind,
+    StepPurpose,
+    StepStatus,
+    TaskSpec,
+    TurnReference,
+    Verdict,
+    VerificationReport,
+    WorkflowRun,
+    WorkflowStep,
 )
-from .errors import WorkflowDataError
-from .recovery import RetryEvidence, manual_retry_allowed
-from .state import WorkflowEvent, WorkflowState, transition
-from .store import RunSnapshot
+from ..domain.errors import WorkflowDataError
+from ..domain.recovery import RetryEvidence, manual_retry_allowed
+from ..domain.state import WorkflowEvent, WorkflowState, transition
+from ..domain.store import RunSnapshot
 
 
 class SubmissionConflict(Exception):

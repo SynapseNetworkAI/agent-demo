@@ -135,11 +135,11 @@ class RuntimeTests(unittest.TestCase):
         db = root / "test.sqlite3"
         prepare_database(db)
         profile = replace(settings.profile("ds_v1"), model="deepseek-flash", home_root=root / "home",
-                          workspace_root=root / "work", request_timeout_seconds=15,
+                          workspace_root=root / "workspace", request_timeout_seconds=15,
                           permission_mode=PermissionMode.READ_ONLY, health_check_enabled=True)
         if edit_files:
             profile = replace(profile, permission_mode=PermissionMode.WORKSPACE_WRITE)
-        settings = replace(settings, database=db, workspace_root=profile.workspace_root,
+        settings = replace(settings, database=db, data_root=root,
                            default_profile=profile.name, profiles={profile.name: profile})
         self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=settings))
         self.enterContext(patch("agent_workflow.workflow.worker.get_settings", return_value=settings))

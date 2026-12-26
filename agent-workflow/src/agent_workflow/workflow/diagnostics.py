@@ -4,7 +4,7 @@ import re
 import sqlite3
 import traceback
 
-from .errors import ExecutorUnavailableError, WorkflowError
+from .domain.errors import ExecutorUnavailableError, WorkflowError
 
 
 def _description(error: BaseException) -> str:

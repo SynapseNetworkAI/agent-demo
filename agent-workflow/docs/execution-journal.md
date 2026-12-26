@@ -9,7 +9,7 @@
 | 进度 | 可以观察到的行为 |
 | --- | --- |
 | 已可运行 | `begin` 支持首次和[重试登记](#retry-begin)。仓储测试已覆盖 `record_failure`、退避、[到期重领](#retry-queue)、再次登记和次数耗尽 |
-| 已接通 | [run_once](../src/agent_workflow/workflow/worker.py) 停止心跳后，用最新票据提交失败、[采纳旧成功](#adoption)或提交普通结果 |
+| 已接通 | [run_once](../src/agent_workflow/workflow/scheduling/runner.py) 停止心跳后，用最新票据提交失败、[采纳旧成功](#adoption)或提交普通结果 |
 | 默认保护 | 两个 SDK 适配器在发送后超时、断连或缺少可信回执时记录 `UNKNOWN`。命令行暂未装配真实 Git 读取器，无法核实旧产物时暂停 |
 
 <a id="manual-retry"></a>
@@ -61,9 +61,9 @@ flowchart TD
 
 ### Git 拉取失败时，为什么只改工单状态不够
 
-以 AG-2 的 `execute-1` 为例。Worker 在 [工作区准备](../src/agent_workflow/workflow/worker.py)阶段失败，此时还没有进入 `ExecutionJournal.begin()`。如果只改工单状态，`next_step()` 仍会跳过标为 `FAILED` 的步骤。
+以 AG-2 的 `execute-1` 为例。Worker 在 [工作区准备](../src/agent_workflow/workflow/scheduling/runner.py)阶段失败，此时还没有进入 `ExecutionJournal.begin()`。如果只改工单状态，`next_step()` 仍会跳过标为 `FAILED` 的步骤。
 
-1. **确认能重做**。详情查询和重试事务都使用 [manual_retry_allowed](../src/agent_workflow/workflow/recovery.py)。检查末步确实受阻、租约已释放、没有其他活动步骤或本步产物。当前代没有登记调用时，用 `RecoveryManager.decide()` 核对这一步的历史，只接受首次执行或已获准的重试。判断依据是执行记录，错误文案只供排查。
+1. **确认能重做**。详情查询和重试事务都使用 [manual_retry_allowed](../src/agent_workflow/workflow/domain/recovery.py)。检查末步确实受阻、租约已释放、没有其他活动步骤或本步产物。当前代没有登记调用时，用 `RecoveryManager.decide()` 核对这一步的历史，只接受首次执行或已获准的重试。判断依据是执行记录，错误文案只供排查。
 2. **原步骤重新排队**。`POST /api/tasks/2/retry` 带上 `request_id` 和页面看到的 `expected_version`。同一事务把工单从 `BLOCKED` 改为 `EXECUTING`，原步骤从 `FAILED` 改为 `PENDING`，清除当前错误与退避时间，保留时间线中的原错误。相同请求重发复用回执，另一请求使用旧版本会得到 409。
 3. **复用 Worker**。页面显示「待执行」。下一次 `claim()` 把 `epoch` 从 1 增至 2。工作区准备成功后，`begin()` 才登记 `attempt_no=1`。若此前已有获准重试的调用，沿用它的记录和剩余预算。人工重排不增加验收修复次数，也不会制造一条 SDK 失败记录。
 
@@ -89,7 +89,7 @@ flowchart TD
 | B 重新领取 | 5 | EXECUTING / RUNNING | 2 | 仍是 1 |
 | B 登记后准备发送 | 5 | EXECUTING / RUNNING | 2 | 2 |
 
-[重试事务](../src/agent_workflow/workflow/sqlite_tasks.py) 在 `BEGIN IMMEDIATE` 内检查原提交人、请求编号、版本和[统一重试规则](../src/agent_workflow/workflow/recovery.py)。仅当本次领取登记了调用，才把已核实的失败标为可重做，解除该步骤未决记录的唯一约束。两种路径都会清空步骤当前错误和退避时间，写入事件。任一写入失败整批回滚。原任务、配置名、会话、步骤、失败原因、验收修复预算均保留。后续由 `RecoveryManager.decide` 和 `begin` 重新检查，只有 `begin` 才创建新尝试。
+[重试事务](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 在 `BEGIN IMMEDIATE` 内检查原提交人、请求编号、版本和[统一重试规则](../src/agent_workflow/workflow/domain/recovery.py)。仅当本次领取登记了调用，才把已核实的失败标为可重做，解除该步骤未决记录的唯一约束。两种路径都会清空步骤当前错误和退避时间，写入事件。任一写入失败整批回滚。原任务、配置名、会话、步骤、失败原因、验收修复预算均保留。后续由 `RecoveryManager.decide` 和 `begin` 重新检查，只有 `begin` 才创建新尝试。
 
 在 `agent-workflow/` 运行以下命令。第一条只查模型列表。第二条使用临时库测试并发和回滚。第三条会按正常队列领取一步，可能调用付费模型。
 
@@ -155,7 +155,7 @@ D 没有运行 Agent。第 2 次尝试的发起者仍是 C。D 提交成功后�
 
 ## 手写第一步 · ExecutionJournal.latest()
 
-**先解决“上次登记的那一行是什么”。** `latest(run_id, step_id)` 的返回类型是 `AgentAttempt | None`。只读 [workflow_agent_turns](../sql/schema.sql)，保留原始执行事实。决定重试、创建 SDK 会话和修改任务状态都在后面。现在只需打开 [turn_store.py](../src/agent_workflow/workflow/turn_store.py) 和 [LatestTests](../tests/workflow/journal_lab.py)。
+**先解决“上次登记的那一行是什么”。** `latest(run_id, step_id)` 的返回类型是 `AgentAttempt | None`。只读 [workflow_agent_turns](../sql/schema.sql)，保留原始执行事实。决定重试、创建 SDK 会话和修改任务状态都在后面。现在只需打开 [turn_store.py](../src/agent_workflow/workflow/persistence/turn_store.py) 和 [LatestTests](../tests/workflow/journal_lab.py)。
 
 ### 先用数据推一次
 
@@ -184,11 +184,11 @@ flowchart TD
 
 ### 写方法时分五步
 
-1. **取得只读连接。** `ExecutionJournal` 继承 [SQLiteTaskStore](../src/agent_workflow/workflow/sqlite_tasks.py)。先读父类的 `_transaction`。默认 `write=False`，上下文管理器负责连接、事务及退出清理，且已经设置 `sqlite3.Row`。方法里无需重复打开数据库、建表或主动提交。
+1. **取得只读连接。** `ExecutionJournal` 继承 [SQLiteTaskStore](../src/agent_workflow/workflow/persistence/sqlite_tasks.py)。先读父类的 `_transaction`。默认 `write=False`，上下文管理器负责连接、事务及退出清理，且已经设置 `sqlite3.Row`。方法里无需重复打开数据库、建表或主动提交。
 2. **确定查询范围。** 两个占位符分别绑定 `run_id` 和 `step_id`，把参数作为独立值传给 `execute`。查询需要组成对象的完整一行。无需关联 `workflow_runs` 或 `workflow_steps`，也不要用当前配置、当前租约代次、非空 `turn_id` 或某一种状态过滤旧日志。
 3. **让 SQLite 选出最新行。** 按 `attempt_no` 降序，只保留一行，再用游标的 `fetchone()` 取回。表中 `(run_id, step_id, attempt_no)` 唯一，固定前两列后，序号足以确定顺序。仅取最大序号无法得到其余凭据。时间可能相同，`epoch` 记录的是领取次数。
 4. **分别处理空行和空字段。** 未命中时 `fetchone()` 返回 `None`，提前结束。命中时，`turn_id`、`completed_at`、`error_code` 都可能为空，仍需返回完整对象。数据库打不开、查询出错或类型转换失败应保留异常，不能把“读不到”解释成“没有执行过”。
-5. **按列名构造对象。** 参考 [sqlite_tasks.py 的 _step](../src/agent_workflow/workflow/sqlite_tasks.py) 先整理字段字典，再构造 [AgentAttempt](../src/agent_workflow/workflow/entities.py)。`kw_only=True` 要求按字段名传参，`frozen=True` 要求在构造前完成转换。表列顺序与数据类声明顺序不同。类型注解本身不会把数据库字符串转换成枚举。
+5. **按列名构造对象。** 参考 [sqlite_tasks.py 的 _step](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 先整理字段字典，再构造 [AgentAttempt](../src/agent_workflow/workflow/domain/entities.py)。`kw_only=True` 要求按字段名传参，`frozen=True` 要求在构造前完成转换。表列顺序与数据类声明顺序不同。类型注解本身不会把数据库字符串转换成枚举。
 
 ### 哪些字段需要转换
 
@@ -336,7 +336,7 @@ turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 
 ## Worker 怎样串起来
 
-下图对应当前执行路径。先读 [DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/worker.py)，再对照每个事务的位置。所有 SDK、Git 和文件检查都在写事务之外。
+下图对应当前执行路径。先读 [DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/scheduling/runner.py)，再对照每个事务的位置。所有 SDK、Git 和文件检查都在写事务之外。
 
 ```mermaid
 flowchart TD
@@ -394,7 +394,7 @@ flowchart TD
 
 ### 适配器负责区分事实
 
-在 [自研适配器](../src/agent_workflow/workflow/executor.py) 和 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 的 `begin`、`session.run(prompt)`、`complete` 前后设断点。两条路径都可观察 `check_before_input` 拦截失租的情况。
+在 [自研适配器](../src/agent_workflow/workflow/execution/executor.py) 和 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 的 `begin`、`session.run(prompt)`、`complete` 前后设断点。两条路径都可观察 `check_before_input` 拦截失租的情况。
 
 | 故障位置 | 建议状态和原因 | 允许自动重发 |
 | --- | --- | --- |
@@ -406,7 +406,7 @@ flowchart TD
 | SDK 成功后读取 Git 抛错 | 租约有效时仍记录 COMPLETED，引用留空，保留异常 | 否 |
 | 进程直接退出，来不及捕获异常 | 保持 STARTED，交给新持有人核对 | 否 |
 
-[AttemptInterrupted](../src/agent_workflow/workflow/runner.py) 携带 `invocation_id` 和 `AttemptFailure`。异常和日志共用 `AttemptFailure.validate()`，当前只有 `FAILED` 且分类为 `BEFORE_INPUT` 或 `SDK_REJECTED` 才允许标记 `retryable=True`。适配器仍须确认故障是暂时的、能够安全重做，并提供不超过 500 字的脱敏短句。校验长度不能替代脱敏。`ExecutionConflict`、失租、登记前异常及已确认成功后的错误单独处理。
+[AttemptInterrupted](../src/agent_workflow/workflow/execution/contracts.py) 携带 `invocation_id` 和 `AttemptFailure`。异常和日志共用 `AttemptFailure.validate()`，当前只有 `FAILED` 且分类为 `BEFORE_INPUT` 或 `SDK_REJECTED` 才允许标记 `retryable=True`。适配器仍须确认故障是暂时的、能够安全重做，并提供不超过 500 字的脱敏短句。校验长度不能替代脱敏。`ExecutionConflict`、失租、登记前异常及已确认成功后的错误单独处理。
 
 **Worker 只提交一次失败。** `run_once` 捕获 `ExecutionInterrupted` 后先记录一次[本地异常堆栈](workflow-worker.md#traceback)，再区分带调用编号的 `AttemptInterrupted` 和普通中断。堆栈不写进步骤、尝试表或时间线。在 `finally` 中停止心跳，拿到最新票据后，带调用编号的失败只走 `record_failure_outcome`。原有 `record_failure` 是同一事务的布尔入口。直接返回事务内计算的枚举，避免提交后重新查询时读到另一个 Worker 的更新。
 
@@ -423,7 +423,7 @@ flowchart TD
 
 ### 一笔短事务内同时落四处
 
-可以从 [FailureTests](../tests/workflow/journal_lab.py) 直接进入 [record_failure](../src/agent_workflow/workflow/turn_store.py)。假设同一个 `execute-1` 的 `max_attempts=3`，工单的 `retries_left=0`。第一次调用在输入发出前遇到暂时故障，且确认可以安全重做。提交后可观察到四处变化。
+可以从 [FailureTests](../tests/workflow/journal_lab.py) 直接进入 [record_failure](../src/agent_workflow/workflow/persistence/turn_store.py)。假设同一个 `execute-1` 的 `max_attempts=3`，工单的 `retries_left=0`。第一次调用在输入发出前遇到暂时故障，且确认可以安全重做。提交后可观察到四处变化。
 
 | 表 | 本次提交的结果 |
 | --- | --- |
@@ -457,7 +457,7 @@ flowchart TD
 1. 入口拒绝伪造的成功状态、空原因、过长文案和 `UNKNOWN + retryable=True`。进入写事务后核实 `run_id / step_id / harness_profile / run_version / owner / epoch`、步骤和任务状态、截止整秒和毫秒尾数，要求 `now < lease_until`。
 2. 按同一代次和 `invocation_id` 更新本次 `STARTED`。行数不是 1 就停止，确保迟到回执、重复提交不能动其他尝试。`retryable` 表示这次失败是否可安全重做，预算单独检查。
 3. 更新原步骤的 `error`，清空 `owner / lease_until`，`lease_fraction` 复位为 `000`。只有安排重试的 `PENDING` 才有 `next_retry_at`。工单的 `retries_left` 专用于验收失败后的修复。
-4. 更新 `workflow_runs.version` 并追加一条 `workflow_outbox`，事件版本与提交后的工单一致。需要进入 `BLOCKED` 时沿用 [transition](../src/agent_workflow/workflow/state.py)。任意一步异常都让事务回滚。已经修改过表时不要直接 `return False` 导致部分提交。
+4. 更新 `workflow_runs.version` 并追加一条 `workflow_outbox`，事件版本与提交后的工单一致。需要进入 `BLOCKED` 时沿用 [transition](../src/agent_workflow/workflow/domain/state.py)。任意一步异常都让事务回滚。已经修改过表时不要直接 `return False` 导致部分提交。
 
 `STEP_PAUSED` 是时间线事件。当前没有单独的工单暂停枚举，步骤为 `FAILED`，任务保持 `EXECUTING`，不会被普通轮询再次领取。仅当旧会话能独立证实首次请求遭拒时，可以通过[手动重试入口](#manual-retry)复核版本并留存核验事件。其他未知结果继续暂停。
 
@@ -470,7 +470,7 @@ flowchart TD
 | 时机 | 要解决的问题 | 对数据库的影响 |
 | --- | --- | --- |
 | A 提交 `record_failure` | 本次失败应该暂停、阻塞，还是安排何时重试？ | 写本次失败、释放租约、更新步骤和工单、追加事件 |
-| B 领取后读取 `latest`，调用 [decide](../src/agent_workflow/workflow/recovery.py) | 按最新记录和当前上限，接下来允许做什么？ | 只返回 `RecoveryAction`，不新增尝试、不重新计时 |
+| B 领取后读取 `latest`，调用 [decide](../src/agent_workflow/workflow/domain/recovery.py) | 按最新记录和当前上限，接下来允许做什么？ | 只返回 `RecoveryAction`，不新增尝试、不重新计时 |
 
 举例，A 在 `begin` 后发送请求，Agent 已经改完文件，但 A 在收到回执前断电。此时没有执行 `record_failure`，库中只留下 `STARTED`。即使 `attempt_no=1`、`max_attempts=3`，B 也必须先暂停。若 A 在 `complete` 后、`finish` 前退出，B 读到的是 `COMPLETED`，可以在核实产物后补交已有结果。
 
@@ -522,7 +522,7 @@ flowchart TD
 
 ## 让重试重新排队
 
-从 [RetryClaimTests](../tests/workflow/test_retry_claim.py) 进入 [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py)。A 在 4 000 毫秒记录一次安全失败，等待 5 秒。假设 B 在到期时尝试领取同一个 `execute-1`。
+从 [RetryClaimTests](../tests/workflow/test_retry_claim.py) 进入 [SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py)。A 在 4 000 毫秒记录一次安全失败，等待 5 秒。假设 B 在到期时尝试领取同一个 `execute-1`。
 
 | 时间（毫秒） | 操作 | 步骤状态 | next_retry_at | epoch | attempt_no |
 | ---: | --- | --- | --- | ---: | ---: |
@@ -542,7 +542,7 @@ flowchart TD
 
 在 [BeginRetryTests](../tests/workflow/test_execution_journal.py) 的 `test_skipped_epoch_does_not_consume_an_attempt` 打断点。沿用上面的时序，假如 B 在第 9 秒领取后立刻退出，C 在第 17 秒接管，C 的 `epoch=3`。日志里只有 A 的第 1 次失败，因此 C 登记 `attempt_no=2`。同一步保留两行，调用编号各不相同。
 
-1. [begin](../src/agent_workflow/workflow/turn_store.py) 先取得 `BEGIN IMMEDIATE` 写锁，再读取时钟。`_check` 同时核对版本、配置、会话、持有人、代次和租约，返回当前步骤的 `max_attempts`。
+1. [begin](../src/agent_workflow/workflow/persistence/turn_store.py) 先取得 `BEGIN IMMEDIATE` 写锁，再读取时钟。`_check` 同时核对版本、配置、会话、持有人、代次和租约，返回当前步骤的 `max_attempts`。
 2. `_next_attempt_no` 在同一个事务中读取最新登记。没有记录时返回 1。有记录时要求当前 `epoch` 严格大于上次，并核对配置与已绑定的会话。首次成功前工单尚未绑定，确认安全失败后可以取得新的 SDK 句柄。
 3. 复用 `RecoveryManager.decide`，只有 `RETRY` 才允许再次登记。序号是唯一正整数，因此行数应等于最大序号。若只查到 1、3 两行，历史存在缺口，先停止登记核查。
 4. 通过检查后写入 `latest.attempt_no + 1`。主键 `(run_id, step_id, epoch)` 防止同代重复，唯一键 `(run_id, step_id, attempt_no)` 防止序号重复。两个连接同时登记时，后取得锁的一方会看到前者已提交的记录。若写入失败并回滚，该序号仍可使用。
@@ -577,7 +577,7 @@ sequenceDiagram
     A-->>J: 迟到的旧票据提交被拒绝
 ```
 
-**按两个断点看懂 A 和 B 的分工。** 在 [恢复集成测试](../tests/workflow/test_harness.py) 的 `test_crash_after_complete_recovers_same_candidate_without_resending_prompt` 打断点，从 `run_once` 跟到 [adopt](../src/agent_workflow/workflow/turn_store.py)，再跟到 [finish](../src/agent_workflow/workflow/sqlite_worker.py)。
+**按两个断点看懂 A 和 B 的分工。** 在 [恢复集成测试](../tests/workflow/test_harness.py) 的 `test_crash_after_complete_recovers_same_candidate_without_resending_prompt` 打断点，从 `run_once` 跟到 [adopt](../src/agent_workflow/workflow/persistence/turn_store.py)，再跟到 [finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py)。
 
 | 时点 | 步骤 epoch | 日志 epoch | attempt_no | adopted_epoch | 调用 SDK 的累计次数 |
 | --- | ---: | ---: | ---: | --- | ---: |
@@ -586,7 +586,7 @@ sequenceDiagram
 | B 核验后 `adopt` 成功 | 2 | 1 | 1 | 2 | 1 |
 | B 用原 turn_id 补交 `finish` | 2 | 1 | 1 | 2 | 1 |
 
-- 两个适配器共用 [confirm_result](../src/agent_workflow/workflow/executor.py)。业务输入成功后，受控 `CandidateReader.find` 校验工作区。`complete` 将 `finish_reason=completed` 与可信候选的 `git:<完整 SHA>` 一起提交。没有可信候选时引用为空。首次正常返回无候选会受阻，若此时宕机后接管则因缺证暂停。
+- 两个适配器共用 [confirm_result](../src/agent_workflow/workflow/execution/executor.py)。业务输入成功后，受控 `CandidateReader.find` 校验工作区。`complete` 将 `finish_reason=completed` 与可信候选的 `git:<完整 SHA>` 一起提交。没有可信候选时引用为空。首次正常返回无候选会受阻，若此时宕机后接管则因缺证暂停。
 - 默认命令行没有绑定真实 Git 读取器。自动恢复使用注入的读取器，要求工单、步骤、配置、已绑定 SDK 会话、轮次和提交号一致，且不能借用上一修复轮的旧提交。`adopt` 自身不访问 Git，也不会执行模型。
 
 - 心跳运行时，在写事务外核验 SDK 会话、调用、结果及同一步骤的真实 Git 提交。已有工单的旧候选不能冒充本次产物。核查只读，不重新运行模型。官方 SDK 或只读环境无法提供证据时走暂停。
@@ -596,13 +596,12 @@ sequenceDiagram
 
 ## 离线建库、查询与调试
 
-在 `agent-workflow/` 下执行。单元测试自动创建临时库，**做练习无需迁移开发库**。要用新代码连接已有库时，先停用该库的 API 和 Worker。旧版文本时间库执行下面的初始化命令。若仍是整数时间库，先按 [README](../README.md) 迁移时间。
+首次使用时，在 `agent-workflow/` 下离线建库并检查。单元测试自动创建自己的临时库，不需要初始化开发库。
 
 ```sh
 ../.venv/bin/python infra/init_db.py
+./infra/start.sh worker --check-db
 ```
-
-旧主键无法用 `CREATE TABLE IF NOT EXISTS` 修改。[离线脚本](../infra/migrate_timestamps.py) 先在数据库同级的 `backups/` 下备份，随后在单个事务内重建、比对内容、核验外键与完整性。旧表同一步只有一条记录，即使原 `epoch=3`，也按第 1 次登记迁移。旧追踪值保留为 `invocation_id`，只有成功行保留 `turn_id`。旧版曾覆盖的原始调用号无法还原，未知 Worker 留空。升级不会重新排队或重放旧任务。
 
 在 DBeaver 中将下面的 17 换成工单编号。即使尚未执行，左连接也能显示步骤和预算。
 

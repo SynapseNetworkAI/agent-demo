@@ -8,12 +8,12 @@ from fastapi import HTTPException
 
 from ..adapters.messages import TranscriptUnavailable, VisibleMessage
 from ..workflow.diagnostics import exception_trace
-from ..workflow.entities import TaskSpec, TurnReference, WorkflowRun, WorkflowStep
-from ..workflow.repository import Repository
-from ..workflow.recovery import RetryEvidence, manual_retry_allowed
-from ..workflow.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
-from ..workflow.state import WorkflowState
-from ..workflow.store import RunSnapshot
+from ..workflow.domain.entities import TaskSpec, TurnReference, WorkflowRun, WorkflowStep
+from ..workflow.domain.repository import Repository
+from ..workflow.domain.recovery import RetryEvidence, manual_retry_allowed
+from ..workflow.persistence.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
+from ..workflow.domain.state import WorkflowState
+from ..workflow.domain.store import RunSnapshot
 from .schemas import (
     CreateTask, DeliveryView, EventView, MessageView, ReportView, RetryTask, StepView, TaskCard,
     TaskDetail, TaskPage, TaskReceipt,

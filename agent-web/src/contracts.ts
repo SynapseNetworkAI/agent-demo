@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-// 对应 Python 的 workflow/entities.py、workflow/state.py。表单与筛选器共享枚举。
+// 对应 Python 的 workflow/domain/entities.py、workflow/domain/state.py。表单与筛选器共享枚举。
 export enum WorkflowState {
   Pending = 'PENDING',
   Executing = 'EXECUTING',

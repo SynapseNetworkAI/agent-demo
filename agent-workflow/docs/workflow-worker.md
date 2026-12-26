@@ -4,6 +4,8 @@
 
 [项目首页](../README.md) · [调度结果与异常](#outcomes) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
+配置和数据位置见[统一数据目录](../README.md#data-root)。`worker.py` 管启动和装配，[scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) 管单次领取到提交的完整过程。
+
 **从看板提交，Worker 单独执行。** [worker.py](../src/agent_workflow/workflow/worker.py) 每次从 [application.toml](../config/application.toml) 指定的队列领取一步。默认 `ds_v1` 调用官方 DeepSeek Harness，可能产生模型费用。离线调试见 [SDK 与 Worker 测试](next-steps.md)。
 
 <a id="debug"></a>
@@ -11,13 +13,15 @@
 ## 0. 在 PyCharm 跟踪任务的首次领取
 
 1. 按[启动指南](../README.md)开启 FastAPI 和前端看板。点击「新建任务」，填写标题和验收条件，提交后检查卡片为 `PENDING`。
-2. 在 PyCharm 选择仓库根目录的 `.venv/bin/python`，工作目录设为 `agent-workflow`。使用默认配置时运行参数留空，确保运行环境中有 `DEEPSEEK_API_KEY`。
-3. 在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` 打断点并 Debug。也可以在 `agent-workflow/` 执行 `./infra/start.sh worker`。Worker 调用真实执行器并提交结果，随后退出。
-4. 展开 `work.ticket.run_id`，核对实际领取的任务。假设任务 17 和 18 都符合条件且 17 先入队，第一次启动只处理 17，18 留给下一次调度。
+2. 在 PyCharm 选择仓库根目录的 `.venv/bin/python`，工作目录设为 `agent-workflow`。直接运行 `worker.py` 时，参数留空会持续轮询。要跟踪一次领取，选择模块 `agent_workflow.workflow.worker` 并留空参数，或在脚本参数中填写 `--profile ds_v1`。执行 DeepSeek 任务时需要 `DEEPSEEK_API_KEY`。
+3. 单步模式在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` 打断点。持续轮询时在 [polling.py](../src/agent_workflow/workflow/scheduling/polling.py) 的 `self.runner.run_once(self.worker_id)` 打断点。
+4. 步入 [scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) 的 `run_once`，展开 `work.ticket.run_id`，核对实际领取的任务。假设任务 17 和 18 都符合条件且 17 先入队，第一次调度只处理 17，18 留给下一次调度。
 
 | PyCharm 运行参数 | 领取范围 |
 | --- | --- |
-| 留空 | 读取和 API 相同的配置，按 `harness.default_profile` 调度。没有可领的步骤时直接退出 |
+| 脚本模式留空 | 按 `harness.default_profile` 持续轮询，空队列时等待 |
+| 模块模式留空 | 单次调度，没有可领的步骤时直接退出 |
+| `--watch` | 显式持续轮询，按 Ctrl+C 停止 |
 | `--check-db` | 仅检查工作流数据库，打印实际文件路径，不初始化执行器、不请求模型或领取任务 |
 | `--profile ds_v1 --check` | [只检查执行器和模型列表](workflow-harness.md#health)，不访问任务队列，不创建会话 |
 | `--profile local_v1` | 只处理创建时已绑定自研 SDK 的任务。调试新卡先将默认配置改成 `local_v1` 并重启 API，再在前端提交 |
@@ -29,7 +33,7 @@
 
 在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `check_worker_database(settings.database)` 打断点。普通启动解析完 `--database` 和配置后先检查数据库。预检失败会在创建执行器之前退出，既不会消耗一次尝试，也不会把故障报告成空队列。`--check-db` 可以单独复查，退出码为 `0` 表示检查通过，`1` 表示失败。
 
-1. [预检函数](../src/agent_workflow/workflow/database_check.py) 复用 `open_database`，只打开已存在的文件。检查 8 张表的必需字段、时间列类型、执行日志主键和两个关键部分唯一索引。
+1. [预检函数](../src/agent_workflow/workflow/persistence/database_check.py) 复用 `open_database`，只打开已存在的文件。检查 8 张表的必需字段、时间列类型、执行日志主键和两个关键部分唯一索引。
 2. 在读事务中执行 `PRAGMA quick_check(1)` 和 `PRAGMA foreign_key_check`。释放读快照后再用 `BEGIN IMMEDIATE` 申请写事务并立即回滚，不修改数据。若其他连接长时间持有写锁，先检查未完成的事务。
 3. 检查只在启动时进行。预检成功不保留写锁，`claim` 和 `finish` 仍须各自核验执行权。普通连接、续租和每次轮询不重复扫描数据库。
 
@@ -45,9 +49,9 @@
 | --- | --- | --- |
 | 1 | [main](../src/agent_workflow/workflow/worker.py) 的 `runner.run_once("worker-01")` | 检查 `profile.name` 和 `settings.database`。任务应已由看板提交，Worker 只传自己的标识 |
 | 2 | `run_once` 的 `work = self._claim_one(worker)` | 步入领取流程。拿到有效的 `work` 后，程序继续进入 `_process` |
-| 3 | [next_step](../src/agent_workflow/workflow/sqlite_worker.py) 的 `_find_candidate` | 在整条队列里过滤，再按 `created_at、run_id、step_id` 排序。首次领取前为 `PENDING`，`owner=None`，`epoch=0` |
+| 3 | [next_step](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 的 `_find_candidate` | 在整条队列里过滤，再按 `created_at、run_id、step_id` 排序。首次领取前为 `PENDING`，`owner=None`，`epoch=0` |
 | 4 | `claim` 的 `with self._transaction(write=True)` | 取得写锁后按复合主键重新查，防止另一个 Worker 已经领取。没有资格就返回 `None` |
-| 5 | `next_state = state.transition(...)` | 步入 [state.py](../src/agent_workflow/workflow/state.py)。`PENDING + CLAIMED` 算出 `EXECUTING`，还要由 `claim` 写入步骤、任务和事件并提交 |
+| 5 | `next_state = state.transition(...)` | 步入 [state.py](../src/agent_workflow/workflow/domain/state.py)。`PENDING + CLAIMED` 算出 `EXECUTING`，还要由 `claim` 写入步骤、任务和事件并提交 |
 | 6 | `_claim_one` 的 `snapshot = self.store.get(...)` | 比较旧 `step` 和最新 `current`。新步骤为 `RUNNING`，持有人为 `worker-01`，代次为 1，任务版本为 2。核验通过后返回 `ClaimedStep` |
 
 ```mermaid
@@ -111,7 +115,7 @@ flowchart TD
 
 ### 如何区分调度结果、任务状态和故障
 
-[WorkerOutcome](../src/agent_workflow/workflow/runner.py) 只描述本次 `run_once` 发生了什么。数据库仍使用原来的任务阶段、步骤状态和事件。`finish` 保留布尔返回值，只回答这张票据是否成功提交。
+[WorkerOutcome](../src/agent_workflow/workflow/execution/contracts.py) 只描述本次 `run_once` 发生了什么。数据库仍使用原来的任务阶段、步骤状态和事件。`finish` 保留布尔返回值，只回答这张票据是否成功提交。
 
 | 返回值 | 已经领到过票据 | 本次结果已提交 | 典型情况 |
 | --- | --- | --- | --- |
@@ -126,7 +130,7 @@ flowchart TD
 `WorkerOutcome` 是字符串枚举。七个成员在 Python 条件表达式中都是真值，旧的 `if runner.run_once(...)` 会把空闲也当成成功。调用方应显式比较枚举，测试使用 `assertIs`。
 
 ```python
-from agent_workflow.workflow.runner import WorkerOutcome
+from agent_workflow.workflow.execution.contracts import WorkerOutcome
 
 outcome = runner.run_once("worker-01")
 if outcome is WorkerOutcome.COMPLETED:
@@ -135,7 +139,7 @@ elif outcome is WorkerOutcome.PAUSED:
     print("本步骤已暂停，先核对上一次执行证据")
 ```
 
-**从哪里抛出，在哪里处理？** [异常定义](../src/agent_workflow/workflow/errors.py)集中声明能安全展示的错误。底层保留异常链。命令入口对已知故障记录一次错误，调试时在抛出位置查看 `__cause__`。无法预料的程序异常保留原始堆栈。
+**从哪里抛出，在哪里处理？** [异常定义](../src/agent_workflow/workflow/domain/errors.py)集中声明能安全展示的错误。底层保留异常链。命令入口对已知故障记录一次错误，调试时在抛出位置查看 `__cause__`。无法预料的程序异常保留原始堆栈。
 
 <a id="traceback"></a>
 
@@ -238,22 +242,24 @@ flowchart LR
     Session <--> SessionDB[("独立的 Harness 会话库")]
 ```
 
-建议先让 FastAPI 和 Worker 使用两个独立进程，复用 [application.toml](../config/application.toml) 的 `workflow.database`。这样浏览器关闭、API 热重载、Worker 重启都不会自动删除任务。先使用现有 SQLite 和标准库，不额外引入消息队列。不要把无限循环放在路由函数或模块顶层。未来若改成多个服务实例，仍需保留原子领取和失租保护。
+建议先让 FastAPI 和 Worker 使用两个独立进程，复用 [application.toml](../config/application.toml) 的 `workflow.data_root` 下的同一份 `workflow.sqlite3`。这样浏览器关闭、API 热重载、Worker 重启都不会自动删除任务。先使用现有 SQLite 和标准库，不额外引入消息队列。不要把无限循环放在路由函数或模块顶层。未来若改成多个服务实例，仍需保留原子领取和失租保护。
 
 ## 2. 先认识调用链里的对象
 
 | 文件 | 类或方法 | 你要补的职责 |
 | --- | --- | --- |
-| [sqlite_tasks.py](../src/agent_workflow/workflow/sqlite_tasks.py) | `SQLiteTaskStore.create / get / _transaction` | 已实现，先读这些方法。沿用已有连接和事务管理 |
-| [store.py](../src/agent_workflow/workflow/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | 已声明最小仓储协议与数据。完整 `WorkflowStore` 继承这组方法 |
-| [sqlite_worker.py](../src/agent_workflow/workflow/sqlite_worker.py) | `SQLiteWorkerStore` | 已有 `next_step / claim / renew / finish`。复习[续租和提交共用的票据条件](workflow-recovery.md#renew) |
-| [state.py](../src/agent_workflow/workflow/state.py) | `transition` | 接收状态和事件枚举，返回下一状态枚举，不读写数据库 |
-| [runner.py](../src/agent_workflow/workflow/runner.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
-| [health.py](../src/agent_workflow/workflow/health.py) | `HealthMonitor`、`check_model_service` | 控制领取前的检查频率，验证凭据和模型列表，不发送推理请求 |
+| [sqlite_tasks.py](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) | `SQLiteTaskStore.create / get / _transaction` | 已实现，先读这些方法。沿用已有连接和事务管理 |
+| [store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | 已声明最小仓储协议与数据。完整 `WorkflowStore` 继承这组方法 |
+| [sqlite_worker.py](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | `SQLiteWorkerStore` | 已有 `next_step / claim / renew / finish`。复习[续租和提交共用的票据条件](workflow-recovery.md#renew) |
+| [state.py](../src/agent_workflow/workflow/domain/state.py) | `transition` | 接收状态和事件枚举，返回下一状态枚举，不读写数据库 |
+| [contracts.py](../src/agent_workflow/workflow/execution/contracts.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
+| [health.py](../src/agent_workflow/workflow/execution/health.py) | `HealthMonitor`、`check_model_service` | 控制领取前的检查频率，验证凭据和模型列表，不发送推理请求 |
 | [deepseek.py](../src/agent_workflow/adapters/deepseek.py) | `DeepSeekHarnessExecutor` | 按配置传递会话权限，记录调用意图，发送业务输入并确认结果 |
-| [worker.py](../src/agent_workflow/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
-| [worker.py](../src/agent_workflow/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。[独立心跳](workflow-recovery.md#heartbeat)已接入，常驻循环可单独调用，默认命令只运行一步 |
-| [executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
+| [scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
+| [worker.py](../src/agent_workflow/workflow/worker.py) | `main` | 解析配置、检查数据库、装配执行器，选择单次调度或持续轮询 |
+| [scheduling/polling.py](../src/agent_workflow/workflow/scheduling/polling.py) | `PollingWorker` | `--watch` 外层循环与故障退避 |
+| [scheduling/heartbeat.py](../src/agent_workflow/workflow/scheduling/heartbeat.py) | `LeasePolicy`、`LeaseHeartbeat` | [续租与停止心跳](workflow-recovery.md#heartbeat) |
+| [executor.py](../src/agent_workflow/workflow/execution/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
 | [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness` | 创建或恢复 [HarnessSession](../../agent-harness/src/agent_harness/harness/session.py)，由句柄运行引擎、校验本轮并返回 `RunResult` |
 | [engine.py](../../agent-harness/src/agent_harness/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
 
@@ -330,7 +336,7 @@ classDiagram
 
 ## 3. 一次轮询到底做几件事
 
-[PollingWorker](../src/agent_workflow/workflow/worker.py) 已实现串行轮询。命令行入口仍只执行一次 `run_once`。常驻宿主须先初始化执行器，循环退出后在 `finally` 中关闭。当前仅开放 `EXECUTE`。重试时间保存在队列中。[已核实的旧成功](execution-journal.md#adoption)只补交候选，证据不足时暂停。
+[PollingWorker](../src/agent_workflow/workflow/scheduling/polling.py) 已实现串行轮询。默认命令只执行一次 `run_once`，`--watch` 会持续领取。常驻宿主须先初始化执行器，循环退出后在 `finally` 中关闭。入口按 `StepKind` 装配所有步骤。重试时间保存在队列中。[已核实的旧成功](execution-journal.md#adoption)只补交候选，证据不足时暂停。
 
 ```mermaid
 flowchart TD
@@ -443,7 +449,7 @@ sequenceDiagram
 
 ### 事务 A · 领取
 
-1. `next_step` 读完就释放连接。`claim` 使用 [SQLiteTaskStore._transaction](../src/agent_workflow/workflow/sqlite_tasks.py) 的写事务，先取得 SQLite 写锁。进入事务后再次读取同一任务和步骤。检查阶段、支持类型、是否已有其他活跃步骤、当前持有人及到期条件。
+1. `next_step` 读完就释放连接。`claim` 使用 [SQLiteTaskStore._transaction](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 的写事务，先取得 SQLite 写锁。进入事务后再次读取同一任务和步骤。检查阶段、支持类型、是否已有其他活跃步骤、当前持有人及到期条件。
 2. 条件领取必须限定任务号、步骤号、可领取状态和原代次。只能有一个赢家。第一次领取首个步骤时，用刚读到的 `WorkflowRun` 调用 `next_state = transition(run.status, WorkflowEvent.CLAIMED, retries_left=run.retries_left)`。从 `WorkflowState.PENDING` 进入 `WorkflowState.EXECUTING` 不消耗修复次数。写入 SQLite 时用 `next_state.value`。
 3. 步骤变为 `RUNNING`，写入 `owner`、递增后的 `epoch`、`lease_until`。同一事务内更新任务状态和版本，并登记事件。任何一处出错都要回滚。若前面已修改行，简单提前返回可能导致上下文管理器提交部分结果。
 4. 提交成功才能把 `Lease` 交给 Runner。Runner 调用 `get` 重读快照，再按票据精确找出这一步。若票据或任务版本已失效，就不要进入引擎。
@@ -452,7 +458,7 @@ sequenceDiagram
 
 ### 两次事务之间 · 一次 Agent Loop
 
-[执行器](../src/agent_workflow/workflow/executor.py) 只向 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 传入提问和可选工作区，恢复时提供 SDK 自己的编号。SDK 负责准备 [引擎](../../agent-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
+[执行器](../src/agent_workflow/workflow/execution/executor.py) 只向 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 传入提问和可选工作区，恢复时提供 SDK 自己的编号。SDK 负责准备 [引擎](../../agent-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
 
 | 输入或输出 | 从哪里取得 | 注意点 |
 | --- | --- | --- |
@@ -501,7 +507,7 @@ sequenceDiagram
 | 8 | 领取 verify-2 | VERIFYING | verify-2 运行中 | 0 | 无 |
 | 9 | finish，VERIFIED | WAITING_APPROVAL | 报告绑定 B，等待人工决定 | 0 | 无 |
 
-版本 4、6、8 有领取记录，不再向状态机发送 `CLAIMED`。可以用 `STEP_CLAIMED`、`STEP_RECLAIMED` 等描述性事件记录时间线。它们与 `SUBMITTED` 一样，不属于 [WorkflowEvent](../src/agent_workflow/workflow/state.py)，不要传给 `transition`。
+版本 4、6、8 有领取记录，不再向状态机发送 `CLAIMED`。可以用 `STEP_CLAIMED`、`STEP_RECLAIMED` 等描述性事件记录时间线。它们与 `SUBMITTED` 一样，不属于 [WorkflowEvent](../src/agent_workflow/workflow/domain/state.py)，不要传给 `transition`。
 
 若切回现有默认工具，版本 3 会变成 `BLOCKED`。此时没有 verify-1，空闲 Worker 不应该反复请求模型。
 
@@ -569,9 +575,9 @@ sequenceDiagram
 | 顺序 | 动手位置 | 测试输入与预期 |
 | --- | --- | --- |
 | 1 | `main → run_once → _claim_one` | 无候选时只查一次。未领到时多一次 `claim`。两种情况都不执行、不提交 |
-| 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_workflow/workflow/sqlite_worker.py) | 空库返回 `None`。提交后连续查两次都读到 `execute-1`，任务版本仍为 1 |
+| 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | 空库返回 `None`。提交后连续查两次都读到 `execute-1`，任务版本仍为 1 |
 | 3 | `claim → transition`，回到 `_claim_one → get` | 两个连接只有一人领到。赢家看到 `EXECUTING`、`RUNNING` 和版本 2。若新快照已失效，放弃执行 |
-| 4 | `_process → _execute` 和 [EngineAgentExecutor](../src/agent_workflow/workflow/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
+| 4 | `_process → _execute` 和 [EngineAgentExecutor](../src/agent_workflow/workflow/execution/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
 | 5 | `finish` 返回到 `run_once` | `finish` 成功提交受阻事件后，`run_once` 返回 `BLOCKED`。提交被拒绝则返回 `LEASE_LOST`。有候选时只产生一个 `verify-1` |
 | 6 | [renew](workflow-recovery.md#renew) | 到期前 1 毫秒可延长，恰好到期时拒绝续租。B 接管后 A 不能覆盖 |
 | 7 | [LeaseHeartbeat](workflow-recovery.md#heartbeat) | 慢调用期间按时续租，提交前等待心跳停止，检查最新票据 |

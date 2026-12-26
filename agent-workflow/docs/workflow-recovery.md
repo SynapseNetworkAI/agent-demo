@@ -6,10 +6,10 @@
 
 | 当前进度 | 可以从哪里验证 |
 | --- | --- |
-| 已实现 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) 支持查询、原子领取、过期接管与提交执行结果。当前仅领取 `EXECUTE` |
-| 已接入 | [Worker._recover_or_execute](../src/agent_workflow/workflow/worker.py) 根据最近一次登记选择首次执行、重试、采纳、暂停或阻塞，领取次数不会直接决定重发 |
-| 已实现 | [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/sqlite_worker.py) 能给有效的最新票据续租，12 个 [RenewTests](../tests/workflow/renew_lab.py) 可复测 |
-| 已实现 | [LeaseHeartbeat](../src/agent_workflow/workflow/worker.py) 在领取后启动，`run_once` 在提交前停止心跳，失租时放弃提交。测试见 [heartbeat_lab.py](../tests/workflow/heartbeat_lab.py) |
+| 已实现 | [SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 支持查询、原子领取、过期接管与提交执行结果。仓储默认只领 `EXECUTE`，正式入口显式启用全部步骤 |
+| 已接入 | [Worker._recover_or_execute](../src/agent_workflow/workflow/scheduling/runner.py) 根据最近一次登记选择首次执行、重试、采纳、暂停或阻塞，领取次数不会直接决定重发 |
+| 已实现 | [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 能给有效的最新票据续租，12 个 [RenewTests](../tests/workflow/renew_lab.py) 可复测 |
+| 已实现 | [LeaseHeartbeat](../src/agent_workflow/workflow/scheduling/heartbeat.py) 在领取后启动，`run_once` 在提交前停止心跳，失租时放弃提交。测试见 [heartbeat_lab.py](../tests/workflow/heartbeat_lab.py) |
 | 已接入 | [执行日志与有限重试](execution-journal.md) 用同一张最终票据记录失败或采纳旧成功。[恢复测试](../tests/workflow/test_worker_recovery.py)覆盖退避、接管和失租 |
 
 ## 1. 从 AG-3 看租约为什么会过期
@@ -26,7 +26,7 @@
 
 [Worker 入口](../src/agent_workflow/workflow/worker.py) 当时给 DeepSeek 分配了请求超时 120 秒加 60 秒的租期。一次 Agent 调用可经过多步工具和模型往返，单次请求超时无法限定整轮墙钟时间。
 
-[ExecutionJournal.complete](../src/agent_workflow/workflow/turn_store.py) 会拒绝过期持有人的结果。`run_once` 捕获 `ExecutionInterrupted` 后试图提交暂停，`finish` 再次发现票据已过期，返回 `False`。所以任务仍为 `EXECUTING`、步骤仍为 `RUNNING`、调用仍为 `STARTED`，步骤错误为空。现场的 SDK 会话记录提供了恢复线索，不能据此宣告已经生成有效 Git 候选。
+[ExecutionJournal.complete](../src/agent_workflow/workflow/persistence/turn_store.py) 会拒绝过期持有人的结果。`run_once` 捕获 `ExecutionInterrupted` 后试图提交暂停，`finish` 再次发现票据已过期，返回 `False`。所以任务仍为 `EXECUTING`、步骤仍为 `RUNNING`、调用仍为 `STARTED`，步骤错误为空。现场的 SDK 会话记录提供了恢复线索，不能据此宣告已经生成有效 Git 候选。
 
 **处理这个案例时先保留凭据。** 由新持有人按任务、步骤、原代次和 SDK 会话核对对应轮次。能确认其结果就继续核验工作区，缺少可核验的候选就按业务规则受阻，无法确认归属就暂停。不要因为缺少 `COMPLETED` 而重新发起相同请求。
 
@@ -34,7 +34,7 @@
 
 ## 2. 复习一次 renew
 
-[Lease](../src/agent_workflow/workflow/store.py) 是不可变的领取快照。第一次由 `claim` 创建，此后心跳保存最近一次 `renew` 返回的票据，`finish` 用这张票据提交。在 `run_once` 的 `finally` 中观察 `stop` 返回的票据。
+[Lease](../src/agent_workflow/workflow/domain/store.py) 是不可变的领取快照。第一次由 `claim` 创建，此后心跳保存最近一次 `renew` 返回的票据，`finish` 用这张票据提交。在 `run_once` 的 `finally` 中观察 `stop` 返回的票据。
 
 ### 一组可用断点复现的数字
 
@@ -46,11 +46,11 @@
 | 21 789 | A 用最新票据续租 30 000 毫秒 | 51 789 | 只有截止时间发生改变 |
 | 31 125 | B 按第一次的截止点尝试接管 | 51 789 | 数据库中的新租约仍有效，领取失败 |
 
-另开一个无续租的用例。`now=31_124` 仍有效，`now=31_125` 开始允许接管。SQLite 在这两个时间点的整秒文本完全相同。参照 [lease_parts](../src/agent_workflow/db_time.py) 和 [步骤读取逻辑](../src/agent_workflow/workflow/sqlite_tasks.py)，同时核对东八区日期文本与三位 `lease_fraction`。例如 41 456 毫秒对应 `1970-01-01 08:00:41` 和 `456`。
+另开一个无续租的用例。`now=31_124` 仍有效，`now=31_125` 开始允许接管。SQLite 在这两个时间点的整秒文本完全相同。参照 [lease_parts](../src/agent_workflow/db_time.py) 和 [步骤读取逻辑](../src/agent_workflow/workflow/persistence/sqlite_tasks.py)，同时核对东八区日期文本与三位 `lease_fraction`。例如 41 456 毫秒对应 `1970-01-01 08:00:41` 和 `456`。
 
 ### 方法契约
 
-调试时先区分**三份数据**。`self` 是仓储，保存数据库路径和执行配置。`ticket.owner` 是调用者声称的持有人。`workflow_steps.owner` 才是数据库当前记录的持有人。判断时要在同一写事务里比较后两者。[get](../src/agent_workflow/workflow/sqlite_tasks.py) 会自行打开读取事务，适合在提交后核对结果。
+调试时先区分**三份数据**。`self` 是仓储，保存数据库路径和执行配置。`ticket.owner` 是调用者声称的持有人。`workflow_steps.owner` 才是数据库当前记录的持有人。判断时要在同一写事务里比较后两者。[get](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 会自行打开读取事务，适合在提交后核对结果。
 
 ```mermaid
 flowchart TD
@@ -145,7 +145,7 @@ sequenceDiagram
     end
 ```
 
-从 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `DefaultWorkflowRunner.run_once` 开始。手写前先在纸上推演，领取时间是 1 125 毫秒，租期是 30 000 毫秒，间隔是 10 000 毫秒。
+从 [scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) 的 `DefaultWorkflowRunner.run_once` 开始。手写前先在纸上推演，领取时间是 1 125 毫秒，租期是 30 000 毫秒，间隔是 10 000 毫秒。
 
 | 时间（毫秒） | 主线程 | 心跳线程 | 数据库租约截止点 |
 | ---: | --- | --- | ---: |

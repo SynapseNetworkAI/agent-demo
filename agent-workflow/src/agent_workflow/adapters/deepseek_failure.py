@@ -2,8 +2,8 @@
 
 from collections.abc import Sequence
 
-from ..workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
-from ..workflow.health import public_model_id
+from ..workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
+from ..workflow.execution.health import public_model_id
 
 # 只翻译已知错误。不能把 error.message 原样传给日志、数据库和前端。
 _HINTS = {

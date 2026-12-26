@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from agent_workflow.database import open_database
-from agent_workflow.workflow.entities import Candidate, StepKind, StepPurpose, StepStatus
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.turn_store import ExecutionJournal
+from agent_workflow.workflow.domain.entities import Candidate, StepKind, StepPurpose, StepStatus
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
 

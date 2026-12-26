@@ -1,5 +1,6 @@
 """只读 DeepSeek v4 本地归档。消息查看与旧版失败取证共用文件检查，不启动 SDK。"""
 
+import hashlib
 import json
 import logging
 import re
@@ -9,9 +10,9 @@ from pathlib import Path
 from uuid import UUID
 
 from ..config import DeepSeekProfile, WorkflowSettings
-from ..workflow.entities import AttemptErrorCode, AttemptStatus, TurnReference
-from ..workflow.recovery import RetryEvidence
-from ..workflow.store import RunSnapshot
+from ..workflow.domain.entities import AttemptErrorCode, AttemptStatus, TurnReference
+from ..workflow.domain.recovery import RetryEvidence
+from ..workflow.domain.store import RunSnapshot
 from .deepseek_failure import describe_failure
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ def _session_file(profile: DeepSeekProfile, sid: str, sdk_id: str) -> Path | Non
     return paths[0]
 
 
-def _read_events(path: Path, *, limit: int = _MAX_BYTES) -> list[dict]:
+def _read_events(path: Path, *, limit: int = _MAX_BYTES) -> tuple[list[dict], str]:
     """限制压缩和解压体积。PyCharm 启动时 PATH 可能不包含 Homebrew。"""
     if path.stat().st_size > limit:
         raise ValueError("会话归档过大")
@@ -52,7 +53,28 @@ def _read_events(path: Path, *, limit: int = _MAX_BYTES) -> list[dict]:
     events = [json.loads(line) for line in raw.splitlines()]
     if not events or any(not isinstance(e, dict) or not isinstance(e.get("type"), str) for e in events):
         raise ValueError("会话事件格式不正确")
-    return events
+    # 指纹和展示内容来自同一次有上限的解压，避免二次读文件时被换成另一份归档。
+    return events, hashlib.sha256(raw).hexdigest()
+
+
+def _matches_workspace(cwd: Path, root: Path, ref: TurnReference) -> bool:
+    """执行完的工作树已回收，只按完整路径校验会话、步骤与租约代次。"""
+    if cwd == root / ref.session_id:
+        return True  # 早期只读模式没有独立工作树。
+    return (cwd.name == "source" and cwd.parent.parent == root / "runs" / ref.session_id
+            and cwd.parent.name.startswith(f"{ref.step_id}-e{ref.epoch}-"))
+
+
+def _matches_migrated_archive(profile: DeepSeekProfile, ref: TurnReference,
+                              cwd: Path, digest: str) -> bool:
+    """只读展示时允许已核对的旧归档。旧路径仅用于比较，不用于打开文件或授权重试。"""
+    # 旧归档写死了创建时的 cwd。离线搬迁时以解压内容的 SHA-256 登记当时的工作根目录。
+    # 仅复制另一份同名文件、篡改消息或伪造路径后缀都无法复用这条记录。
+    proof = profile.home_root.parent / "archive-origins" / digest
+    if proof.resolve() != proof or not proof.is_file() or proof.stat().st_size > 4096:
+        return False
+    original = Path(proof.read_text(encoding="utf-8").strip())
+    return original.is_absolute() and ".." not in original.parts and _matches_workspace(cwd, original, ref)
 
 
 def turn_events(profile: DeepSeekProfile, ref: TurnReference) -> list[tuple[int, dict]]:
@@ -64,7 +86,7 @@ def turn_events(profile: DeepSeekProfile, ref: TurnReference) -> list[tuple[int,
     path = _session_file(profile, ref.session_id, ref.sdk_session_id)
     if path is None or ref.external_turn is None:
         return []
-    events = _read_events(path, limit=16 * 1024 * 1024)
+    events, digest = _read_events(path, limit=16 * 1024 * 1024)
     header = events[0]
     if (header.get("type") != "session" or header.get("version") != 4
             or header.get("id") != ref.sdk_session_id or header.get("isSeeded") is not False):
@@ -72,10 +94,8 @@ def turn_events(profile: DeepSeekProfile, ref: TurnReference) -> list[tuple[int,
 
     # 独立工作树在执行完后已回收。只比较归档中的目录归属，不要求源代码仍在磁盘上。
     cwd = Path(header.get("cwd", ""))
-    work = profile.workspace_root
-    isolated = (cwd.name == "source" and cwd.parent.parent == work / "runs" / ref.session_id
-                and cwd.parent.name.startswith(f"{ref.step_id}-e{ref.epoch}-"))
-    if not isolated and cwd != work / ref.session_id:
+    if (not _matches_workspace(cwd, profile.workspace_root, ref)
+            and not _matches_migrated_archive(profile, ref, cwd, digest)):
         raise ValueError("会话工作区与任务不符")
 
     selected = []
@@ -124,7 +144,7 @@ def verify_paused(snapshot: RunSnapshot, settings: WorkflowSettings) -> RetryEvi
         path = _session_file(profile, sid, last.sdk_session_id)
         if path is None:
             return None
-        events = _read_events(path)
+        events, _ = _read_events(path)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         logger.warning("旧会话核实失败，保持暂停 | run_id=%s，原因=%s", run.run_id, type(exc).__name__)
         return None

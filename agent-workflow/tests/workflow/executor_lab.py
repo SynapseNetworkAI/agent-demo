@@ -11,12 +11,13 @@ from agent_harness import AgentHarness, FinishReason, Harness, HarnessSession, R
 from agent_harness.config import load_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.session.sqllite import SQLiteSessionStore
-from agent_workflow.workflow.executor import CandidateReader, EngineAgentExecutor
-from agent_workflow.workflow.runner import AgentResult, ExecutionInterrupted, WorkerOutcome
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.turn_store import ExecutionConflict, ExecutionJournal
-from agent_workflow.workflow.worker import DefaultWorkflowRunner
+from agent_workflow.workflow.execution.executor import CandidateReader, EngineAgentExecutor
+from agent_workflow.workflow.domain.errors import ExecutionInterrupted
+from agent_workflow.workflow.execution.contracts import AgentResult, WorkerOutcome
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.persistence.turn_store import ExecutionConflict, ExecutionJournal
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.config_fixture import ConfigTestCase, prepare_session_database
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.process_lab import CANDIDATE, EXECUTE, RUN

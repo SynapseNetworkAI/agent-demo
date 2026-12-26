@@ -16,7 +16,7 @@
 
 ## 08 · 先确认恢复，再决定是否启动
 
-拟新增 `workflow/recovery.py`。从 `resume(request, workspace, store)` 开始。先用 dataclass 表示请求和结果。下列 HTTP 状态码只是将来对接页面时可用的约定，现阶段断言 Python 返回值即可。
+拟新增 `workflow/domain/recovery.py`。从 `resume(request, workspace, store)` 开始。先用 dataclass 表示请求和结果。下列 HTTP 状态码只是将来对接页面时可用的约定，现阶段断言 Python 返回值即可。
 
 ```mermaid
 sequenceDiagram
@@ -55,7 +55,7 @@ sequenceDiagram
 
 ## 09 · 让调用方正确显示进度
 
-在 `workflow/recovery.py` 设计 `apply_event(view, event)`。先用普通的 `list[dict]` 模拟轮询或重连，不需要实现 SSE 服务。给每个任务维护单调递增的 `seq` 和最后确认的游标。用 `(run_id, seq)` 去重，显示文本可以重复。
+在 `workflow/domain/recovery.py` 设计 `apply_event(view, event)`。先用普通的 `list[dict]` 模拟轮询或重连，不需要实现 SSE 服务。给每个任务维护单调递增的 `seq` 和最后确认的游标。用 `(run_id, seq)` 去重，显示文本可以重复。
 
 | 收到的事件 | 应采取的操作 | 当前游标 |
 | --- | --- | --- |

@@ -3,7 +3,7 @@ import json
 import subprocess
 from dataclasses import dataclass, replace
 
-from ..workflow.entities import Candidate, DeliveryOperation, DeliveryStatus, WorkflowRun
+from ..workflow.domain.entities import Candidate, DeliveryOperation, DeliveryStatus, WorkflowRun
 from .workspace import WorkspaceManager
 
 

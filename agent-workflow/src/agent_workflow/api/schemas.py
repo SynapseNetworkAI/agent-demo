@@ -1,4 +1,4 @@
-"""FastAPI 的请求与响应模型。它们描述网络上的 JSON，领域实体见 workflow/entities.py。
+"""FastAPI 的请求与响应模型。它们描述网络上的 JSON，领域实体见 workflow/domain/entities.py。
 
 输入只开放用户可以填写的字段。输出单独列出可见字段，避免把内部凭据、工作目录、
 租约持有人、原始模型响应和未脱敏日志一起返回浏览器。
@@ -8,12 +8,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..workflow.repository import Repository, branch
+from ..workflow.domain.repository import Repository, branch
 
-from ..workflow.entities import (
+from ..workflow.domain.entities import (
     AgentRole, Decision, DeliveryStatus, Priority, StepKind, StepPurpose, StepStatus, TaskKind, Verdict,
 )
-from ..workflow.state import WorkflowState
+from ..workflow.domain.state import WorkflowState
 
 # API 路径、请求体与响应中的任务编号使用同一类型。命令 ID 可由浏览器生成 UUID。
 RunId = Annotated[int, Field(gt=0, description="任务编号，对应看板 Task.id")]

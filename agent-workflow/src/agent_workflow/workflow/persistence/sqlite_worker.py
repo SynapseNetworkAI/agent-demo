@@ -10,13 +10,13 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from ..db_time import db_time, lease_parts
-from . import state
-from .entities import Candidate, StepKind, StepPurpose, StepStatus, WorkflowStep
+from ...db_time import db_time, lease_parts
+from ..domain import state
+from ..domain.entities import Candidate, StepKind, StepPurpose, StepStatus, WorkflowStep
+from ..domain.state import WorkflowEvent, WorkflowState
+from ..domain.store import Lease, StepResult
 from .completion import enqueue, finish_stage
 from .sqlite_tasks import SQLiteTaskStore, _step
-from .state import WorkflowEvent, WorkflowState
-from .store import Lease, StepResult
 
 
 class _ClaimConflict(Exception):
@@ -38,7 +38,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                  supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,)) -> None:
         """初始化父类的数据库路径，保存本进程能处理的步骤类型。
 
-        path 使用工作流配置中的 workflow.database。这里不建表、不启动线程。
+        path 使用工作流配置中的 workflow.data_root 下的 workflow.sqlite3。这里不建表、不启动线程。
         从整个队列中按步骤入队时间选择可执行的工作。
         """
         # 调用父类构造方法，初始化 self.path

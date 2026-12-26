@@ -7,7 +7,8 @@ from enum import StrEnum
 from functools import cache
 from pathlib import Path
 
-from .workflow.errors import ConfigurationError
+from .workflow.domain.errors import ConfigurationError
+from .workflow.domain.repository import Repository
 
 
 class Backend(StrEnum):
@@ -63,16 +64,19 @@ Profile = LocalProfile | DeepSeekProfile
 @dataclass(frozen=True, slots=True)
 class WorkflowSettings:
     source: Path
-    database: Path
+    data_root: Path  # 解析后的绝对路径。新增本地存储也从这里派生，避免依赖进程工作目录。
+    database: Path  # CLI 的 --database 可以临时指定独立的练习库。
     default_profile: str  # 新建任务在写入时固定这个名字
     profiles: dict[str, Profile]
     repositories: tuple[str, ...] = ()  # 保留配置中的协议和大小写，供表单自动填入。
-    workspace_root: Path = Path("data/workspaces")
     verification_image: str = "python:3.12-slim"
 
     @property
+    def workspace_root(self) -> Path:
+        return self.data_root / "workspace"
+
+    @property
     def slugs(self) -> tuple[str, ...]:
-        from .workflow.repository import Repository
         return tuple(Repository.parse(url).slug for url in self.repositories)
 
     def profile(self, name: str | None = None) -> Profile:
@@ -98,6 +102,27 @@ def load_settings(path: Path | None = None) -> WorkflowSettings:
         raise ConfigurationError(f"工作流配置值或类型错误，{type(exc).__name__}") from exc
 
 
+def _data_root(workflow: dict, root: Path) -> Path:
+    """解析工作流唯一存储根目录。拒绝新旧路径混用，避免同时读写两套队列。"""
+    if "database" in workflow or "workspace_root" in workflow:
+        raise ConfigurationError("请将旧 database 和 workspace_root 迁移到统一的 workflow.data_root")
+    directory = workflow.get("data_root")
+    if not isinstance(directory, str) or not directory.strip():
+        raise ConfigurationError("workflow.data_root 必须为非空目录")
+    # 只在配置边界解析一次 ~ 和相对路径。读取配置不会建目录，更不会创建空数据库。
+    try:
+        data_root = (root / Path(directory).expanduser()).resolve()
+    except RuntimeError as exc:
+        raise ConfigurationError("无法解析 workflow.data_root，请检查用户主目录") from exc
+    if root.is_relative_to(data_root) or (data_root.exists() and not data_root.is_dir()):
+        raise ConfigurationError("请为 workflow.data_root 指定独立目录，不能包含项目自身")
+    # 工作树对 Agent 可写，不能经符号链接与会话或任务库重叠。
+    for child in ("workspace", "dsh", "workflow.sqlite3", "archive-origins"):
+        if (data_root / child).is_symlink():
+            raise ConfigurationError(f"workflow.data_root 下的 {child} 不能是符号链接")
+    return data_root
+
+
 def _read_settings(path: Path | None) -> WorkflowSettings:
     """解析单个文件，发现无效字段时在接触队列之前终止。"""
     default = Path(__file__).resolve().parents[2] / "config/application.toml"
@@ -106,21 +131,12 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
     root = source.parents[1] if source.parent.name == "config" else source.parent
     with source.open("rb") as stream:
         data = tomllib.load(stream)
-    database = data["workflow"]["database"]
-    if not isinstance(database, str) or not database.strip():
-        raise ConfigurationError("workflow.database 必须是非空路径")
-    from .workflow.repository import Repository
     workflow = data["workflow"]
+    data_root = _data_root(workflow, root)
     urls = workflow.get("repositories", [])
     if not isinstance(urls, list) or any(not isinstance(url, str) for url in urls):
         raise ConfigurationError("workflow.repositories 应为 Git 地址数组")
     repositories = tuple(dict.fromkeys(Repository.parse(url).address for url in urls))
-    directory = workflow.get("workspace_root", "data/workspaces")
-    if not isinstance(directory, str) or not directory.strip():
-        raise ConfigurationError("workflow.workspace_root 必须为非空目录")
-    workspace_root = (root / Path(directory).expanduser()).resolve()
-    if root.is_relative_to(workspace_root):
-        raise ConfigurationError("请为 workflow.workspace_root 指定独立目录，不能包含项目自身")
     image = workflow.get("verification_image", "python:3.12-slim")
     if not isinstance(image, str) or not image or image.startswith("-"):
         raise ConfigurationError("verification_image 必须为受信任的 Docker 镜像名")
@@ -133,6 +149,8 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
             raise ConfigurationError("执行配置名不能为空")
         if not isinstance(spec, dict):
             raise ConfigurationError(f"{name} 必须是执行器配置表")
+        if "home_root" in spec:
+            raise ConfigurationError(f"{name}.home_root 已改为从 workflow.data_root 派生，请删除旧字段")
         try:
             backend = Backend(spec["backend"])
         except ValueError as exc:
@@ -149,19 +167,21 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         timeout = spec["request_timeout_seconds"]
         if type(timeout) is not int or timeout <= 0 or not isinstance(spec["model"], str) or not spec["model"].strip():
             raise ConfigurationError(f"{name} 需要有效的模型名和正整数秒超时")
-        home = (root / spec["home_root"]).resolve()
-        work = workspace_root
-        if home.is_relative_to(work) or work.is_relative_to(home):
-            raise ConfigurationError("运行时数据与工作区目录不能重叠")
         # 兼容未指定权限的配置。拼错或越权的值在启动时拒绝，不能沿用 SDK 的默认写权限。
         try:
             mode = PermissionMode(spec.get("permission_mode", PermissionMode.READ_ONLY))
         except ValueError as exc:
             raise ConfigurationError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from exc
-        profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout,
-                                         permission_mode=mode, **health)
-    settings = WorkflowSettings(source, (root / Path(database).expanduser()).resolve(),
-                                config["default_profile"], profiles, repositories, workspace_root, image)
+        profiles[name] = DeepSeekProfile(
+            name=name, model=spec["model"], home_root=data_root / "dsh",
+            workspace_root=data_root / "workspace", request_timeout_seconds=timeout,
+            permission_mode=mode, **health,
+        )
+    settings = WorkflowSettings(
+        source=source, data_root=data_root, database=data_root / "workflow.sqlite3",
+        default_profile=config["default_profile"], profiles=profiles,
+        repositories=repositories, verification_image=image,
+    )
     settings.profile()
     return settings
 

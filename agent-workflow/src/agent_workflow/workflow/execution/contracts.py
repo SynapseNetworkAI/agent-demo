@@ -1,14 +1,20 @@
-"""工作流与引擎之间的接口。手写位置见 worker.py 和 executor.py，协议中不写业务逻辑。"""
+"""工作流与引擎之间的接口。调度与执行分别见 scheduling/runner.py 和 execution/executor.py，协议中不写业务逻辑。"""
 
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
-from .entities import (
-    AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, DeliveryOperation,
-    VerificationReport, WorkflowRun, WorkflowStep,
+from ..domain.entities import (
+    AttemptErrorCode,
+    AttemptFailure,
+    AttemptStatus,
+    Candidate,
+    DeliveryOperation,
+    VerificationReport,
+    WorkflowRun,
+    WorkflowStep,
 )
-from .errors import ExecutionInterrupted, ExecutorUnavailableError, HarnessFailure
+from ..domain.errors import ExecutorUnavailableError, HarnessFailure
 
 
 class WorkerOutcome(StrEnum):

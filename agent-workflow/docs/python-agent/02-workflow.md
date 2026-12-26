@@ -43,7 +43,7 @@ stateDiagram-v2
 
 ### 第一小时如何读懂枚举状态机
 
-打开 [state.py](../../src/agent_workflow/workflow/state.py) 和 [test_claim](../../tests/workflow/test_workflow_state.py)，先推导第一次领取。即使剩余修复次数为零，任务也能开始第一次执行。
+打开 [state.py](../../src/agent_workflow/workflow/domain/state.py) 和 [test_claim](../../tests/workflow/test_workflow_state.py)，先推导第一次领取。即使剩余修复次数为零，任务也能开始第一次执行。
 
 ```python
 from agent_workflow.workflow import WorkflowEvent, WorkflowState, transition
@@ -152,7 +152,7 @@ PY
 
 **观察领取前检查。** 先用 [执行器健康检查](../workflow-harness.md#health) 的 `--check` 模式观察 `initialize → health_check → close`。回到普通模式，让[离线测试](../../tests/workflow/test_health.py)中的执行器检查失败。确认 `claim` 没有执行，说明为什么不能把这次失败计入 `attempt_no`。用 [权限测试](../../tests/workflow/test_harness.py) 核对两种会话路径都只提交一次业务输入。
 
-**再跟进事务。** 步入 [SQLiteWorkerStore](../../src/agent_workflow/workflow/sqlite_worker.py) 的 `claim`，观察 `state.transition` 计算下一状态，再看事务如何保存它。用[临时库实验](../workflow-walkthrough.md#offline)区分状态计算和写入，再做[双连接竞争实验](../workflow-claim.md)。
+**再跟进事务。** 步入 [SQLiteWorkerStore](../../src/agent_workflow/workflow/persistence/sqlite_worker.py) 的 `claim`，观察 `state.transition` 计算下一状态，再看事务如何保存它。用[临时库实验](../workflow-walkthrough.md#offline)区分状态计算和写入，再做[双连接竞争实验](../workflow-claim.md)。
 
 ```mermaid
 flowchart TD
@@ -212,7 +212,7 @@ flowchart TD
 | t=35 | B 找到匹配的 `draft-17` 并完成 | 写入 1 行 |
 | t=40 | A 苏醒，用旧票据提交 | 更新 0 行，停止 |
 
-[WorkerStore 协议](../../src/agent_workflow/workflow/store.py) 已定义 `Lease`。`claim(run_id, step_id, worker, *, now, ttl)` 返回票据或 `None`。`finish(ticket, *, now, result)` 返回 `bool`。票据包含任务、步骤、持有人、代次、截止时间和领取后的任务版本。
+[WorkerStore 协议](../../src/agent_workflow/workflow/domain/store.py) 已定义 `Lease`。`claim(run_id, step_id, worker, *, now, ttl)` 返回票据或 `None`。`finish(ticket, *, now, result)` 返回 `bool`。票据包含任务、步骤、持有人、代次、截止时间和领取后的任务版本。
 
 - 领取时同时检查可领取状态、过期时间与原代次。授予时递增 `epoch`。当 `now >= lease_until` 时 A 不可续租，B 可以竞争领取。若 A 在 t=29 续租 30 秒，B 到 t=59 才可以接管。
 - 完成更新必须同时匹配任务、步骤、执行中状态、当前持有人、代次、任务版本和未过期条件。以受影响行数判断成功。工作流状态与步骤租约状态分开存。

@@ -7,12 +7,12 @@ from unittest.mock import create_autospec
 from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path, local_actor
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
-from agent_workflow.workflow.errors import ExecutorUnavailableError
-from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.worker import DefaultWorkflowRunner
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
+from agent_workflow.workflow.domain.errors import ExecutorUnavailableError
+from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.workflow.test_execution_journal import JournalFixture
 
 

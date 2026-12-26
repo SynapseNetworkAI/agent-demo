@@ -15,7 +15,7 @@
 | 把本次执行委托给 DeepSeek Harness | 选择 DeepSeek Harness SDK 适配器 | DeepSeek Harness 运行时 |
 | 把本次执行委托给 Codex | 选择 Codex SDK 适配器 | Codex 运行时 |
 
-[Model.decide](../../agent-harness/src/agent_harness/contracts.py) 只做一次模型决策，交回 `Call` 或 `Answer`。[AgentExecutor.execute](../src/agent_workflow/workflow/runner.py) 负责一次完整的执行步骤。第三方 Agent SDK 应接在后者。把它包进 `model.decide` 会让两个循环同时管理工具和历史，难以判断是哪一层发起了操作。
+[Model.decide](../../agent-harness/src/agent_harness/contracts.py) 只做一次模型决策，交回 `Call` 或 `Answer`。[AgentExecutor.execute](../src/agent_workflow/workflow/execution/contracts.py) 负责一次完整的执行步骤。第三方 Agent SDK 应接在后者。把它包进 `model.decide` 会让两个循环同时管理工具和历史，难以判断是哪一层发起了操作。
 
 ```mermaid
 flowchart TD
@@ -65,7 +65,7 @@ agent-demo/
 │       ├── api/                       FastAPI 与任务看板
 │       ├── workflow/                  Worker、租约、候选与执行记录
 │       ├── adapters/deepseek.py       官方 SDK 和持久会话
-│       ├── workflow/executor.py       自研 SDK 的适配器
+│       ├── workflow/execution/executor.py       自研 SDK 的适配器
 │       ├── bootstrap.py               仅导入选中的 SDK
 │       └── config.py、database.py      工作流配置解析与 SQLite 连接管理
 └── agent-harness/
@@ -86,7 +86,7 @@ agent-demo/
 
 ## 3. 两个 ID 的归属与绑定时机
 
-[任务创建](../src/agent_workflow/workflow/sqlite_tasks.py)只生成 Workflow 的逻辑编号。看板仍然得到 `run_id` 和 `session_id`，不会获得选择 SDK 会话的权限。首次执行时适配器不向 SDK 指定会话号。SDK 返回的编号在它自己的命名空间叫 `session_id`，在任务表中叫 `external_session_id`。
+[任务创建](../src/agent_workflow/workflow/persistence/sqlite_tasks.py)只生成 Workflow 的逻辑编号。看板仍然得到 `run_id` 和 `session_id`，不会获得选择 SDK 会话的权限。首次执行时适配器不向 SDK 指定会话号。SDK 返回的编号在它自己的命名空间叫 `session_id`，在任务表中叫 `external_session_id`。
 
 | 数据 | 示例 | 谁产生，谁使用 |
 | --- | --- | --- |
@@ -135,9 +135,9 @@ sequenceDiagram
     end
 ```
 
-[自研适配器](../src/agent_workflow/workflow/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。权限在 SDK 创建或恢复会话时确定。只有业务回答通过校验后才确认绑定。
+[自研适配器](../src/agent_workflow/workflow/execution/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。权限在 SDK 创建或恢复会话时确定。只有业务回答通过校验后才确认绑定。
 
-[执行日志](../src/agent_workflow/workflow/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
+[执行日志](../src/agent_workflow/workflow/persistence/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
 
 ## 4. 对照两个官方 Python SDK
 
@@ -174,7 +174,7 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 | 配置名 | Worker 事先装配的对象 | 依赖 |
 | --- | --- | --- |
 | `ds_v1` | [DeepSeekHarnessExecutor](../src/agent_workflow/adapters/deepseek.py) | 官方 `deepseek-harness-sdk==0.3.0rc2` 及其同版本运行时 |
-| `local_v1` | [EngineAgentExecutor](../src/agent_workflow/workflow/executor.py) | 工作区 `agent-harness`，已接入自研 SDK |
+| `local_v1` | [EngineAgentExecutor](../src/agent_workflow/workflow/execution/executor.py) | 工作区 `agent-harness`，已接入自研 SDK |
 | Codex | 设计预留 | 当前未注册，未知后端启动时报错 |
 
 [配置加载器](../src/agent_workflow/config.py) 读取部署设置。[工厂](../src/agent_workflow/bootstrap.py) 在领取前实例化一种适配器。不同执行配置可分别启动一个 Worker。创建事务将配置名保存到工单，重发请求复用原绑定。`next_step` 与 `claim` 使用相同的配置过滤条件。一个实例只会领自己支持的工单。更改默认值不会迁移旧会话。不兼容的配置请使用新名字，旧任务完成前保留其目录和旧配置。
@@ -183,7 +183,7 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 
 ### 5.1 执行器的生命周期
 
-[AgentExecutor 协议](../src/agent_workflow/workflow/runner.py) 让 [Worker](../src/agent_workflow/workflow/worker.py) 只关心四个操作。Worker 启动时尚未领到任务，无法确定该用哪张卡的目录。因此要区分**初始化执行器**和**初始化某张卡的 Harness**。
+[AgentExecutor 协议](../src/agent_workflow/workflow/execution/contracts.py) 让 [Worker](../src/agent_workflow/workflow/scheduling/runner.py) 只关心四个操作。Worker 启动时尚未领到任务，无法确定该用哪张卡的目录。因此要区分**初始化执行器**和**初始化某张卡的 Harness**。
 
 | 操作 | 时机 | 作用 |
 | --- | --- | --- |
@@ -249,7 +249,7 @@ health_check_interval = 60
 ./infra/start.sh worker --profile local_v1 --check
 ```
 
-- 官方版使用 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）。[探测代码](../src/agent_workflow/workflow/health.py) 带认证请求 [GET /models](https://api-docs.deepseek.com/zh-cn/api/list-models/)，HTTP 超时参数最多 5 秒，禁止跳转。不会发送测试提问。缺密钥、401、403、429、超时、空模型列表或响应格式异常都会失败，诊断不输出密钥和响应正文。
+- 官方版使用 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）。[探测代码](../src/agent_workflow/workflow/execution/health.py) 带认证请求 [GET /models](https://api-docs.deepseek.com/zh-cn/api/list-models/)，HTTP 超时参数最多 5 秒，禁止跳转。不会发送测试提问。缺密钥、401、403、429、超时、空模型列表或响应格式异常都会失败，诊断不输出密钥和响应正文。
 - 检查要求配置的 `model` 精确匹配 `data[].id`，包括大小写。请使用模型 ID（例如 `deepseek-flash`），不要填写模型展示名。未匹配会列出最多五个可用编号并在领取前报错。列表匹配仍无法保证推理权限和额度。执行后遇到配置拒绝，见[手动重试](execution-journal.md#manual-retry)。
 - 自研版检查会话库文件，再按自研 SDK 的模型配置探测服务。注入测试模型时跳过外部网络，当前尚未实现的 OpenAI 适配器会返回不可用。
 - `HealthMonitor` 使用单调时钟。同一个 Runner 在 0 秒检查失败，第 10 秒再次遇到候选时 `ensure_ready` 从缓存抛出相同原因的异常，第 60 秒可以再次检查。成功结果也按相同间隔复用。没有后台探测线程。当前命令每次只处理一步，重新启动进程会重新检查。关闭自动探测只影响普通调度。人工重排强制重新探测，网关必须提供匹配的模型列表。
@@ -279,5 +279,5 @@ ORDER BY t.step_id, t.attempt_no;
 
 - SDK 已保存、日志尚为 STARTED 时，按 `sdk_session_id` 和原工作目录核实上次调用。会话库和工作流库不共享事务，不能把缺少回执当成没有执行。
 - 已有 COMPLETED 而步骤尚未提交时，保留绑定与凭据。Worker 通过[采纳旧回执](execution-journal.md#adoption)补交已独立核实的结果，证据不足时暂停，不自动重发。
-- 旧文本时间库在停止 API 和 Worker 后运行 `../.venv/bin/python infra/init_db.py`，先备份再升级执行日志。未绑定任务不会自动重发。见[离线升级与恢复步骤](execution-journal.md)。
+- 首次使用时执行 `../.venv/bin/python infra/init_db.py` 初始化任务库。未绑定任务不会自动重发。见[执行日志与恢复步骤](execution-journal.md)。
 - 练习入口见[下一步](next-steps.md)。[本地两轮测试](../tests/workflow/executor_lab.py) 在临时库构造修复步骤。[官方 SDK 回放](../tests/workflow/runtime_lab.py) 另启进程恢复会话。自动创建修复步骤、受控 Git 写入和 PR 交付仍需实现。

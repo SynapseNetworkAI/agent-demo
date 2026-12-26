@@ -13,14 +13,14 @@ from deepseek_harness import RunResult
 from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import PermissionMode, load_settings
-from agent_workflow.workflow.runner import HealthCheckResult, WorkerOutcome
-from agent_workflow.workflow.entities import Candidate, StepStatus
-from agent_workflow.workflow.executor import CandidateReader
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.turn_store import ExecutionConflict
-from agent_workflow.workflow.worker import DefaultWorkflowRunner
+from agent_workflow.workflow.execution.contracts import HealthCheckResult, WorkerOutcome
+from agent_workflow.workflow.domain.entities import Candidate, StepStatus
+from agent_workflow.workflow.execution.executor import CandidateReader
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.persistence.turn_store import ExecutionConflict
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
 

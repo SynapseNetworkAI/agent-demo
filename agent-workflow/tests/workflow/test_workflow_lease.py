@@ -19,10 +19,10 @@ from threading import Barrier
 
 from agent_workflow.database import open_database
 from agent_workflow.db_time import db_time
-from agent_workflow.workflow.entities import StepKind, StepStatus, TaskSpec, WorkflowStep
-from agent_workflow.workflow.sqlite_tasks import SQLiteTaskStore
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowState
+from agent_workflow.workflow.domain.entities import StepKind, StepStatus, TaskSpec, WorkflowStep
+from agent_workflow.workflow.persistence.sqlite_tasks import SQLiteTaskStore
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowState
 
 from tests.sqlite_fixture import prepare_database
 

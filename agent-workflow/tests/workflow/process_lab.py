@@ -10,14 +10,14 @@ import unittest
 from dataclasses import replace
 from unittest.mock import create_autospec, patch
 
-from agent_workflow.workflow.entities import (
+from agent_workflow.workflow.domain.entities import (
     Candidate, CheckResult, StepKind, StepStatus, VerificationReport, Verdict,
     WorkflowRun, WorkflowStep,
 )
-from agent_workflow.workflow.runner import AgentExecutor, AgentResult, Verifier
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
-from agent_workflow.workflow.worker import ClaimedStep, DefaultWorkflowRunner
+from agent_workflow.workflow.execution.contracts import AgentExecutor, AgentResult, Verifier
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import Lease, RunSnapshot, StepResult, WorkerStore
+from agent_workflow.workflow.scheduling.runner import ClaimedStep, DefaultWorkflowRunner
 
 
 # 工单 17 的两个时刻。工单分类始终是“缺陷修复”，变化的是本次领取的步骤类型。

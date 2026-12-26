@@ -1,4 +1,4 @@
-"""第 06、07 题的仓储协议。Worker 的 SQLite 手写骨架见 sqlite_worker.py。
+"""第 06、07 题的仓储协议。Worker 的 SQLite 实现见 persistence/sqlite_worker.py。
 
 每个写方法对应一个短事务。一个方法内要么全部成功，要么全部回滚。
 模型请求、执行工具、测试、访问 Git 都放在事务外，避免长时间持有 SQLite 写锁。
@@ -8,8 +8,15 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .entities import (
-    AgentAttempt, Approval, Candidate, DeliveryOperation, OutboxEvent, TaskSpec,
-    VerificationReport, WorkflowRun, WorkflowStep,
+    AgentAttempt,
+    Approval,
+    Candidate,
+    DeliveryOperation,
+    OutboxEvent,
+    TaskSpec,
+    VerificationReport,
+    WorkflowRun,
+    WorkflowStep,
 )
 from .state import WorkflowEvent, WorkflowState
 

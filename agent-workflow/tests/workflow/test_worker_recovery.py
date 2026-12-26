@@ -3,14 +3,15 @@
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, StepStatus
-from agent_workflow.workflow.executor import CandidateReader
-from agent_workflow.workflow.runner import AgentExecutor, AttemptInterrupted, HealthCheckResult, WorkerOutcome
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.turn_store import ExecutionJournal
-from agent_workflow.workflow.worker import DefaultWorkflowRunner, LeaseHeartbeat
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, StepStatus
+from agent_workflow.workflow.execution.executor import CandidateReader
+from agent_workflow.workflow.execution.contracts import AgentExecutor, AttemptInterrupted, HealthCheckResult, WorkerOutcome
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
+from agent_workflow.workflow.scheduling.heartbeat import LeaseHeartbeat
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.workflow.test_execution_journal import JournalFixture
 
 

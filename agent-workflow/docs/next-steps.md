@@ -57,7 +57,7 @@
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.runtime_lab -v)
 ```
 
-在 [begin 和 complete](../src/agent_workflow/workflow/turn_store.py) 分别停下。第一轮发送前只有日志里的 `sdk_session_id`，确认结果后任务上才有 `external_session_id`。恢复时沿用这个值，不能传 `run.session_id`。对照[完整时序图](workflow-harness.md)观察两次执行。测试使用隔离的临时库和本机回放服务。
+在 [begin 和 complete](../src/agent_workflow/workflow/persistence/turn_store.py) 分别停下。第一轮发送前只有日志里的 `sdk_session_id`，确认结果后任务上才有 `external_session_id`。恢复时沿用这个值，不能传 `run.session_id`。对照[完整时序图](workflow-harness.md)观察两次执行。测试使用隔离的临时库和本机回放服务。
 
 ```mermaid
 flowchart TD
@@ -111,8 +111,8 @@ flowchart TD
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness.ExecutorTests.test_run_once_queues_verification_for_confirmed_candidate tests.workflow.test_workflow_finish -v)
 ```
 
-1. 在 [run_once](../src/agent_workflow/workflow/worker.py) 的 `if not self.store.finish(...)` 前对比 `work.ticket`、`heartbeat.stop()` 返回的 `ticket` 和 `result`，确认事件是 `PATCH_READY`，轮次和候选都有值。
-2. 步入 [finish](../src/agent_workflow/workflow/sqlite_worker.py)，对照 `run["confirmed_turn_id"]` 和 `result.turn_id`。观察同一事务里 `execute-1` 变为 `SUCCEEDED`，任务变为 `VERIFYING`，新步骤 `verify-1` 为 `PENDING`。
+1. 在 [run_once](../src/agent_workflow/workflow/scheduling/runner.py) 的 `if not self.store.finish(...)` 前对比 `work.ticket`、`heartbeat.stop()` 返回的 `ticket` 和 `result`，确认事件是 `PATCH_READY`，轮次和候选都有值。
+2. 步入 [finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py)，对照 `run["confirmed_turn_id"]` 和 `result.turn_id`。观察同一事务里 `execute-1` 变为 `SUCCEEDED`，任务变为 `VERIFYING`，新步骤 `verify-1` 为 `PENDING`。
 3. 在[事务测试](../tests/workflow/test_workflow_finish.py)里运行 `test_event_failure_rolls_back_candidate_and_verify_step`。最后一条 SQL 故意失败，退出事务后检查候选和验收步骤都已撤销，已确认的 Agent 轮次仍在。
 
 ## 第 4 步，把练习延伸到可交付任务

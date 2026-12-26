@@ -12,18 +12,17 @@
 
 ```toml
 [workflow]
-database = "data/workflow.sqlite3"
-workspace_root = "data/workspaces"
+data_root = "~/.agent_workflow/data"
 repositories = ["https://github.com/SynapseNetworkAI/agent-demo.git"]
 verification_image = "agent-workflow-check:local"
 ```
 
 - 添加项目时将完整地址追加到 `repositories`，重启 API 和 Worker。当前支持 github.com 的 HTTPS、`git@github.com:组织/仓库.git` 和 SSH URL。地址必须能用本机 Git 凭据访问。应用按小写的组织名与仓库名核对登记范围，下载使用任务中实际选择的协议。
-- [仓库输入校验](../src/agent_workflow/workflow/repository.py) 拒绝本机路径、嵌入令牌的 URL、任意主机和非法分支名。分支填 `main`、`master` 或 `release/1.0` 这样的短名。目标分支缺失时，Worker 在首次开发前尝试创建它，需要远端写权限。
+- [仓库输入校验](../src/agent_workflow/workflow/domain/repository.py) 拒绝本机路径、嵌入令牌的 URL、任意主机和非法分支名。分支填 `main`、`master` 或 `release/1.0` 这样的短名。目标分支缺失时，Worker 在首次开发前尝试创建它，需要远端写权限。
 - 本机单用户应用仅绑定回环地址。只登记受信任的项目和允许自动推送任务分支、创建草稿的仓库。任务内容与模型按需读取的源码可能发送给模型服务。文件编辑权限、Git 路径过滤和测试沙箱各有边界，无法替代对不受信任仓库的整机隔离。
 
 ```text
-data/workspaces/
+~/.agent_workflow/data/workspace/
 ├── repositories/<owner>/<repo>.git/        Git 裸仓库与任务私有引用
 ├── runs/<session_id>/<步骤和代次>-<随机值>/
 │   ├── index                              独立暂存区，仅控制程序使用
@@ -60,7 +59,7 @@ flowchart TD
 
 同机 Worker 对仓库缓存加文件锁。跨机器还要依靠 Git 的远端条件写入。命令中的 `--force-with-lease=refs/heads/codex/test01:` 最后一个冒号后故意留空，表示只有远端尚无该引用才能创建。若其他人已抢先创建，即使普通推送能快进也不移动对方分支。重新拉取实际目标后才记录基线。创建分支是发生在模型调用前的独立操作，后续任务失败不会自动删除已创建的分支。
 
-**职责划分**　[Worker](../src/agent_workflow/workflow/worker.py) 决定何时执行并在创建前复核租约。[工作区管理器](../src/agent_workflow/adapters/workspace.py) 管理路径、分支、检出和提交。模型负责理解需求、修改实现和编写测试。这样即使模型更换、网络超时或任务接管，分支选择和防覆盖规则仍然一致。模型回答中的分支名与 SHA 不能作为交付凭据。
+**职责划分**　[Worker](../src/agent_workflow/workflow/scheduling/runner.py) 决定何时执行并在创建前复核租约。[工作区管理器](../src/agent_workflow/adapters/workspace.py) 管理路径、分支、检出和提交。模型负责理解需求、修改实现和编写测试。这样即使模型更换、网络超时或任务接管，分支选择和防覆盖规则仍然一致。模型回答中的分支名与 SHA 不能作为交付凭据。
 
 ### 1.2 如何复用缓存
 
@@ -84,7 +83,7 @@ flowchart TD
 
 ## 2. 工单、步骤与会话
 
-一张卡的 `run_id` 和逻辑 `session_id` 全程不变。[SQLiteTaskStore.create](../src/agent_workflow/workflow/sqlite_tasks.py) 在一次事务中写入任务、开发步骤和提交事件。HTTP 202 只表示成功入队。Worker 每次 `run_once` 处理一步，`--watch` 持续读取队列。
+一张卡的 `run_id` 和逻辑 `session_id` 全程不变。[SQLiteTaskStore.create](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 在一次事务中写入任务、开发步骤和提交事件。HTTP 202 只表示成功入队。Worker 每次 `run_once` 处理一步，`--watch` 持续读取队列。
 
 | 步骤示例 | kind / purpose | 输入与权限 | 完成时留下的证据 |
 | --- | --- | --- | --- |
@@ -96,7 +95,7 @@ flowchart TD
 | deliver-1 | DELIVER | 只发布通过验收的版本 | 唯一 operation_id、PR 号和链接 |
 | reconcile-1 | RECONCILE | 仅在写入结果不明确时读取原操作 | 核对结果，不再发送创建请求 |
 
-开发、测试和修复共用 [AgentExecutor](../src/agent_workflow/workflow/runner.py) 协议以及同一个执行配置，使用各自的 SDK 会话。每次成功的会话号留在 `workflow_agent_turns.sdk_session_id`。进入写测试或修复前，清空工单上当前的 `external_session_id`。此后通过文件、提交与报告交接，避免让测试 Agent 直接沿用开发者的判断。技术重试仍属于原步骤。
+开发、测试和修复共用 [AgentExecutor](../src/agent_workflow/workflow/execution/contracts.py) 协议以及同一个执行配置，使用各自的 SDK 会话。每次成功的会话号留在 `workflow_agent_turns.sdk_session_id`。进入写测试或修复前，清空工单上当前的 `external_session_id`。此后通过文件、提交与报告交接，避免让测试 Agent 直接沿用开发者的判断。技术重试仍属于原步骤。
 
 ```mermaid
 flowchart TD
@@ -134,7 +133,7 @@ flowchart TD
 
 开发与测试都由模型完成，测试通过仅能证明已运行的断言成立。当前版本适用于依赖已就绪、可离线执行的 Python unittest 项目。没有覆盖 Node、Java、需要外部服务、需要任意子进程或要求复杂多包初始化的测试。不要把整仓测试通过等同于满足每一项自然语言需求。默认登记的本仓库是多包项目，部分集成测试需要回环网络或额外进程，可能在受限环境失败。优先用受信任的小型 Python 仓库试跑。
 
-[状态机](../src/agent_workflow/workflow/state.py) 只决定阶段。[finish](../src/agent_workflow/workflow/sqlite_worker.py) 和 [finish_stage](../src/agent_workflow/workflow/completion.py) 在事务中重查票据、报告与版本，释放租约，写入新状态、下一步和时间线。模型调用错误按[执行日志](execution-journal.md)分类。验收环境异常与 PR 核对有各自的步骤上限，默认 3 次，按领取代次退避。模型输出不决定是否重试。
+[状态机](../src/agent_workflow/workflow/domain/state.py) 只决定阶段。[finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 和 [finish_stage](../src/agent_workflow/workflow/persistence/completion.py) 在事务中重查票据、报告与版本，释放租约，写入新状态、下一步和时间线。模型调用错误按[执行日志](execution-journal.md)分类。验收环境异常与 PR 核对有各自的步骤上限，默认 3 次，按领取代次退避。模型输出不决定是否重试。
 
 ## 4. 为什么不需要 DeliveryPolicy
 

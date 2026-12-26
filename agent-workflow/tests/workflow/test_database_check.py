@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.worker import main
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
@@ -68,7 +68,7 @@ class WorkerDatabaseTests(unittest.TestCase):
         # 缩短测试连接的等待时间，不必等待生产连接默认的 5 秒。
         with closing(sqlite3.connect(self.path)) as writer, closing(sqlite3.connect(self.path, timeout=0)) as other:
             writer.execute("BEGIN IMMEDIATE")
-            with patch("agent_workflow.workflow.database_check.open_database", return_value=other):
+            with patch("agent_workflow.workflow.persistence.database_check.open_database", return_value=other):
                 self.assert_rejected("SQLITE_BUSY", "数据库正忙")
             self.assertTrue(writer.in_transaction)
 

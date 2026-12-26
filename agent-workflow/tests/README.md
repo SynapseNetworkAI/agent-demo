@@ -55,7 +55,7 @@ DeepSeek 归档测试需要本机 `zstd`，缺少命令时部分归档用例会�
 
 ## 第 05 题怎么跑
 
-先打开 [transition](../src/agent_workflow/workflow/state.py) 和 [WorkflowStateTests](workflow/test_workflow_state.py)，对照 `test_claim` 看任务被领取时如何从 `WorkflowState.PENDING` 进入 `WorkflowState.EXECUTING`。在 `agent-workflow/` 目录执行以下命令。
+先打开 [transition](../src/agent_workflow/workflow/domain/state.py) 和 [WorkflowStateTests](workflow/test_workflow_state.py)，对照 `test_claim` 看任务被领取时如何从 `WorkflowState.PENDING` 进入 `WorkflowState.EXECUTING`。在 `agent-workflow/` 目录执行以下命令。
 
 ```sh
 # 只跑一个方法
@@ -115,12 +115,12 @@ DeepSeek 归档测试需要本机 `zstd`，缺少命令时部分归档用例会�
 | 被测类或函数 | 测试文件 | 关注点 |
 | --- | --- | --- |
 | [工作流连接](../src/agent_workflow/database.py) / [离线建库](../infra/init_db.py) | [test_database.py](test_database.py) · [test_init_db.py](test_init_db.py) | 离线建表，运行时只打开已有文件并启用外键，Worker 领取前做只读结构预检 |
-| [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
-| [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
-| [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
-| [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/renew_lab.py](workflow/renew_lab.py) | 续租边界、最新票据、并发续租与接管、失败回滚 |
-| [LeaseHeartbeat / run_once](../src/agent_workflow/workflow/worker.py) | [workflow/heartbeat_lab.py](workflow/heartbeat_lab.py) | 独立续租、停止与写入并发、失租后跳过提交、异常清理 |
-| [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_finish.py](workflow/test_workflow_finish.py) | 执行凭据、候选登记、验收入队、重复提交与整批回滚 |
+| [transition / WorkflowState](../src/agent_workflow/workflow/domain/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
+| [worker.main](../src/agent_workflow/workflow/worker.py) / [DefaultWorkflowRunner](../src/agent_workflow/workflow/scheduling/runner.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
+| [SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |
+| [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | [workflow/renew_lab.py](workflow/renew_lab.py) | 续租边界、最新票据、并发续租与接管、失败回滚 |
+| [LeaseHeartbeat](../src/agent_workflow/workflow/scheduling/heartbeat.py) / [run_once](../src/agent_workflow/workflow/scheduling/runner.py) | [workflow/heartbeat_lab.py](workflow/heartbeat_lab.py) | 独立续租、停止与写入并发、失租后跳过提交、异常清理 |
+| [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | [workflow/test_workflow_finish.py](workflow/test_workflow_finish.py) | 执行凭据、候选登记、验收入队、重复提交与整批回滚 |
 | [工作流表](../sql/schema.sql) | [workflow/test_workflow_schema.py](workflow/test_workflow_schema.py) | 任务、逻辑会话编号和步骤的数据库约束 |
 | [FastAPI 路由和请求模型](../src/agent_workflow/api/main.py) | [api/test_task_api.py](api/test_task_api.py) | 接口参数和响应协议 |
 | [LocalTaskBoard](../src/agent_workflow/api/board.py) | [api/test_task_board.py](api/test_task_board.py) | 创建、重复提交和查询 |

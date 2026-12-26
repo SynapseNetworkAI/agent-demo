@@ -12,13 +12,16 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, call, create_autospec, patch
 
-from agent_workflow.workflow.errors import (
+from agent_workflow.workflow.domain.errors import (
     ConfigurationError, ExecutorUnavailableError, LeaseRenewalError, WorkflowDataError,
 )
-from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult, WorkerOutcome, WorkflowRunner
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.store import WorkerStore
-from agent_workflow.workflow.worker import DefaultWorkflowRunner, LeaseHeartbeat, PollingWorker, main
+from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult, WorkerOutcome, WorkflowRunner
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.store import WorkerStore
+from agent_workflow.workflow.scheduling.heartbeat import LeaseHeartbeat
+from agent_workflow.workflow.scheduling.polling import PollingWorker
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
+from agent_workflow.workflow.worker import main
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.process_lab import claimed
 from tests.workflow.test_workflow_lease import submit_task
@@ -100,17 +103,15 @@ class WorkerCommandTests(unittest.TestCase):
         config = root / "application.toml"
         config.write_text("""
 [workflow]
-database = "queue.db"
-workspace_root = "work"
+data_root = "data"
 [harness]
 default_profile = "ds_test"
 [harness.profiles.ds_test]
 backend = "deepseek_harness"
 model = "offline"
-home_root = "dsh"
 request_timeout_seconds = 10
 """, encoding="utf-8")
-        db = root / "queue.db"
+        db = root / "data/workflow.sqlite3"
         prepare_database(db)
         store = SQLiteWorkerStore(db, profile="ds_test")
 

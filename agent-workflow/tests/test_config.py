@@ -16,15 +16,13 @@ class WorkflowConfigTests(unittest.TestCase):
         config.parent.mkdir()
         config.write_text("""
 [workflow]
-database = "data/queue.db"
-workspace_root = "data/checkout"
+data_root = "data"
 repositories = ["git@github.com:DemoOrg/Example.git"]
 [harness]
 default_profile = "official"
 [harness.profiles.official]
 backend = "deepseek_harness"
 model = "offline"
-home_root = "data/dsh"
 request_timeout_seconds = 60
 """, encoding="utf-8")
         # 配置中没有 session 或 model 段，另一个项目的配置文件也可以不存在。
@@ -33,11 +31,12 @@ request_timeout_seconds = 60
             "AGENT_HARNESS_CONFIG": str(root / "missing.toml"),
         }):
             settings = load_settings()
-        self.assertEqual(settings.database, root / "data/queue.db")
+        self.assertEqual(settings.data_root, root / "data")
+        self.assertEqual(settings.database, root / "data/workflow.sqlite3")
         profile = settings.profile()
         self.assertIsInstance(profile, DeepSeekProfile)
         self.assertEqual(profile.home_root, root / "data/dsh")
-        self.assertEqual(settings.workspace_root, root / "data/checkout")
+        self.assertEqual(settings.workspace_root, root / "data/workspace")
         self.assertEqual(profile.workspace_root, settings.workspace_root)
         self.assertEqual(settings.repositories, ("git@github.com:DemoOrg/Example.git",))
         self.assertEqual(settings.slugs, ("demoorg/example",))
@@ -46,12 +45,72 @@ request_timeout_seconds = 60
         self.assertEqual(profile.health_check_interval, 60)
         self.assertFalse((root / "data").exists())
 
+    def test_tilde_is_expanded_once_for_all_consumers_without_creating_directories(self):
+        # 只借用项目的配置格式。临时 HOME 中不应因为 import 或读取配置就出现空库。
+        home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = home / "custom.toml"
+        path.write_text("""
+[workflow]
+data_root = "~/.agent_workflow/data"
+[harness]
+default_profile = "ds"
+[harness.profiles.ds]
+backend = "deepseek_harness"
+model = "offline"
+request_timeout_seconds = 10
+""", encoding="utf-8")
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            settings = load_settings(path)
+        base = home / ".agent_workflow/data"
+        self.assertEqual(settings.data_root, base)
+        self.assertEqual(settings.database, base / "workflow.sqlite3")
+        self.assertEqual(settings.workspace_root, base / "workspace")
+        self.assertEqual(settings.profile().workspace_root, settings.workspace_root)
+        self.assertEqual(settings.profile().home_root, base / "dsh")
+        self.assertFalse(base.exists())
+
+    def test_old_paths_cannot_silently_select_another_database_or_archive(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "custom.toml"
+        for workflow, profile in [('database = "old.db"', ''), ('workspace_root = "old"', ''),
+                                  ('', 'home_root = "old"')]:
+            with self.subTest(workflow=workflow, profile=profile):
+                path.write_text(f"""
+[workflow]
+data_root = "new"
+{workflow}
+[harness]
+default_profile = "ds"
+[harness.profiles.ds]
+backend = "deepseek_harness"
+model = "offline"
+request_timeout_seconds = 10
+{profile}
+""", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "data_root"):
+                    load_settings(path)
+
+    def test_storage_cannot_redirect_to_another_subdirectory(self):
+        # 启动前拒绝重叠路径。不能让可写的工作树通过符号链接指向历史会话。
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (root / "data").mkdir()
+        (root / "data/workspace").symlink_to(root / "data/dsh", target_is_directory=True)
+        config = root / "custom.toml"
+        config.write_text("""
+[workflow]
+data_root = "data"
+[harness]
+default_profile = "local"
+[harness.profiles.local]
+backend = "local"
+""", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            load_settings(config)
+
     def test_each_profile_has_independent_permissions_and_health_policy(self):
         path = Path(self.enterContext(TemporaryDirectory())) / "custom.toml"
         path.write_text("""
 [workflow]
-database = "queue.db"
-workspace_root = "work"
+data_root = "data"
 [harness]
 default_profile = "official"
 [harness.profiles.local]
@@ -60,7 +119,6 @@ health_check_interval = 9
 [harness.profiles.official]
 backend = "deepseek_harness"
 model = "test"
-home_root = "home"
 request_timeout_seconds = 60
 permission_mode = "workspace-write"
 health_check_enabled = false
@@ -78,8 +136,7 @@ health_check_interval = 20
         path = Path(self.enterContext(TemporaryDirectory())) / "local.toml"
         path.write_text("""
 [workflow]
-database = "queue.db"
-workspace_root = "work"
+data_root = "data"
 [harness]
 default_profile = "local"
 [harness.profiles.local]
@@ -94,22 +151,20 @@ permission_mode = "read-only"
         # 使用独立的配置，开发者修改自己的权限和探测间隔后也能重复运行。
         template = """
 [workflow]
-database = "queue.db"
-workspace_root = "work"
+data_root = "data"
 [harness]
 default_profile = "official"
 [harness.profiles.official]
 backend = "deepseek_harness"
 model = "test"
-home_root = "home"
 request_timeout_seconds = 60
 permission_mode = "read-only"
 health_check_enabled = true
 health_check_interval = 60
 """
         for original, invalid, field in (
-            ('workspace_root = "work"', 'workspace_root = ""', "workflow.workspace_root"),
-            ('workspace_root = "work"', 'workspace_root = "."', "workflow.workspace_root"),
+            ('data_root = "data"', 'data_root = ""', "workflow.data_root"),
+            ('data_root = "data"', 'data_root = "."', "workflow.data_root"),
             ('"read-only"', '"danger-full-access"', "permission_mode"),
             ('"read-only"', '"typo"', "permission_mode"),
             ("health_check_enabled = true", 'health_check_enabled = "false"', "health_check_enabled"),

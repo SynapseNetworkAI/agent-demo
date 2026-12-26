@@ -72,7 +72,7 @@ A 每个成功任务摊销 2.00，B 为 2.30。B 最终通过率增加 5 个百�
 
 从[手写 `_process` 到接通引擎](../workflow-process.md)开始。先用两个独立的步骤快照练习分派，再用同一工单的历史消息验证 `turn_id` 和会话保存顺序。
 
-从 [LocalTaskBoard.submit](../../src/agent_workflow/api/board.py) 创建任务并返回 `run_id`。复用[第 06 题调试过的调用链](../workflow-worker.md#debug)。拿到有效的 `ClaimedStep` 后，在 [DefaultWorkflowRunner](../../src/agent_workflow/workflow/worker.py) 手写 `_process → _execute`，在集成测试中用 [EngineAgentExecutor](../../src/agent_workflow/workflow/executor.py) 装配执行器，使用普通 `run_once(worker)` 接入引擎。下图描述多次单步调用的完整生命周期。恢复时重新读取持久状态，不能依赖上一次进程里的局部变量。
+从 [LocalTaskBoard.submit](../../src/agent_workflow/api/board.py) 创建任务并返回 `run_id`。复用[第 06 题调试过的调用链](../workflow-worker.md#debug)。拿到有效的 `ClaimedStep` 后，在 [DefaultWorkflowRunner](../../src/agent_workflow/workflow/scheduling/runner.py) 手写 `_process → _execute`，在集成测试中用 [EngineAgentExecutor](../../src/agent_workflow/workflow/execution/executor.py) 装配执行器，使用普通 `run_once(worker)` 接入引擎。下图描述多次单步调用的完整生命周期。恢复时重新读取持久状态，不能依赖上一次进程里的局部变量。
 
 ```mermaid
 flowchart TD

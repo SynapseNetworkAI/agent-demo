@@ -17,9 +17,9 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from agent_workflow.database import open_database
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.store import StepResult
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.domain.store import StepResult
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
 

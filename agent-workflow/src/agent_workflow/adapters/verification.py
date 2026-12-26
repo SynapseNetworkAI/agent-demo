@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from ..workflow.entities import Candidate, CheckResult, VerificationReport, Verdict, WorkflowRun
+from ..workflow.domain.entities import Candidate, CheckResult, VerificationReport, Verdict, WorkflowRun
 from .workspace import WorkspaceManager, git
 
 # 只由受信任的 Worker 选择命令。忽略仓库中的启动脚本和用户 site，逐个发现标准库测试。

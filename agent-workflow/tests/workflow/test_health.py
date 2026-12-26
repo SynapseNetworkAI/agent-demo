@@ -16,13 +16,14 @@ from agent_harness import AgentHarness
 from agent_harness.config import get_settings as harness_settings
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import load_settings
-from agent_workflow.workflow.errors import ExecutorUnavailableError
-from agent_workflow.workflow.executor import EngineAgentExecutor
-from agent_workflow.workflow.health import HealthMonitor, check_model_service
-from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.turn_store import ExecutionJournal
-from agent_workflow.workflow.worker import DefaultWorkflowRunner, main
+from agent_workflow.workflow.domain.errors import ExecutorUnavailableError
+from agent_workflow.workflow.execution.executor import EngineAgentExecutor
+from agent_workflow.workflow.execution.health import HealthMonitor, check_model_service
+from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
+from agent_workflow.workflow.worker import main
 from tests.config_fixture import prepare_session_database
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
@@ -33,7 +34,7 @@ DOWN = HealthCheckResult(False, "服务暂时不可用")
 
 class ModelProbeTests(unittest.TestCase):
     def setUp(self):
-        self.get = self.enterContext(patch("agent_workflow.workflow.health.httpx.get"))
+        self.get = self.enterContext(patch("agent_workflow.workflow.execution.health.httpx.get"))
         self.enterContext(patch.dict(os.environ, {"PROBE_TEST_KEY": "offline-secret"}))
 
     def probe(self):
@@ -147,7 +148,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
                          api_key_env="LOCAL_TEST_KEY", base_url="https://local.invalid", model="custom"))
         executor = EngineAgentExecutor(harness=AgentHarness(settings=config),
                                        journal=ExecutionJournal(self.settings.database), now_ms=lambda: 100)
-        with patch("agent_workflow.workflow.executor.check_model_service", return_value=UP) as probe, \
+        with patch("agent_workflow.workflow.execution.executor.check_model_service", return_value=UP) as probe, \
                 patch.object(AgentHarness, "start_session") as start:
             executor.initialize()
             self.assertFalse(executor.health_check().healthy)  # 只报告缺库，不在线建库。
@@ -169,7 +170,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         config = replace(config, session=session, model=replace(config.model, provider="openai"))
         executor = EngineAgentExecutor(harness=AgentHarness(settings=config),
                                        journal=ExecutionJournal(self.settings.database), now_ms=lambda: 100)
-        with patch("agent_workflow.workflow.executor.check_model_service") as probe:
+        with patch("agent_workflow.workflow.execution.executor.check_model_service") as probe:
             # 尚未实现的 OpenAI 适配器没有可执行的 decide，不能只凭模型列表领取任务。
             self.assertFalse(executor.health_check().healthy)
             model = Mock()

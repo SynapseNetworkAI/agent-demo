@@ -3,9 +3,9 @@
 from collections.abc import Callable
 
 from .config import DeepSeekProfile, Profile, WorkflowSettings
-from .workflow.errors import ConfigurationError
-from .workflow.runner import AgentExecutor
-from .workflow.turn_store import ExecutionJournal
+from .workflow.domain.errors import ConfigurationError
+from .workflow.execution.contracts import AgentExecutor
+from .workflow.persistence.turn_store import ExecutionJournal
 
 
 def create_executor(settings: WorkflowSettings, profile: Profile,
@@ -23,7 +23,7 @@ def create_executor(settings: WorkflowSettings, profile: Profile,
         from agent_harness import AgentHarness
     except ModuleNotFoundError as exc:
         raise ConfigurationError("请安装 agent-workflow 的 local 可选依赖") from exc
-    from .workflow.executor import EngineAgentExecutor
+    from .workflow.execution.executor import EngineAgentExecutor
 
     # 工厂只负责装配。执行器的统一 initialize 入口负责检查 SDK 持久化与隔离要求。
     try:

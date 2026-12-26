@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..config import DeepSeekProfile, LocalProfile, WorkflowSettings
-from ..workflow.entities import TurnReference
+from ..workflow.domain.entities import TurnReference
 from .deepseek_archive import turn_events
 
 

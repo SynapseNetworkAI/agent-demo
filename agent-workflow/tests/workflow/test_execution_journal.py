@@ -11,11 +11,11 @@ from threading import Barrier
 
 from agent_workflow.database import open_database
 from agent_workflow.db_time import db_time
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
-from agent_workflow.workflow.recovery import RetryPolicy
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowState
-from agent_workflow.workflow.turn_store import ExecutionConflict, ExecutionJournal
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
+from agent_workflow.workflow.domain.recovery import RetryPolicy
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowState
+from agent_workflow.workflow.persistence.turn_store import ExecutionConflict, ExecutionJournal
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
 

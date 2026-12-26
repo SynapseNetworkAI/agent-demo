@@ -1,6 +1,7 @@
-"""验证 Worker 入口只消费已提交的任务，每次启动最多执行一个步骤。"""
+"""验证 Worker 的启动方式，以及单次调度只消费一个已提交步骤。"""
 
 import os
+import runpy
 import subprocess
 import sys
 import unittest
@@ -13,16 +14,19 @@ from agent_harness.config import SessionConfig, get_settings as harness_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.harness import AgentHarness
 from agent_harness.session import SessionManager
+from agent_workflow.adapters.workspace import WorkspaceManager, git
 from agent_workflow.config import get_settings
-from agent_workflow.workflow import state
-from agent_workflow.workflow.entities import StepStatus, WorkflowStep
-from agent_workflow.workflow.executor import EngineAgentExecutor
-from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult, WorkerOutcome
-from agent_workflow.workflow.turn_store import ExecutionJournal
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import StepResult, WorkerStore
-from agent_workflow.workflow.worker import DefaultWorkflowRunner, LeasePolicy, main
+from agent_workflow.workflow.domain import state
+from agent_workflow.workflow.domain.entities import StepStatus, WorkflowStep
+from agent_workflow.workflow.execution.executor import EngineAgentExecutor
+from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult, WorkerOutcome
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import StepResult, WorkerStore
+from agent_workflow.workflow.scheduling.heartbeat import LeasePolicy
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
+from agent_workflow.workflow.worker import main
 from tests.config_fixture import prepare_session_database
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
@@ -74,9 +78,33 @@ class WorkerEntryTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         return subprocess.run(
             [sys.executable, "-B", *args], cwd=root, check=True, timeout=10,
-            env={**os.environ, "PYTHONPATH": str(root / "src")},
+            env={**os.environ, "HOME": str(self.path.parent), "PYTHONPATH": str(root / "src")},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         ).stdout
+
+    def test_direct_script_defaults_to_watch_and_honors_explicit_checks(self):
+        # 以 PyCharm 脚本方式加载真实入口，拦截轮询和单步执行，不接触开发队列。
+        script = Path(__file__).resolve().parents[2] / "src/agent_workflow/workflow/worker.py"
+        settings = replace(get_settings(), database=self.path)
+        self.enterContext(patch("agent_workflow.config.get_settings", return_value=settings))
+        factory = self.enterContext(patch("agent_workflow.bootstrap.create_executor", return_value=self.executor))
+        loop = self.enterContext(patch("agent_workflow.workflow.scheduling.polling.PollingWorker.run_forever"))
+        once = self.enterContext(patch.object(DefaultWorkflowRunner, "run_once"))
+        self.enterContext(patch("logging.basicConfig"))
+        with patch.object(sys, "argv", [str(script)]):
+            runpy.run_path(str(script), run_name="__main__")
+        loop.assert_called_once()
+        self.executor.close.assert_called_once()
+
+        # 显式诊断参数优先，不能因为默认轮询而初始化 SDK 或启动第二次循环。
+        with patch.object(sys, "argv", [str(script), "--check-db"]), patch("builtins.print") as output:
+            runpy.run_path(str(script), run_name="__main__")
+        output.assert_called_once()
+        self.assertIn("数据库检查通过", output.call_args.args[0])
+        factory.assert_called_once()
+        loop.assert_called_once()
+        once.assert_not_called()
+        self.assertEqual(self.store.get(self.old), self.before)
 
     def test_database_override_only_changes_the_workflow_store(self):
         # 在真正调度前停下，检查 --database 只影响任务库。
@@ -114,7 +142,14 @@ class WorkerEntryTests(unittest.TestCase):
         model.meter = None
         model.decide.return_value = Answer("已分析")
         harness = AgentHarness(settings=replace(harness_settings(), session=config), model=model)
-        settings = replace(get_settings(), database=self.path, default_profile="local_v1")
+        # --database 不改变 Git 缓存和归档的路径。用临时根目录和本地仓库隔离所有写入。
+        root = self.path.parent.resolve()
+        remote = root / "origin"
+        remote.mkdir()
+        git(remote, "init", "-b", "main")
+        git(remote, "commit", "--allow-empty", "-m", "base")
+        self.enterContext(patch.object(WorkspaceManager, "remote", return_value=str(remote)))
+        settings = replace(get_settings(), database=self.path, data_root=root, default_profile="local_v1")
         with patch("agent_workflow.workflow.worker.get_settings", return_value=settings), \
                 patch("agent_harness.AgentHarness", return_value=harness), \
                 patch.object(state, "transition", wraps=state.transition) as transition:

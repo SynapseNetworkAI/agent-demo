@@ -11,12 +11,12 @@ from deepseek_harness.errors import HarnessError
 from deepseek_harness_runtime import resolve_bundled_launch_args
 
 from ..config import DeepSeekProfile, PermissionMode
-from ..workflow.entities import WorkflowRun, WorkflowStep
-from ..workflow.errors import ConfigurationError, HarnessFailure
-from ..workflow.executor import CandidateReader, confirm_result, interrupted_input
-from ..workflow.health import check_model_service
-from ..workflow.runner import AgentResult, AttemptInterrupted, HealthCheckResult
-from ..workflow.turn_store import ExecutionJournal
+from ..workflow.domain.entities import WorkflowRun, WorkflowStep
+from ..workflow.domain.errors import ConfigurationError, HarnessFailure
+from ..workflow.execution.executor import CandidateReader, confirm_result, interrupted_input
+from ..workflow.execution.health import check_model_service
+from ..workflow.execution.contracts import AgentResult, AttemptInterrupted, HealthCheckResult
+from ..workflow.persistence.turn_store import ExecutionJournal
 from .deepseek_failure import describe_failure
 
 

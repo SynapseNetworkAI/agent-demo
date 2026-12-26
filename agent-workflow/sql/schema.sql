@@ -1,7 +1,6 @@
--- SQLite 离线初始化。在 agent-workflow/ 执行以下两条命令。
--- mkdir -p data
--- sqlite3 -bail data/workflow.sqlite3 < sql/schema.sql
--- 旧库先在 agent-workflow 目录离线运行 ../.venv/bin/python infra/init_db.py，直接执行此 SQL 不迁移旧主键。
+-- 在 agent-workflow/ 离线初始化，自动读取 workflow.data_root 并设置文件权限。
+-- ../.venv/bin/python infra/init_db.py
+-- 默认数据库为 ~/.agent_workflow/data/workflow.sqlite3。
 -- 同版本可重复执行，保留已有记录。只补齐缺失的表和索引，刷新字段说明视图。
 -- 在 DBeaver 中打开视图 column_descriptions，或按表名查询。
 -- SELECT * FROM column_descriptions WHERE table_name = 'workflow_steps' ORDER BY ordinal_position;
@@ -11,8 +10,7 @@ BEGIN IMMEDIATE;
 
 -- 绝对时间统一存为 UTC+08:00 的 YYYY-MM-DD HH:MM:SS 文本，固定宽度可直接排序。
 -- CHECK 对照 SQLite 规范化后的日期，拒绝数字时间戳和无效日期。可选字段仍允许 NULL。
--- 旧版整数库请先离线运行 infra/migrate_timestamps.py，CREATE TABLE IF NOT EXISTS 不改变已有列类型。
--- 任务实体见 workflow/entities.py。WorkflowRun 从 TaskSpec 继承七个任务输入字段。
+-- 任务实体见 workflow/domain/entities.py。WorkflowRun 从 TaskSpec 继承七个任务输入字段。
 -- 一张任务卡对应一个工作流实例，run_id 同时作为看板任务编号。
 -- session_id 为跨 SDK 的逻辑标识，任务提交不需要创建或访问会话表。
 CREATE TABLE IF NOT EXISTS workflow_runs (

@@ -15,14 +15,14 @@ from agent_workflow.api.board import LocalTaskBoard
 from agent_workflow.adapters.github import GitHubDraftGateway
 from agent_workflow.adapters.verification import TestVerifier, IsolatedTests, _RUNNER
 from agent_workflow.adapters.workspace import WorkspaceError, WorkspaceManager, git
-from agent_workflow.workflow.entities import StepKind, StepPurpose, TaskSpec, Verdict
-from agent_workflow.workflow.executor import confirm_result
-from agent_workflow.workflow.repository import Repository, branch
-from agent_workflow.workflow.runner import HealthCheckResult, WorkerOutcome
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowState
-from agent_workflow.workflow.turn_store import ExecutionJournal
-from agent_workflow.workflow.worker import DefaultWorkflowRunner
+from agent_workflow.workflow.domain.entities import StepKind, StepPurpose, TaskSpec, Verdict
+from agent_workflow.workflow.execution.executor import confirm_result
+from agent_workflow.workflow.domain.repository import Repository, branch
+from agent_workflow.workflow.execution.contracts import HealthCheckResult, WorkerOutcome
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowState
+from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
+from agent_workflow.workflow.scheduling.runner import DefaultWorkflowRunner
 from tests.sqlite_fixture import prepare_database
 
 

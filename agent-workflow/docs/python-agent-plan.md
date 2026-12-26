@@ -19,7 +19,7 @@
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
-| 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
+| 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
 | 8 | `store.finish` → `run_once` | `finish` 接受结果后按事件返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`，拒绝旧票据时返回 `LEASE_LOST` |
 | 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
@@ -141,7 +141,7 @@ flowchart TD
 | 任务和验收 | [工作流八表](../sql/schema.sql) 与 [会话三表](../../agent-harness/sql/schema.sql) 分库管理 | 从[看板接入指南](fastapi-workflow.md)理解任务、会话、步骤与审批的关系，业务实现留作练习 |
 | 后台执行 | [领取与并发测试](workflow-claim.md) · [Worker 手写指南](workflow-worker.md) | 从 `main → run_once → _claim_one` 进入仓储，沿[手写顺序](#worker-path)逐步接通执行与交付 |
 
-第 05 题已有[枚举状态机](../src/agent_workflow/workflow/state.py)和[单元测试](../tests/workflow/test_workflow_state.py)。后续模块按需创建，每次选一个失败用例，再实现一个最小方法。用 Python 标准库的 `dataclasses`、`enum`、`sqlite3`、`unittest.mock` 和 `tempfile` 即可。
+第 05 题已有[枚举状态机](../src/agent_workflow/workflow/domain/state.py)和[单元测试](../tests/workflow/test_workflow_state.py)。后续模块按需创建，每次选一个失败用例，再实现一个最小方法。用 Python 标准库的 `dataclasses`、`enum`、`sqlite3`、`unittest.mock` 和 `tempfile` 即可。
 
 ```text
 agent-demo/

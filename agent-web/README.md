@@ -8,7 +8,7 @@
 
 ## 启动
 
-在仓库根目录打开两个终端。先启动后端。项目默认数据库为 `agent-workflow/data/workflow.sqlite3`，自定义路径请按 [application.toml](../agent-workflow/config/application.toml) 中的 `workflow.database` 调整。建表脚本可以离线重复执行。
+在仓库根目录打开两个终端。先启动后端。项目默认数据库为 `~/.agent_workflow/data/workflow.sqlite3`，自定义路径请按 [application.toml](../agent-workflow/config/application.toml) 中的 `workflow.data_root` 调整。建表脚本可以离线重复执行。
 
 ```sh
 uv sync --locked --all-packages --all-extras --python 3.12

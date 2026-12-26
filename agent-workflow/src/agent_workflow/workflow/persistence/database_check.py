@@ -6,14 +6,19 @@ from contextlib import closing
 from dataclasses import fields
 from pathlib import Path
 
-from ..database import open_database
-from ..db_time import TIME_COLUMNS
-from .entities import (
-    AgentAttempt, Approval, Candidate, DeliveryOperation, OutboxEvent, VerificationReport,
-    WorkflowRun, WorkflowStep,
+from ...database import open_database
+from ...db_time import TIME_COLUMNS
+from ..domain.entities import (
+    AgentAttempt,
+    Approval,
+    Candidate,
+    DeliveryOperation,
+    OutboxEvent,
+    VerificationReport,
+    WorkflowRun,
+    WorkflowStep,
 )
-from .errors import DatabaseCheckError
-
+from ..domain.errors import DatabaseCheckError
 
 # 复用仓储读取时构造的实体，避免维护两份同样的字段清单。表名是程序常量。
 _TABLES = {

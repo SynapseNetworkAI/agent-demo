@@ -1,5 +1,6 @@
 """从独立目录执行本项目的离线建库脚本，确认不会污染其他项目的数据库。"""
 
+import os
 import sqlite3
 import subprocess
 import sys
@@ -7,6 +8,9 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from tests.workflow.test_workflow_lease import submit_task
 
 
 class InitDatabaseTests(unittest.TestCase):
@@ -20,6 +24,34 @@ class InitDatabaseTests(unittest.TestCase):
             [sys.executable, str(self.script), "--database", str(self.database)],
             cwd=self.root, capture_output=True, text=True, timeout=10,
         )
+
+    def test_init_api_and_worker_share_the_configured_root(self):
+        # 从项目外的 cwd 执行，确认三个进程都读同一份配置，且不会把相对路径拼到 cwd 下。
+        config = self.root / "部署/config/application.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("""
+[workflow]
+data_root = "本地 数据"
+[harness]
+default_profile = "local"
+[harness.profiles.local]
+backend = "local"
+""", encoding="utf-8")
+        database = config.parents[1].resolve() / "本地 数据/workflow.sqlite3"
+        env = {**os.environ, "AGENT_WORKFLOW_CONFIG": str(config),
+               "PYTHONPATH": str(self.script.parents[1] / "src")}
+        for args in ([str(self.script)],
+                     ["-c", "from agent_workflow.api.main import database_path; print(database_path())"],
+                     ["-m", "agent_workflow.workflow.worker", "--check-db"]):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", *args], cwd=self.root, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(str(database), result.stdout)
+        self.assertTrue(database.is_file())
+        self.assertFalse((self.root / "本地 数据").exists())
+        self.assertFalse((database.parent / "dsh").exists())
+        self.assertFalse((database.parent / "workspace").exists())
 
     def test_column_descriptions_match_every_business_column(self):
         # 仅在临时库中对照真实字段。新增列时若漏写、重写或写错序号，测试就会失败。
@@ -52,55 +84,27 @@ class InitDatabaseTests(unittest.TestCase):
             "workflow_reports", "workflow_approvals", "workflow_operations", "workflow_outbox",
         })
 
-    def test_adds_sdk_receipt_to_existing_database_and_keeps_first_binding(self):
-        # 还原旧版复合主键，连同早期没有 sdk_session_id 的情况一起测试。
-        schema = (self.script.parents[1] / "sql/schema.sql").read_text(encoding="utf-8")
-        schema = "\n".join(line for line in schema.splitlines() if not line.strip().startswith(
-            ("max_attempts INTEGER", "next_retry_at TEXT", "CHECK (next_retry_at IS NULL")
-        ))
+    def test_reinitializing_preserves_current_tasks_without_creating_backups(self):
+        self.assertEqual(self.initialize().returncode, 0)
+        store = SQLiteWorkerStore(self.database)
+        run_id = submit_task(store, "existing", now=1000)
+        before = store.get(run_id)
+        result = self.initialize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(store.get(run_id), before)
+        self.assertFalse((self.root / "backups").exists())
+
+    def test_incompatible_table_is_rejected_without_rebuilding_it(self):
+        # 重复执行建库脚本只补齐缺失的对象，不应接管或重写已有业务数据。
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.executescript(schema)
-            db.executescript("""
-                DROP VIEW column_descriptions;
-                DROP TABLE workflow_agent_turns;
-                CREATE TABLE workflow_agent_turns (
-                    run_id INTEGER, step_id TEXT, turn_id TEXT NOT NULL UNIQUE, epoch INTEGER,
-                    status TEXT, external_turn INTEGER, prompt_chars INTEGER, answer_chars INTEGER,
-                    started_at TEXT, completed_at TEXT, PRIMARY KEY(run_id, step_id)
-                );
-                INSERT INTO workflow_runs(session_id, external_session_id, harness_profile, submitted_by,
-                    request_id, title, criteria, kind, priority, agent, repository, target_branch,
-                    created_at, updated_at)
-                VALUES ('wf17','sdk17','ds_v1','tester','r','检查','通过','测试','中','Code Agent',
-                        'agent-demo','main','2026-12-25 09:00:00','2026-12-25 09:00:00');
-                INSERT INTO workflow_steps(run_id, step_id, kind, created_at, updated_at)
-                    SELECT run_id,'execute-1','EXECUTE',created_at,updated_at FROM workflow_runs;
-                INSERT INTO workflow_agent_turns(run_id, step_id, turn_id, epoch, status, prompt_chars, started_at)
-                    SELECT run_id,step_id,'track',1,'STARTED',2,created_at FROM workflow_steps;
-                INSERT INTO workflow_steps(run_id, step_id, kind, created_at, updated_at)
-                    SELECT run_id,'execute-2','EXECUTE',created_at,updated_at FROM workflow_runs;
-                INSERT INTO workflow_agent_turns
-                    SELECT run_id,'execute-2','confirmed',3,'COMPLETED',7,2,3,created_at,updated_at FROM workflow_runs;
-            """)
-        for _ in range(2):
-            result = self.initialize()
-            self.assertEqual(result.returncode, 0, result.stderr)
-        with closing(sqlite3.connect(self.database)) as db:
-            self.assertEqual(db.execute("""
-                SELECT session_id, external_session_id, sdk_session_id, t.status, t.invocation_id,
-                       t.turn_id, t.attempt_no, t.epoch, t.harness_profile, t.worker_id, t.external_turn
-                FROM workflow_runs JOIN workflow_agent_turns t USING (run_id) ORDER BY t.step_id
-            """).fetchall(), [
-                ("wf17", "sdk17", "sdk17", "STARTED", "track", None, 1, 1, "ds_v1", None, None),
-                ("wf17", "sdk17", "sdk17", "COMPLETED", "confirmed", "confirmed", 1, 3, "ds_v1", None, 7),
-            ])
-            self.assertEqual(db.execute("SELECT DISTINCT max_attempts, next_retry_at FROM workflow_steps")
-                             .fetchall(), [(3, None)])
-        # 第二次运行无需重建或再备份。备份必须保留旧版尚未确认的临时编号。
-        backup, = (self.root / "backups").glob("*.sqlite3")
-        with closing(sqlite3.connect(backup)) as db:
-            self.assertEqual(db.execute("SELECT turn_id FROM workflow_agent_turns WHERE status='STARTED'")
-                             .fetchone(), ("track",))
+            db.execute("CREATE TABLE workflow_agent_turns (turn_id TEXT)")
+            db.execute("INSERT INTO workflow_agent_turns VALUES ('keep')")
+        before = self.database.read_bytes()
+        result = self.initialize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invocation_id", result.stderr)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertFalse((self.root / "backups").exists())
 
     def test_offline_initialization_rejects_missing_turn_id(self):
         # 模拟已有表缺字段。离线检查应发现问题，避免把损坏的库当作初始化成功。

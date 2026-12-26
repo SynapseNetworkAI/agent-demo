@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from agent_workflow.db_time import db_time
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
-from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowState
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
+from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.domain.state import WorkflowState
 from tests.workflow.test_execution_journal import JournalFixture
 from tests.workflow.test_workflow_lease import submit_task
 

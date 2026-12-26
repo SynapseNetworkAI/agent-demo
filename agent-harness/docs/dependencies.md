@@ -14,4 +14,4 @@
 
 ## 看板的依赖边界
 
-[领域实体与工作流协议](../../agent-workflow/src/agent_workflow/workflow/entities.py) 只使用标准库和项目内部类型。第一版规划通过 SQLite 步骤表领取工作，用临时数据库与测试替身练习并发、验收和恢复。FastAPI 已接通任务登记、列表、详情和事件读取，后续执行接入顺序见[手写指南](../../agent-workflow/docs/fastapi-workflow.md)。
+[领域实体与工作流协议](../../agent-workflow/src/agent_workflow/workflow/domain/entities.py) 只使用标准库和项目内部类型。第一版规划通过 SQLite 步骤表领取工作，用临时数据库与测试替身练习并发、验收和恢复。FastAPI 已接通任务登记、列表、详情和事件读取，后续执行接入顺序见[手写指南](../../agent-workflow/docs/fastapi-workflow.md)。

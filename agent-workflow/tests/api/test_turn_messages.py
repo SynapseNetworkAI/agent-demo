@@ -1,5 +1,6 @@
 """FastAPI 读取执行消息。任务库、SDK 会话与压缩归档都使用临时数据。"""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -11,8 +12,8 @@ from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path, local_actor
 from agent_workflow.config import load_settings
-from agent_workflow.workflow.state import WorkflowEvent
-from agent_workflow.workflow.store import StepResult
+from agent_workflow.workflow.domain.state import WorkflowEvent
+from agent_workflow.workflow.domain.store import StepResult
 from tests.workflow.test_execution_journal import JournalFixture
 
 
@@ -151,6 +152,29 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertNotIn("private", response.text)
         self.assertIn("完成", response.text)
         self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_moved_archive_needs_exact_offline_proof_and_original_task_boundary(self):
+        # 迁移凭据只认可离线核对过的归档。根目录变化不能放宽任务、步骤或 epoch 的校验。
+        old = self.path.resolve().parent / "old"
+        self.header["cwd"] = self.header["cwd"].replace("/work/runs/", "/old/runs/")
+        self.write()
+        proofs = old.parent / "archive-origins"
+        proofs.mkdir()
+
+        def remember():
+            raw = subprocess.check_output(["zstd", "-qdc", str(self.file)])
+            fingerprint = hashlib.sha256(raw).hexdigest()
+            (proofs / fingerprint).write_text(str(old), encoding="utf-8")
+
+        with self.assertLogs("agent_workflow.api.board", level="ERROR"):
+            self.assertEqual(self.http.get(self.url).status_code, 503)
+            remember()
+            self.assertEqual(len(self.http.get(self.url).raise_for_status().json()), 4)
+            self.header["cwd"] = self.header["cwd"].replace("execute-1-e1-", "execute-1-e2-")
+            self.write()
+            self.assertEqual(self.http.get(self.url).status_code, 503)
+            remember()
+            self.assertEqual(self.http.get(self.url).status_code, 503)
 
     def test_missing_history_does_not_fabricate_messages(self):
         response = self.http.get(self.url)

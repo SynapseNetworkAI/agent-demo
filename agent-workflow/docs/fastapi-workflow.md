@@ -91,13 +91,13 @@ flowchart LR
 | [api/main.py](../src/agent_workflow/api/main.py) | 路由注入本机用户和看板服务，任务提交、列表、详情和事件已接通 |
 | [api/schemas.py](../src/agent_workflow/api/schemas.py) | Pydantic 对象描述 JSON。`CreateTask` 管输入，`TaskCard`、`TaskDetail` 管信息展示 |
 | [api/service.py](../src/agent_workflow/api/service.py) | [LocalTaskBoard](../src/agent_workflow/api/board.py) 实现 TaskBoard 协议，TaskService 预留后续审批等能力 |
-| [workflow/entities.py](../src/agent_workflow/workflow/entities.py) | 冻结的 dataclass 和枚举，用来传递领域数据。这里没有数据库连接或 HTTP 依赖 |
-| [workflow/store.py](../src/agent_workflow/workflow/store.py) | `WorkflowStore` 协议与 `Lease`、`RunSnapshot`、`StepResult`。[SQLiteTaskStore](../src/agent_workflow/workflow/sqlite_tasks.py) 已提供任务登记与读取，领取和完成步骤留作练习 |
-| [workflow/state.py](../src/agent_workflow/workflow/state.py) | 已有第 05 题。`transition` 根据当前状态、事实事件和预算决定单步迁移 |
-| [workflow/runner.py](../src/agent_workflow/workflow/runner.py) | 定义 `WorkflowRunner`、`AgentExecutor`、`Verifier` 与后续交付协议 |
-| [workflow/worker.py](../src/agent_workflow/workflow/worker.py) | `PollingWorker` 管外层轮询，`DefaultWorkflowRunner.run_once` 一次处理一步 |
-| [workflow/sqlite_worker.py](../src/agent_workflow/workflow/sqlite_worker.py) | 领取与完成分别使用短事务，在事务中核对票据并调用状态机 |
-| [workflow/executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor` 调用 SDK，再核对可选候选 |
+| [workflow/domain/entities.py](../src/agent_workflow/workflow/domain/entities.py) | 冻结的 dataclass 和枚举，用来传递领域数据。这里没有数据库连接或 HTTP 依赖 |
+| [workflow/domain/store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkflowStore` 协议与 `Lease`、`RunSnapshot`、`StepResult`。[SQLiteTaskStore](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 已提供任务登记与读取，领取和完成步骤留作练习 |
+| [workflow/domain/state.py](../src/agent_workflow/workflow/domain/state.py) | 已有第 05 题。`transition` 根据当前状态、事实事件和预算决定单步迁移 |
+| [workflow/execution/contracts.py](../src/agent_workflow/workflow/execution/contracts.py) | 定义 `WorkflowRunner`、`AgentExecutor`、`Verifier` 与后续交付协议 |
+| [worker.py](../src/agent_workflow/workflow/worker.py) | 装配依赖。[PollingWorker](../src/agent_workflow/workflow/scheduling/polling.py) 管外层轮询，[DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/scheduling/runner.py) 一次处理一步 |
+| [workflow/persistence/sqlite_worker.py](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | 领取与完成分别使用短事务，在事务中核对票据并调用状态机 |
+| [workflow/execution/executor.py](../src/agent_workflow/workflow/execution/executor.py) | `EngineAgentExecutor` 调用 SDK，再核对可选候选 |
 | [harness/session.py](../../agent-harness/src/agent_harness/harness/session.py) | `HarnessSession` 组装引擎参数，核对真实轮次，按配置保存会话 |
 | [engine.py](../../agent-harness/src/agent_harness/engine.py) | 继续复用 `run` 同步循环。引擎不需要了解卡片、审批或 PR |
 
@@ -141,7 +141,7 @@ sequenceDiagram
 
 ### 执行器如何通过 SDK 复用引擎
 
-[自研适配器](../src/agent_workflow/workflow/executor.py) 首次调用 `start_session()`，修复时调用 `resume_session(run.external_session_id)`，再使用 `session.run(prompt)`。返回完整回答后，适配器核对 ID、轮次和结束原因，同一事务确认执行记录与首次会话绑定。Worker 只使用 `AgentResult`。详见[会话绑定设计](workflow-harness.md)。
+[自研适配器](../src/agent_workflow/workflow/execution/executor.py) 首次调用 `start_session()`，修复时调用 `resume_session(run.external_session_id)`，再使用 `session.run(prompt)`。返回完整回答后，适配器核对 ID、轮次和结束原因，同一事务确认执行记录与首次会话绑定。Worker 只使用 `AgentResult`。详见[会话绑定设计](workflow-harness.md)。
 
 ## 4. 接口与看板字段
 
@@ -165,7 +165,7 @@ sequenceDiagram
 
 打开看板中的「执行记录」，展开某个开发、写测试或修复步骤的「查看本轮消息」。浏览器从任务详情的 `steps[].turn_id` 取值，调用 [GET 消息接口](../src/agent_workflow/api/main.py)。查询过程不会启动 Worker，不会向模型发送请求，也不会修改执行状态。
 
-1. [find_turn](../src/agent_workflow/workflow/sqlite_tasks.py) 在同一条 SQL 中关联工单、执行步骤和已完成的调用。核对提交人、轮次、配置和代次。若旧成功已被新 Worker 采纳，用 `adopted_epoch` 核对步骤，仍按原 `epoch` 查找工作区来源。
+1. [find_turn](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 在同一条 SQL 中关联工单、执行步骤和已完成的调用。核对提交人、轮次、配置和代次。若旧成功已被新 Worker 采纳，用 `adopted_epoch` 核对步骤，仍按原 `epoch` 查找工作区来源。
 2. [消息读取器](../src/agent_workflow/adapters/messages.py) 按这次执行的 `harness_profile` 选取存储。开发和写测试可能各自从第 1 轮开始，必须使用对应记录的 `sdk_session_id`。工单最新的 `external_session_id` 无法代表过往的每个步骤。
 3. `local_v1` 通过 [AgentHarness.read_turn](../../agent-harness/src/agent_harness/harness/sdk.py) 只读查询自研会话库，保留原始消息位置。`ds_v1` 从 [DeepSeek v4 归档](../src/agent_workflow/adapters/deepseek_archive.py) 按 `external_turn` 定位完整的 `turn/start` 和 `turn/end`，以归档中的顺序作为位置。过滤后的序号可以不连续。
 4. 响应只展示用户输入、助手文本摘要和工具往返。工具请求与返回通过 `call_id` 配对。系统提醒、推理块、工具参数和原始工具输出不发送到浏览器。文本按常见凭据与本机路径规则遮盖，每条最多预览 2,000 个字符。
@@ -177,7 +177,7 @@ sequenceDiagram
 | `404` | 任务或轮次不存在、不属于当前用户或未被步骤确认 |
 | `503` | 会话库不可用、归档损坏、超过大小限制、目录校验失败或缺少读取依赖。可查服务端脱敏堆栈 |
 
-DeepSeek 模式要求 API 能读取 Worker 的 `home_root` 并可执行 `zstd`。归档和解压后的内容均限制为 16 MiB。隔离代码目录可以回收，需要查阅历史时请保留任务的会话归档。自研模式需要安装 `local` 可选依赖，API 和 Worker 应使用同一份自研会话配置。
+DeepSeek 模式要求 API 能读取 Worker 的 `<data_root>/dsh/` 并可执行 `zstd`。归档和解压后的内容均限制为 16 MiB。隔离代码目录可以回收，需要查阅历史时请保留任务的会话归档。归档会校验工作路径，API 与 Worker 应共享[统一数据目录](../README.md#data-root)。自研模式需要安装 `local` 可选依赖，API 和 Worker 应使用同一份自研会话配置。
 
 在 `agent-workflow/` 执行 `../.venv/bin/python -m unittest tests.api.test_turn_messages -v`，可验证跨任务隔离、采纳旧结果、消息配对、脱敏和缺失归档等行为。
 
@@ -220,7 +220,7 @@ DeepSeek 模式要求 API 能读取 Worker 的 `home_root` 并可执行 `zstd`�
 | 任务不存在或当前提交人不可见 | 404 |
 | 请求体多传状态、步骤、配置、尝试编号等字段 | 422 |
 
-详情展示和重试事务共用 [manual_retry_allowed](../src/agent_workflow/workflow/recovery.py)，并由 [FastAPI 回归](../tests/api/test_manual_retry.py) 检验冲突、重复提交、下一次领取和事务回滚。
+详情展示和重试事务共用 [manual_retry_allowed](../src/agent_workflow/workflow/domain/recovery.py)，并由 [FastAPI 回归](../tests/api/test_manual_retry.py) 检验冲突、重复提交、下一次领取和事务回滚。
 
 ### 批准与核对是两个不同的动作
 
@@ -305,12 +305,12 @@ erDiagram
 
 ## 6. 如何开始手写和验证
 
-在 `agent-workflow` 目录执行。建表只在首次或需要补表时离线运行。默认读取 `workflow.database`。
+在 `agent-workflow` 目录执行。建表只在首次或需要补表时离线运行。默认使用 `workflow.data_root` 下的 `workflow.sqlite3`。
 
 ```sh
 uv sync --locked --all-packages --all-extras
 ../.venv/bin/python infra/init_db.py
-sqlite3 data/workflow.sqlite3 ".tables"
+sqlite3 -readonly "$HOME/.agent_workflow/data/workflow.sqlite3" ".tables"
 ../.venv/bin/python -m unittest tests.api.test_task_api tests.api.test_task_board tests.workflow.test_workflow_schema -v
 ../.venv/bin/uvicorn agent_workflow.api.main:app --host 127.0.0.1 --port 8000
 ```
@@ -319,7 +319,7 @@ sqlite3 data/workflow.sqlite3 ".tables"
 
 | 练习顺序 | 先做什么 | 如何证明完成 |
 | --- | --- | --- |
-| 1 | 验证[第 05 题 transition](../src/agent_workflow/workflow/state.py) | 先跑 `tests.workflow.test_workflow_state.WorkflowStateTests.test_claim`，再跑整组 |
+| 1 | 验证[第 05 题 transition](../src/agent_workflow/workflow/domain/state.py) | 先跑 `tests.workflow.test_workflow_state.WorkflowStateTests.test_claim`，再跑整组 |
 | 2 | 阅读已接通的[任务登记与查询测试](../tests/api/test_task_board.py) | 在临时库重复提交同一表单，只出现一张卡、一个会话编号和一个待执行步骤 |
 | 3 | 实现 `claim/finish`，注入固定模型、内存工具和 `AgentExecutor` | 一次领取执行一次引擎，详情能按轮次查到工具对。旧租约不能提交 |
 | 4 | 接入独立验收，模拟第一次失败、第二次通过 | 同一个 session 出现 t1、t2，修复余额仅减一次。新候选拒绝旧审批 |

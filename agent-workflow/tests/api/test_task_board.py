@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path, local_actor
 from agent_workflow.api.schemas import TaskDetail, TaskPage, TaskReceipt
-from agent_workflow.workflow.state import WorkflowState
+from agent_workflow.workflow.domain.state import WorkflowState
 
 from tests.sqlite_fixture import prepare_database
 

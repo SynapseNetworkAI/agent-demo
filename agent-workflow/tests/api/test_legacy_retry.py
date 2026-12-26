@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path, local_actor
 from agent_workflow.config import load_settings
-from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
+from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
 from tests.workflow.test_execution_journal import JournalFixture
 from tests.workflow.test_harness import rejected_input
 

@@ -2,13 +2,13 @@
 
 [上一节 · 竞争领取](workflow-claim.md) · [Worker 全流程](workflow-worker.md) · [手写顺序](python-agent-plan.md#worker-path) · [分组测试](#tests)
 
-先在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `result = self._process(work)` 打断点。假设工单 17 要修复磁盘告警，第一次领取的是 `execute-1`。**这次只要回答一个问题，已经领到的这一步由谁处理？** 先写分派，两个下游方法暂时保留占位符。第一组测试会代替它们返回结果。
+先在 [scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) 的 `result = self._process(work)` 打断点。假设工单 17 要修复磁盘告警，第一次领取的是 `execute-1`。**这次只要回答一个问题，已经领到的这一步由谁处理？** 先写分派，两个下游方法暂时保留占位符。第一组测试会代替它们返回结果。
 
 下面的图描述目标流程。写完分派和提问后，直接从 [C · 把执行结果交给工作流](#execute) 继续。每一段都可以用[离线测试](#tests)独立调试。
 
 ## A · _process 根据哪个字段做选择
 
-`_claim_one` 已经完成抢占、重读和核验。展开返回的 `ClaimedStep`，对照[领域实体](../src/agent_workflow/workflow/entities.py)区分同名字段。
+`_claim_one` 已经完成抢占、重读和核验。展开返回的 `ClaimedStep`，对照[领域实体](../src/agent_workflow/workflow/domain/entities.py)区分同名字段。
 
 | 在调试器里看 | 第一次执行 | 后来验收 | 用途 |
 | --- | --- | --- | --- |
@@ -19,7 +19,7 @@
 | `work.step.step_id` | `execute-1` | `verify-1` | 区分同一张卡上的不同工作 |
 | `work.ticket.epoch` | 1 | 1 | 每个步骤各自计算领取次数 |
 
-`worker.py` 顶部已有从 `agent_workflow.workflow.entities` 导入实体的语句。手写时可在这里补上 `StepKind`，用枚举成员分支。`WorkflowEvent` 来自 `workflow.state`，`Verdict` 来自 `workflow.entities`，后两者在 C、D 两步才会用到。
+`scheduling/runner.py` 顶部已有从 `agent_workflow.workflow.domain.entities` 导入实体的语句。手写时可在这里补上 `StepKind`，用枚举成员分支。`WorkflowEvent` 来自 `workflow.domain.state`，`Verdict` 来自 `workflow.domain.entities`，后两者在 C、D 两步才会用到。
 
 `_process` 只接收一个 `work`。按下面的顺序考虑每个出口，尤其留意把处理方法返回的 **同一个 `StepResult`** 交回 `run_once`。如果只调用方法而忘记返回，外层拿到的就是 `None`，里面的候选和轮次号都会丢失。
 
@@ -69,15 +69,15 @@ flowchart TD
 
 ## C · _execute 把一次模型执行转成工作流结果
 
-打开 [worker.py 的 DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py)，找到手写 C。假设工单 17 的 `execute-1` 刚被领取。即使模型回答“已修改”，验收器还需要知道**要检查哪个具体提交**。这就是 `_execute` 的判断依据。
+打开 [scheduling/runner.py 的 DefaultWorkflowRunner](../src/agent_workflow/workflow/scheduling/runner.py)，找到手写 C。假设工单 17 的 `execute-1` 刚被领取。即使模型回答“已修改”，验收器还需要知道**要检查哪个具体提交**。这就是 `_execute` 的判断依据。
 
 ### 1. 谁调用谁
 
 | 名称 | 在哪一层 | 负责什么 |
 | --- | --- | --- |
 | `_execute(work)` | Worker | 准备提问，调用执行器，判断是否有可交给验收的候选提交 |
-| [AgentExecutor.execute](../src/agent_workflow/workflow/runner.py) | 接口 | 用 `Protocol` 约定输入参数和返回对象 |
-| [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) | 具体执行器 | 调用本地 SDK，核对返回值并读取候选提交 |
+| [AgentExecutor.execute](../src/agent_workflow/workflow/execution/contracts.py) | 接口 | 用 `Protocol` 约定输入参数和返回对象 |
+| [EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) | 具体执行器 | 调用本地 SDK，核对返回值并读取候选提交 |
 | [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) | 自研 SDK | 打开会话和上下文，调用引擎，识别真实轮次并按配置保存 |
 | [engine.run](../../agent-harness/src/agent_harness/engine.py) | 引擎 | 一轮提问中可以多次请求模型和执行工具，最后返回回答文本 |
 
@@ -112,7 +112,7 @@ flowchart TD
     H --> I["run_once 调用 store.finish"]
 ```
 
-[AgentResult](../src/agent_workflow/workflow/runner.py) 记录引擎和工作区已经产生的事实。[StepResult](../src/agent_workflow/workflow/store.py) 告诉仓储这一步要提交哪个事件及其证据。把两个对象放在一起看，只有部分字段需要传递。
+[AgentResult](../src/agent_workflow/workflow/execution/contracts.py) 记录引擎和工作区已经产生的事实。[StepResult](../src/agent_workflow/workflow/domain/store.py) 告诉仓储这一步要提交哪个事件及其证据。把两个对象放在一起看，只有部分字段需要传递。
 
 | `StepResult` 字段 | 本步有有效候选 | 正常回答，但缺少可用候选 |
 | --- | --- | --- |
@@ -122,9 +122,9 @@ flowchart TD
 | `error` | 留空 | 说明没有提交、任务号不符或步骤号不符 |
 | `report`、`operation` | 均留空 | 均留空 |
 
-构造 `StepResult` 时按字段名传值，它的定义使用了 `kw_only=True`。注意从 [state.py](../src/agent_workflow/workflow/state.py) 找到 `WorkflowEvent`。这里要交回事件，`VERIFYING` 和 `BLOCKED` 是以后由状态机计算的任务阶段。
+构造 `StepResult` 时按字段名传值，它的定义使用了 `kw_only=True`。注意从 [state.py](../src/agent_workflow/workflow/domain/state.py) 找到 `WorkflowEvent`。这里要交回事件，`VERIFYING` 和 `BLOCKED` 是以后由状态机计算的任务阶段。
 
-[finish](../src/agent_workflow/workflow/sqlite_worker.py) 返回布尔值，表示票据是否被接受。`run_once` 通过 [WorkerOutcome](workflow-worker.md#outcomes) 进一步区分本步完成、受阻和暂停。提交被拒绝时统一返回 `LEASE_LOST`。
+[finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 返回布尔值，表示票据是否被接受。`run_once` 通过 [WorkerOutcome](workflow-worker.md#outcomes) 进一步区分本步完成、受阻和暂停。提交被拒绝时统一返回 `LEASE_LOST`。
 
 **回答文本去哪里了？** `AgentResult.answer` 已经作为最后一条助手消息保存在会话里，`StepResult` 没有 `answer` 字段。即便回答包含一串像提交号的文字，也只能用执行器从受控工作区取得的候选作为验收依据。
 
@@ -139,7 +139,7 @@ flowchart TD
 | 工单 18，步骤 `execute-2` | 其他工单也可能有同名步骤 | `EXECUTION_BLOCKED` |
 | 没有候选，回答是“已提交” | 缺少可独立验收的提交 | `EXECUTION_BLOCKED` |
 
-先确认候选存在，再读取它的两个编号。与当前任务的 `run_id`、当前步骤的 `step_id` 分别比较。候选的真实性由 [CandidateReader](../src/agent_workflow/workflow/executor.py) 在受控工作区核实。不要要求新提交 B 的 SHA 等于快照中的旧 SHA。
+先确认候选存在，再读取它的两个编号。与当前任务的 `run_id`、当前步骤的 `step_id` 分别比较。候选的真实性由 [CandidateReader](../src/agent_workflow/workflow/execution/executor.py) 在受控工作区核实。不要要求新提交 B 的 SHA 等于快照中的旧 SHA。
 
 适配器把无法确认的执行结果报告为 `ExecutionInterrupted` 时，`run_once` 会把它转换成 `event=None` 的暂停结果，由 `finish` 记录 `STEP_PAUSED`。其他未处理异常向外传播，跳过 `finish`。工具可能已修改文件，恢复前需要核对。
 
@@ -161,7 +161,7 @@ flowchart TD
 
 从快照拿到候选，核对它的 `run_id` 和完整 `candidate_sha`。**候选的 `step_id` 是生产它的 `execute-1`，本次领取的 `step_id` 是 `verify-1`。** 如果在验收阶段继续要求两个步骤编号相同，就会拒绝正确的候选。
 
-确认有 `self.verifier` 和有效候选，才将任务、候选交给 [Verifier.verify](../src/agent_workflow/workflow/runner.py)。收到报告后再次核对任务和 SHA。验收器负责确认必测项齐全，Worker 也应拒绝空的通过报告以及检查结果与结论冲突的报告。
+确认有 `self.verifier` 和有效候选，才将任务、候选交给 [Verifier.verify](../src/agent_workflow/workflow/execution/contracts.py)。收到报告后再次核对任务和 SHA。验收器负责确认必测项齐全，Worker 也应拒绝空的通过报告以及检查结果与结论冲突的报告。
 
 | 验收情况 | `StepResult.event` | 还应携带 | 将来 `finish` 提交后的任务阶段 |
 | --- | --- | --- | --- |
@@ -170,7 +170,7 @@ flowchart TD
 | 有效 `INCONCLUSIVE` | `None` | 当前报告和原因 | 暂停，等待核实 |
 | 缺验收器、候选过期、报告错配或证据矛盾 | `None` | 原因，不附无效报告 | 暂停，等待核实 |
 
-`_verify` 不生成 `turn_id`，也不修改 `retries_left`。`TEST_FAILED` 描述检查事实，是否还能修复由提交事务中的[状态机](../src/agent_workflow/workflow/state.py)决定。验收通过之后还要等人批准。
+`_verify` 不生成 `turn_id`，也不修改 `retries_left`。`TEST_FAILED` 描述检查事实，是否还能修复由提交事务中的[状态机](../src/agent_workflow/workflow/domain/state.py)决定。验收通过之后还要等人批准。
 
 <a id="harness"></a>
 
@@ -258,10 +258,10 @@ sequenceDiagram
 
 ## 什么时候可以从 main 真正跑到验收
 
-选用 `local_v1` 时，[main](../src/agent_workflow/workflow/worker.py) 使用默认工具且没有配置候选读取器和验收器。先从前端提交任务，Worker 按队列顺序领取最早符合执行配置的步骤。真实模型即便回答“已完成”，也可能没有任何可验收提交。临时库集成测试也覆盖无候选的 `finish` 和第二次恢复。
+选用 `local_v1` 时，[main](../src/agent_workflow/workflow/worker.py) 会装配工作区管理器和独立验收器。先从前端提交任务，Worker 按队列顺序领取最早符合执行配置的步骤。真实模型即便回答“已完成”，也可能没有任何可验收提交。临时库集成测试也覆盖无候选的 `finish` 和第二次恢复。
 
 后续依次完成以下工作，再用独立练习库测试整条链路。
 
-1. 用[调试测试](next-steps.md)观察 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) 的结果提交和下一步入队。对照[心跳与失租处理](workflow-recovery.md#heartbeat)查看耗时调用怎样续租。
+1. 用[调试测试](next-steps.md)观察 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 的结果提交和下一步入队。对照[心跳与失租处理](workflow-recovery.md#heartbeat)查看耗时调用怎样续租。
 2. 注入独立验收器。`SQLiteWorkerStore.__init__` 目前只接受 `EXECUTE`，`_find_candidate` 只放行 `PENDING / EXECUTING`。开放验收时，要把 `VERIFY` 与 `VERIFYING` 配对，覆盖首次领取和过期接管。`claim` 也会复用这段查询。
 3. `_claim_one` 现在只接受 `EXECUTING` 快照。以后要按步骤类型核验相应的任务阶段，保留原有版本、持有人、代次、状态和期限检查。验收领取不能重复触发 `CLAIMED`。最后测试第一次调度提交候选、第二次调度验收、验收通过后等待人工批准。

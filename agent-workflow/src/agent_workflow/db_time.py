@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
-# 固定偏移避免服务器、开发机和迁移脚本在不同时区运行时产生偏差。
+# 固定偏移避免 API 和 Worker 在不同时区运行时产生偏差。
 DB_ZONE = timezone(timedelta(hours=8))
 TIME_COLUMNS = frozenset({
     "created_at", "updated_at", "started_at", "completed_at", "dispatched_at", "lease_until",

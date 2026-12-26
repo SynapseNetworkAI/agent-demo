@@ -6,7 +6,7 @@
 
 提交一张任务卡，Worker 就能在隔离目录中开发、补测试、运行独立验收，最后向 GitHub 提交草稿 PR。**只有远端 PR 的提交与验收通过的版本一致，工单才进入 `READY`。** 到这里自动流程结束，合并由仓库维护者决定。
 
-可以从两个入口学习。想看任务怎样流转，从 [DefaultWorkflowRunner.run_once](agent-workflow/src/agent_workflow/workflow/worker.py) 开始。想看一次提问怎样触发工具调用，从 [engine.run](agent-harness/src/agent_harness/engine.py) 开始。默认交付流程使用官方 DeepSeek Harness，自研引擎可以单独运行。
+可以从两个入口学习。想看任务怎样流转，从 [DefaultWorkflowRunner.run_once](agent-workflow/src/agent_workflow/workflow/scheduling/runner.py) 开始。想看一次提问怎样触发工具调用，从 [engine.run](agent-harness/src/agent_harness/engine.py) 开始。默认交付流程使用官方 DeepSeek Harness，自研引擎可以单独运行。
 
 ### 一张任务卡如何变成 PR
 
@@ -37,10 +37,10 @@ flowchart TD
 | 子项目 | 职责 | 配置与数据 |
 | --- | --- | --- |
 | [agent-web](agent-web/README.md) | React 看板、提交任务、查看消息和手动重试 | [Vite 代理](agent-web/vite.config.ts) 转发到 FastAPI |
-| [agent-workflow](agent-workflow/README.md) | FastAPI、SQLite 队列、Worker、验收与 GitHub 交付 | [配置](agent-workflow/config/application.toml) · [工作流表](agent-workflow/sql/schema.sql) · `data/workflow.sqlite3` · `data/dsh/` |
+| [agent-workflow](agent-workflow/README.md) | FastAPI、SQLite 队列、Worker、验收与 GitHub 交付 | [配置](agent-workflow/config/application.toml) · [工作流表](agent-workflow/sql/schema.sql) · [统一数据目录](agent-workflow/README.md#data-root) `~/.agent_workflow/data/` |
 | [agent-harness](agent-harness/README.md) | Python SDK、Agent Loop、工具、上下文与持久会话 | [配置](agent-harness/config/application.toml) · [会话表](agent-harness/sql/schema.sql) · `data/sessions.sqlite3` |
 
-两个 Python 包共用一个 uv 工作区。表中路径相对于各自的子项目。配置、数据、SQL 和启动脚本各自独立。
+两个 Python 包共用一个 uv 工作区。`~` 表示服务用户的主目录，其他相对路径以各子项目为基准。配置、数据、SQL 和启动脚本各自独立。
 
 <details>
 <summary>展开架构图，查看任务、执行凭据和对话分别存在哪里</summary>
@@ -78,7 +78,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 **2. 启动 API 和看板**
 
-首次运行在终端 A 离线建表并启动 API。旧库升级先看[迁移说明](agent-workflow/README.md#database)。
+首次运行在终端 A 离线建表并启动 API。建库只需在首次使用时执行。
 
 ```sh
 .venv/bin/python agent-workflow/infra/init_db.py
@@ -97,7 +97,7 @@ npm run dev
 
 **3. 运行真实 Worker**
 
-先检查 [agent-workflow/config/application.toml](agent-workflow/config/application.toml)。仓库中的 `workflow.workspace_root` 是开发机绝对路径，换机可改成 `"data/workspaces"`。在 `workflow.repositories` 中只登记受信任且有权写入的 GitHub 仓库。修改配置后重启 API 和 Worker。
+先检查 [agent-workflow/config/application.toml](agent-workflow/config/application.toml)。`workflow.data_root` 默认是 `~/.agent_workflow/data`，统一存放任务库 `workflow.sqlite3`、工作区 `workspace/` 和 DeepSeek 会话 `dsh/`。API 和 Worker 必须指向同一目录。目录说明见[工作流配置](agent-workflow/README.md#data-root)。在 `workflow.repositories` 中只登记受信任且有权写入的 GitHub 仓库。修改配置后重启 API 和 Worker。
 
 在终端 C 设置 `DEEPSEEK_API_KEY`，确认本机 Git 凭据可推送、GitHub CLI 已登录，并按[验收环境说明](agent-workflow/README.md#verification)准备系统沙箱或 Docker 镜像。以下三条命令只检查环境。
 
@@ -194,7 +194,7 @@ npm run dev
 
 Open the [board](http://127.0.0.1:5173/) or [API docs](http://127.0.0.1:8000/docs). Keep both services on loopback. The API uses a fixed local identity. Submissions wait in the queue until a Worker runs.
 
-Before starting a Worker, replace the machine-specific `workflow.workspace_root` in [application.toml](agent-workflow/config/application.toml) and register trusted GitHub URLs in `workflow.repositories`. Restart the API after configuration changes. Set `DEEPSEEK_API_KEY`, check Git push access and GitHub CLI authentication, and prepare the [verification environment](agent-workflow/README.md#verification).
+Set `workflow.data_root` in [application.toml](agent-workflow/config/application.toml) for the API and Worker. It defaults to `~/.agent_workflow/data` and holds the task database, Git workspaces and DeepSeek archives. Use the same [data directory](agent-workflow/README.md#data-root) for both processes. Register trusted GitHub URLs in `workflow.repositories`. Restart the API and Worker after configuration changes. Set `DEEPSEEK_API_KEY`, check Git push access and GitHub CLI authentication, and prepare the [verification environment](agent-workflow/README.md#verification).
 
 ```sh
 # Terminal C — check the database and model without claiming a task

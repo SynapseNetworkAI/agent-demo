@@ -6,7 +6,7 @@ actor 代表经过认证的身份，由服务端依赖提供。先检查这个�
 
 from typing import Protocol
 
-from ..workflow.state import WorkflowState
+from ..workflow.domain.state import WorkflowState
 from .schemas import (
     CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, TaskDetail, TaskPage, TaskReceipt,
 )

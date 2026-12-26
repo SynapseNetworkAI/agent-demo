@@ -8,14 +8,15 @@ import unittest
 from dataclasses import replace
 
 from agent_workflow.db_time import db_time
-from agent_workflow.workflow.entities import (
+from agent_workflow.workflow.domain.entities import (
     AgentAttempt, AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, StepStatus,
 )
-from agent_workflow.workflow.recovery import RecoveryAction, RecoveryManager, RetryPolicy
-from agent_workflow.workflow.runner import AttemptInterrupted, ExecutionInterrupted
-from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
-from agent_workflow.workflow.store import StepResult
-from agent_workflow.workflow.turn_store import ExecutionConflict
+from agent_workflow.workflow.domain.recovery import RecoveryAction, RecoveryManager, RetryPolicy
+from agent_workflow.workflow.domain.errors import ExecutionInterrupted
+from agent_workflow.workflow.execution.contracts import AttemptInterrupted
+from agent_workflow.workflow.domain.state import WorkflowEvent, WorkflowState
+from agent_workflow.workflow.domain.store import StepResult
+from agent_workflow.workflow.persistence.turn_store import ExecutionConflict
 from tests.workflow.test_execution_journal import JournalFixture
 from tests.workflow.test_workflow_lease import submit_task
 

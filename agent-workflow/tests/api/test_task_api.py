@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from agent_workflow.api.main import app
 from agent_workflow.api.schemas import CreateTask, DecideTask, ReconcileTask
-from agent_workflow.workflow.state import WorkflowState
+from agent_workflow.workflow.domain.state import WorkflowState
 
 
 class TaskApiTests(unittest.TestCase):

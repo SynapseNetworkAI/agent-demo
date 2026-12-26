@@ -4,20 +4,13 @@ import sqlite3
 from dataclasses import asdict
 from uuid import uuid4
 
-from ..db_time import db_time
-from .entities import DeliveryStatus, StepKind, StepPurpose, VerificationReport, Verdict
-from .state import WorkflowEvent as Event, WorkflowState as State, transition
-from .store import Lease, StepResult
-
-
-def check_report(report: VerificationReport, run_id: int, sha: str) -> bool:
-    """空报告、错版本或通过结论与逐项结果矛盾时，不能授权任何远端写入。"""
-    if (report.run_id != run_id or report.candidate_sha != sha or not report.report_id.strip()
-            or not report.evidence_ref.strip() or any(not c.label.strip() for c in report.checks)):
-        return False
-    if report.verdict is Verdict.INCONCLUSIVE:
-        return True
-    return bool(report.checks) and (report.verdict is Verdict.PASS) == all(c.passed for c in report.checks)
+from ...db_time import db_time
+from ..domain.entities import DeliveryStatus, StepKind, StepPurpose, Verdict, VerificationReport
+from ..domain.state import WorkflowEvent as Event
+from ..domain.state import WorkflowState as State
+from ..domain.state import transition
+from ..domain.store import Lease, StepResult
+from ..domain.verification import check_report
 
 
 def enqueue(db: sqlite3.Connection, run_id: int, kind: StepKind, timestamp: str,

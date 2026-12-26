@@ -31,7 +31,7 @@ flowchart TD
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
-**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI 只会登记卡片。启动 `worker.py` 会尝试领取当前最早可执行的一步。排在前面且配置匹配的任务优先。
+**实线表示当前能跟踪的调用，虚线表示后续练习。** 单独运行 FastAPI 只会登记卡片。直接运行 `worker.py` 且参数留空会持续轮询。用 `./infra/start.sh worker` 可以只领取一步。排在前面且配置匹配的任务优先。
 
 ### 入口一 · 一次 HTTP 请求登记工作
 
@@ -39,7 +39,7 @@ flowchart TD
 | --- | --- | --- |
 | 1 | [api/main.py · get_board、submit_task](../src/agent_workflow/api/main.py#L50) | `get_board` 使用配置中的数据库路径创建看板服务。`submit_task` 接收 `CreateTask`，把提交人和命令交给服务 |
 | 2 | [api/board.py · LocalTaskBoard.submit](../src/agent_workflow/api/board.py#L23) | 核对目标仓库，把提交内容转为任务定义，调用 `store.create` |
-| 3 | [workflow/sqlite_tasks.py · SQLiteTaskStore.create](../src/agent_workflow/workflow/sqlite_tasks.py#L57) | 检查重复提交。新请求在一个短事务里写入下表的三条记录 |
+| 3 | [workflow/persistence/sqlite_tasks.py · SQLiteTaskStore.create](../src/agent_workflow/workflow/persistence/sqlite_tasks.py#L57) | 检查重复提交。新请求在一个短事务里写入下表的三条记录 |
 | 4 | [api/schemas.py · TaskReceipt](../src/agent_workflow/api/schemas.py) | 看板拿到 `run_id`、`session_id`、`status`、`version`，后续凭任务编号查询详情和时间线 |
 
 | 表 | 首次创建后的示例 | 此时还缺什么 |
@@ -52,7 +52,7 @@ flowchart TD
 
 ### 入口二 · Worker 主动找工作
 
-打开 [worker.py](../src/agent_workflow/workflow/worker.py)，在 `runner.run_once("worker-01")` 打断点。步入 `_claim_one`，比较 `next_step` 返回的步骤、`claim` 返回的租约和 `get` 重读的快照。三者对应同一个 `run_id`，这个编号由队列顺序决定。具体操作见[六个断点](workflow-worker.md#debug)。
+用模块模式单步启动 [worker.py](../src/agent_workflow/workflow/worker.py)，在 `runner.run_once("worker-01")` 打断点。步入 `_claim_one`，比较 `next_step` 返回的步骤、`claim` 返回的租约和 `get` 重读的快照。三者对应同一个 `run_id`，这个编号由队列顺序决定。具体操作见[六个断点](workflow-worker.md#debug)。
 
 下面展示常驻宿主的调用树。当前 `worker.main()` 初始化后直接调用 `run_once`。常驻宿主可以调用 `run_forever`，由它控制调度节奏。
 
@@ -81,11 +81,11 @@ flowchart TD
 
 | 想问的问题 | 对应的对象或字段 | 工单 17 的答案 |
 | --- | --- | --- |
-| 整张任务卡在哪个阶段？ | [WorkflowRun.status](../src/agent_workflow/workflow/entities.py) → `WorkflowState` | `EXECUTING` |
+| 整张任务卡在哪个阶段？ | [WorkflowRun.status](../src/agent_workflow/workflow/domain/entities.py) → `WorkflowState` | `EXECUTING` |
 | 这一步要做什么？ | `WorkflowStep.kind` → `StepKind` | `EXECUTE` |
 | 这一步执行到哪里了？ | `WorkflowStep.status` → `StepStatus` | `RUNNING` |
-| 刚刚确认了什么事实？ | [WorkflowEvent](../src/agent_workflow/workflow/state.py#L53) | `CLAIMED`，首次领取成功 |
-| 哪个 Worker 有权提交结果？ | [Lease](../src/agent_workflow/workflow/store.py#L18) | `owner=A, epoch=1, run_version=2`，且未到期 |
+| 刚刚确认了什么事实？ | [WorkflowEvent](../src/agent_workflow/workflow/domain/state.py#L53) | `CLAIMED`，首次领取成功 |
+| 哪个 Worker 有权提交结果？ | [Lease](../src/agent_workflow/workflow/domain/store.py#L18) | `owner=A, epoch=1, run_version=2`，且未到期 |
 
 **三个容易混淆的词可以连成一句话。** 任务 17 正处于 `EXECUTING` 阶段，Worker A 正在做 `EXECUTE` 类型的工作，步骤 `execute-1` 的状态为 `RUNNING`。
 
@@ -93,7 +93,7 @@ flowchart TD
 
 ## 3. SQLiteWorkerStore 在哪里用到 transition？
 
-[SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) 继承 [SQLiteTaskStore](../src/agent_workflow/workflow/sqlite_tasks.py)，复用数据库路径、`_transaction` 和 `get`。两者共用同一套 [实体定义](../src/agent_workflow/workflow/entities.py)。`transition` 只收状态、事件和修复余额，既不持有仓储对象，也不执行 SQL。
+[SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 继承 [SQLiteTaskStore](../src/agent_workflow/workflow/persistence/sqlite_tasks.py)，复用数据库路径、`_transaction` 和 `get`。两者共用同一套 [实体定义](../src/agent_workflow/workflow/domain/entities.py)。`transition` 只收状态、事件和修复余额，既不持有仓储对象，也不执行 SQL。
 
 | Worker 调用 | 对整张卡的影响 | 是否需要 `transition` |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ sequenceDiagram
 
 ### engine.run 在哪一层？
 
-[EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) 首次让 SDK 创建会话，后续只用 `external_session_id` 恢复。`s17` 是 Workflow 的追踪号，示例里的 SDK 句柄编号为 `sdk-90`。按[执行时序](workflow-process.md#harness)跟到 `session.run(prompt)`，从这里开始才会进入引擎。这里有两层循环。
+[EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) 首次让 SDK 创建会话，后续只用 `external_session_id` 恢复。`s17` 是 Workflow 的追踪号，示例里的 SDK 句柄编号为 `sdk-90`。按[执行时序](workflow-process.md#harness)跟到 `session.run(prompt)`，从这里开始才会进入引擎。这里有两层循环。
 
 
 | 循环 | 每次处理的单位 | 什么时候结束这一次？ |
@@ -195,7 +195,7 @@ from fastapi.testclient import TestClient
 from agent_workflow.api.main import app, database_path
 from agent_workflow.api.schemas import CreateTask, TaskReceipt
 from agent_workflow.workflow import WorkflowEvent, WorkflowState, transition
-from agent_workflow.workflow.sqlite_tasks import SQLiteTaskStore
+from agent_workflow.workflow.persistence.sqlite_tasks import SQLiteTaskStore
 from tests.sqlite_fixture import prepare_database
 
 with TemporaryDirectory() as temp:
@@ -257,7 +257,7 @@ PY
 | 为什么 `IN ?` 会报错？ | 集合占位符要有括号，每个值对应一个占位符。两个值的形式为 `IN (?, ?)`。只生成占位符，值单独绑定，不能把整个元组绑定给一个问号 |
 | 哪些步骤能进入队列？ | 当前支持的类型和阶段下，选择待执行或已到期的原步骤。若同任务另有 RUNNING 步骤，不能先开新步骤 |
 | 如何稳定地挑一条？ | 先过滤，再按步骤的 `created_at`、`run_id`、`step_id` 升序取第一条。降序会让新任务排在旧任务前面 |
-| 拿到结果以后呢？ | 空结果返回 `None`。有结果时复用 [sqlite_tasks._step](../src/agent_workflow/workflow/sqlite_tasks.py#L34)，将 `kind` 和 `status` 还原成对应枚举，返回 `WorkflowStep` |
+| 拿到结果以后呢？ | 空结果返回 `None`。有结果时复用 [sqlite_tasks._step](../src/agent_workflow/workflow/persistence/sqlite_tasks.py#L34)，将 `kind` 和 `status` 还原成对应枚举，返回 `WorkflowStep` |
 
 先跑[空队列用例](workflow-worker.md#worker-tests)，再运行 [test_two_workers_can_read_the_same_step_without_claiming_it](../tests/workflow/test_workflow_lease.py)，在 `next_step` 查询前后打断点，观察两次读取和最后一次 `get`。
 

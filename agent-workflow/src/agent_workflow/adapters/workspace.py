@@ -11,9 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from ..workflow.entities import Candidate, StepPurpose, WorkflowRun, WorkflowStep
-from ..workflow.errors import ExecutionInterrupted
-from ..workflow.repository import Repository, branch
+from ..workflow.domain.entities import Candidate, StepPurpose, WorkflowRun, WorkflowStep
+from ..workflow.domain.errors import ExecutionInterrupted
+from ..workflow.domain.repository import Repository, branch
 
 logger = logging.getLogger(__name__)
 

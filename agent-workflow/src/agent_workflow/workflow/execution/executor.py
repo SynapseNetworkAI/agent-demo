@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from agent_harness import AgentHarness
 
-from .entities import AttemptErrorCode, Candidate, WorkflowRun, WorkflowStep
-from .errors import ConfigurationError, ExecutionInterrupted
+    # 日志由启动入口注入。导入执行协议时无需加载 SQLite 实现。
+    from ..persistence.turn_store import ExecutionJournal
+
+from ..domain.entities import AttemptErrorCode, Candidate, WorkflowRun, WorkflowStep
+from ..domain.errors import ConfigurationError, ExecutionInterrupted
+from .contracts import AgentResult, AttemptInterrupted, HealthCheckResult
 from .health import check_model_service
-from .runner import AgentResult, AttemptInterrupted, HealthCheckResult
-from .turn_store import ExecutionJournal
 
 
 class CandidateReader(Protocol):
@@ -39,7 +41,7 @@ class JournaledExecutor(Protocol):
     """可恢复执行器的附加约定。所有业务输入必须先 begin，Worker 和适配器共享同一份日志。"""
 
     @property
-    def journal(self) -> ExecutionJournal:
+    def journal(self) -> "ExecutionJournal":
         """登记业务输入时使用的日志，接管与写入失败原因也应使用它。"""
         ...
 
@@ -104,7 +106,7 @@ class EngineAgentExecutor:
     """本地 SDK 适配器。这里读取自研配置和运行结果，Worker 只依赖 AgentExecutor。"""
 
     harness: "AgentHarness"
-    journal: ExecutionJournal
+    journal: "ExecutionJournal"
     now_ms: Callable[[], int]
     workspace: Path | None = None
     candidates: CandidateReader | None = None
