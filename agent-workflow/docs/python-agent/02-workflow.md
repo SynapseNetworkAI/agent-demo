@@ -160,11 +160,11 @@ flowchart TD
     M["worker.main → initialize"] --> R["run_once → _claim_one"]
     R --> C["next_step 只读查询"]
     B -->|候选数据| C
-    C -->|无候选| D["本轮结束，稍后再查"]
+    C -->|无候选| D["IDLE"]
     C -->|找到候选| Ready{"健康检查通过或已关闭？"}
-    Ready -->|否| D
+    Ready -->|否| HealthError["抛出 ExecutorUnavailableError"]
     Ready -->|是| E["claim 在写事务内复查"]
-    E -->|已被领取或已不符合条件| D
+    E -->|已被领取或已不符合条件| Conflict["CLAIM_CONFLICT"]
     E -->|符合首次领取条件| F["任务进入 EXECUTING<br/>步骤进入 RUNNING<br/>写入租约和领取事件"]
     E -->|接管已过期的 RUNNING| F2["保留任务阶段，更新持有人与租约<br/>增加 epoch 和任务版本，记录接管"]
     F -->|提交成功| G["返回 Lease<br/>重读并核对快照"]
@@ -176,10 +176,13 @@ flowchart TD
     I -->|是| K["当前请求暂停，禁止重发"]
     J --> S["finish 重新校验票据并尝试提交"]
     K --> S
-    G -->|票据失效| D
+    G -->|票据失效| Lost["LEASE_LOST"]
+    G -->|身份矛盾或步骤丢失| DataError["抛出 WorkflowDataError"]
+    S -->|提交被拒绝| Lost
+    S -->|已提交| Outcome["COMPLETED、BLOCKED 或 PAUSED"]
 ```
 
-这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`。
+阅读[WorkerOutcome 的六种结果](../workflow-worker.md#outcomes)。这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`。
 
 ### 接着手写执行日志
 

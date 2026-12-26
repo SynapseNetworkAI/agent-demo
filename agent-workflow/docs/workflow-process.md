@@ -117,7 +117,7 @@ flowchart TD
 
 构造 `StepResult` 时按字段名传值，它的定义使用了 `kw_only=True`。注意从 [state.py](../src/agent_workflow/workflow/state.py) 找到 `WorkflowEvent`。这里要交回事件，`VERIFYING` 和 `BLOCKED` 是以后由状态机计算的任务阶段。
 
-`run_once` 直接返回 [finish](../src/agent_workflow/workflow/sqlite_worker.py) 的提交结果。即使本次记录的是受阻原因，只要结果成功写入，`run_once` 也会返回 `True`。整张工单能否进入验收要看已提交的事件。
+[finish](../src/agent_workflow/workflow/sqlite_worker.py) 返回布尔值，表示票据是否被接受。`run_once` 通过 [WorkerOutcome](workflow-worker.md#outcomes) 进一步区分本步完成、受阻和暂停。提交被拒绝时统一返回 `LEASE_LOST`。
 
 **回答文本去哪里了？** `AgentResult.answer` 已经作为最后一条助手消息保存在会话里，`StepResult` 没有 `answer` 字段。即便回答包含一串像提交号的文字，也只能用执行器从受控工作区取得的候选作为验收依据。
 

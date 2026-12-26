@@ -7,6 +7,8 @@ from enum import StrEnum
 from functools import cache
 from pathlib import Path
 
+from .workflow.errors import ConfigurationError
+
 
 class Backend(StrEnum):
     LOCAL = "local"
@@ -31,9 +33,9 @@ class ExecutorProfile:
     def __post_init__(self) -> None:
         # bool 是 int 的子类，不能把 true 当成等待 1 秒，也不接受字符串 "false"。
         if type(self.health_check_enabled) is not bool:
-            raise ValueError(f"{self.name}.health_check_enabled 必须是布尔值")
+            raise ConfigurationError(f"{self.name}.health_check_enabled 必须是布尔值")
         if type(self.health_check_interval) is not int or self.health_check_interval <= 0:
-            raise ValueError(f"{self.name}.health_check_interval 必须是正整数秒")
+            raise ConfigurationError(f"{self.name}.health_check_interval 必须是正整数秒")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +71,27 @@ class WorkflowSettings:
         """找不到旧配置时明确停止，不能换一个 SDK 重跑旧任务。"""
         key = self.default_profile if name is None else name
         if key not in self.profiles:
-            raise ValueError(f"未配置执行器 {key}")
+            raise ConfigurationError(f"未配置执行器 {key}")
         return self.profiles[key]
 
 
 def load_settings(path: Path | None = None) -> WorkflowSettings:
     """工作流只读取自己的配置，独立部署时用 AGENT_WORKFLOW_CONFIG 指定文件。"""
+    try:
+        return _read_settings(path)
+    except ConfigurationError:
+        raise
+    except (OSError, tomllib.TOMLDecodeError, UnicodeError) as exc:
+        raise ConfigurationError(f"无法读取工作流 TOML 配置，{type(exc).__name__}") from exc
+    except KeyError as exc:
+        raise ConfigurationError(f"工作流配置缺少字段 {exc.args[0]}") from exc
+    except (ValueError, TypeError) as exc:
+        # 已知的配置约束都有明确提示。其他转换异常只暴露类型，避免原始配置值进入日志。
+        raise ConfigurationError(f"工作流配置值或类型错误，{type(exc).__name__}") from exc
+
+
+def _read_settings(path: Path | None) -> WorkflowSettings:
+    """解析单个文件，发现无效字段时在接触队列之前终止。"""
     default = Path(__file__).resolve().parents[2] / "config/application.toml"
     source = Path(path or os.environ.get("AGENT_WORKFLOW_CONFIG", default)).expanduser().resolve()
     # 默认布局为 <项目>/config/application.toml。自定义单文件配置也可与 data/ 同级。
@@ -83,34 +100,41 @@ def load_settings(path: Path | None = None) -> WorkflowSettings:
         data = tomllib.load(stream)
     database = data["workflow"]["database"]
     if not isinstance(database, str) or not database.strip():
-        raise ValueError("workflow.database 必须是非空路径")
+        raise ConfigurationError("workflow.database 必须是非空路径")
     config = data["harness"]
     profiles: dict[str, Profile] = {}
+    if not isinstance(config["profiles"], dict):
+        raise ConfigurationError("harness.profiles 必须是配置表")
     for name, spec in config["profiles"].items():
         if not name.strip():
-            raise ValueError("执行配置名不能为空")
-        backend = Backend(spec["backend"])
+            raise ConfigurationError("执行配置名不能为空")
+        if not isinstance(spec, dict):
+            raise ConfigurationError(f"{name} 必须是执行器配置表")
+        try:
+            backend = Backend(spec["backend"])
+        except ValueError as exc:
+            raise ConfigurationError(f"{name}.backend 不支持该执行器类型") from exc
         health = {
             "health_check_enabled": spec.get("health_check_enabled", True),
             "health_check_interval": spec.get("health_check_interval", 60),
         }
         if backend is Backend.LOCAL:
             if "permission_mode" in spec:
-                raise ValueError(f"{name}.permission_mode 仅用于 DeepSeek Harness，不能约束自研工具")
+                raise ConfigurationError(f"{name}.permission_mode 仅用于 DeepSeek Harness，不能约束自研工具")
             profiles[name] = LocalProfile(name, **health)
             continue
         timeout = spec["request_timeout_seconds"]
-        if type(timeout) is not int or timeout <= 0 or not spec["model"].strip():
-            raise ValueError(f"{name} 需要有效的模型名和正整数秒超时")
+        if type(timeout) is not int or timeout <= 0 or not isinstance(spec["model"], str) or not spec["model"].strip():
+            raise ConfigurationError(f"{name} 需要有效的模型名和正整数秒超时")
         home = (root / spec["home_root"]).resolve()
         work = (root / spec["workspace_root"]).resolve()
         if home.is_relative_to(work) or work.is_relative_to(home):
-            raise ValueError("运行时数据与工作区目录不能重叠")
+            raise ConfigurationError("运行时数据与工作区目录不能重叠")
         # 兼容未指定权限的配置。拼错或越权的值在启动时拒绝，不能沿用 SDK 的默认写权限。
         try:
             mode = PermissionMode(spec.get("permission_mode", PermissionMode.READ_ONLY))
         except ValueError:
-            raise ValueError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from None
+            raise ConfigurationError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from None
         profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout,
                                          permission_mode=mode, **health)
     settings = WorkflowSettings(source, (root / Path(database).expanduser()).resolve(),

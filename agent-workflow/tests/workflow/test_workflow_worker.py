@@ -17,7 +17,7 @@ from agent_workflow.config import get_settings
 from agent_workflow.workflow import state
 from agent_workflow.workflow.entities import StepStatus, WorkflowStep
 from agent_workflow.workflow.executor import EngineAgentExecutor
-from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult
+from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult, WorkerOutcome
 from agent_workflow.workflow.turn_store import ExecutionJournal
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
@@ -41,7 +41,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_empty_queue_stops_before_claim(self):
         self.store.next_step.return_value = None
-        self.assertIs(self.runner.run_once("A"), False)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
         # 精确比较调用列表，同时排除 claim、get 和 finish。
         self.assertEqual(self.store.method_calls, [call.next_step(now=100)])
         self.executor.health_check.assert_not_called()
@@ -51,7 +51,7 @@ class WorkerTests(unittest.TestCase):
         # 模拟 A 看到旧快照后，B 先领走该步骤。即使查到了编号也没有执行权。
         self.store.next_step.return_value = Mock(spec=WorkflowStep, run_id=17, step_id="execute-1")
         self.store.claim.return_value = None
-        self.assertIs(self.runner.run_once("A"), False)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.CLAIM_CONFLICT)
         self.assertEqual(self.store.method_calls, [
             call.next_step(now=100),
             call.claim(17, "execute-1", "A", now=120, ttl=5000),
@@ -81,7 +81,7 @@ class WorkerEntryTests(unittest.TestCase):
     def test_database_override_only_changes_the_workflow_store(self):
         # 在真正调度前停下，检查 --database 只影响任务库。
         # 启动阶段无需模型密钥，不能因为仅仅构造 Worker 就开始一轮对话。
-        with patch.object(DefaultWorkflowRunner, "run_once", autospec=True) as once, \
+        with patch.object(DefaultWorkflowRunner, "run_once", autospec=True, return_value=WorkerOutcome.IDLE) as once, \
                 patch.object(AgentHarness, "start_session", autospec=True) as ask:
             main(["--profile", "local_v1", "--database", str(self.path)])
         once.assert_called_once()
@@ -147,7 +147,7 @@ class WorkerEntryTests(unittest.TestCase):
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         with patch.object(DefaultWorkflowRunner, "_process", return_value=StepResult(event=None)), \
                 patch.object(self.store, "finish", return_value=False) as finish:
-            self.assertIs(runner.run_once("A"), False)
+            self.assertIs(runner.run_once("A"), WorkerOutcome.LEASE_LOST)
         finish.assert_called_once()
         self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
 
@@ -164,7 +164,7 @@ class WorkerEntryTests(unittest.TestCase):
         # 第三个时间点正好为领取截止时间。模拟断点停留太久，虽有票据也不能继续。
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor,
                                        now_ms=Mock(side_effect=[10, 20, 30_020]))
-        self.assertIs(runner.run_once("A"), False)
+        self.assertIs(runner.run_once("A"), WorkerOutcome.LEASE_LOST)
 
     def test_claim_returns_the_committed_snapshot(self):
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)

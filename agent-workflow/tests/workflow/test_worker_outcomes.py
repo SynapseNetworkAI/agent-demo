@@ -1,0 +1,194 @@
+"""沿真实 Worker 调用链验证异常边界。只使用临时 SQLite 和可控替身，不访问外部模型。"""
+
+import os
+import sqlite3
+import subprocess
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock, call, create_autospec, patch
+
+from agent_workflow.workflow.errors import (
+    ConfigurationError, ExecutorUnavailableError, LeaseRenewalError, WorkflowDataError,
+)
+from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult, WorkerOutcome, WorkflowRunner
+from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.store import WorkerStore
+from agent_workflow.workflow.worker import DefaultWorkflowRunner, LeaseHeartbeat, PollingWorker, main
+from tests.sqlite_fixture import prepare_database
+from tests.workflow.process_lab import claimed
+from tests.workflow.test_workflow_lease import submit_task
+
+
+class SnapshotTests(unittest.TestCase):
+    """用同一张票据分别模拟仓储返回错误数据和另一名 Worker 正常接管。"""
+
+    def setUp(self):
+        self.work = claimed()
+        self.store = create_autospec(WorkerStore, instance=True)
+        self.store.next_step.return_value = self.work.step
+        self.store.claim.return_value = self.work.ticket
+        self.store.get.return_value = self.work.snapshot
+        self.executor = create_autospec(AgentExecutor, instance=True)
+        self.executor.health_check.return_value = HealthCheckResult(True, "离线就绪")
+        self.runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
+
+    def tearDown(self):
+        # 以下所有场景都必须在业务输入前停止。可疑凭据同样不能用于写入失败事件。
+        self.executor.execute.assert_not_called()
+        self.store.finish.assert_not_called()
+
+    def test_inconsistent_snapshot_raises_data_error(self):
+        snap = self.work.snapshot
+        for detail, snapshot in (
+            ("缺少任务快照", None),
+            ("任务编号", replace(snap, run=replace(snap.run, run_id=18))),
+            ("缺少对应步骤", replace(snap, steps=())),
+        ):
+            with self.subTest(detail=detail):
+                self.store.get.return_value = snapshot
+                with self.assertRaisesRegex(WorkflowDataError, detail) as caught:
+                    self.runner.run_once("A")
+                self.assertIn("run_id=17", str(caught.exception))
+
+    def test_wrong_ticket_identity_is_not_a_race(self):
+        # 数据库中当前 owner 可能已改变。刚返回给 A 的票据自身却必须写着 A。
+        for changed in ({"run_id": 99}, {"step_id": "execute-2"}, {"owner": "B"}):
+            with self.subTest(changed=changed):
+                self.store.claim.return_value = replace(self.work.ticket, **changed)
+                with self.assertRaises(WorkflowDataError):
+                    self.runner.run_once("A")
+
+    def test_newer_snapshot_means_the_lease_was_lost(self):
+        current = replace(self.work.step, owner="B", epoch=2)
+        self.store.get.return_value = replace(self.work.snapshot, steps=(current,))
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)
+
+    def test_database_fault_is_not_an_empty_queue(self):
+        self.store.next_step.side_effect = sqlite3.OperationalError("模拟缺表")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.runner.run_once("A")
+        self.store.claim.assert_not_called()
+        self.executor.health_check.assert_not_called()
+
+    def test_stop_error_forbids_finish_even_if_process_returned(self):
+        with patch.object(DefaultWorkflowRunner, "_process"), \
+                patch.object(LeaseHeartbeat, "start"), \
+                patch.object(LeaseHeartbeat, "stop", side_effect=LeaseRenewalError("读时钟失败")):
+            with self.assertRaises(LeaseRenewalError):
+                self.runner.run_once("A")
+
+    def test_cleanup_error_does_not_mask_programming_error(self):
+        original = TypeError("处理阶段类型错误")
+        with patch.object(DefaultWorkflowRunner, "_process", side_effect=original), \
+                patch.object(LeaseHeartbeat, "start"), \
+                patch.object(LeaseHeartbeat, "stop", side_effect=LeaseRenewalError("续租异常")):
+            with self.assertRaises(TypeError) as caught:
+                self.runner.run_once("A")
+        self.assertIs(caught.exception, original)
+        self.assertIn("续租异常", original.__notes__[0])
+
+
+class WorkerCommandTests(unittest.TestCase):
+    def test_missing_key_exits_one_but_empty_queue_exits_zero(self):
+        # 复现曾经被误报为空闲的故障。让真正的 Python 子进程给出退出码，绝不继承真实密钥。
+        root = Path(self.enterContext(TemporaryDirectory()))
+        config = root / "application.toml"
+        config.write_text("""
+[workflow]
+database = "queue.db"
+[harness]
+default_profile = "ds_test"
+[harness.profiles.ds_test]
+backend = "deepseek_harness"
+model = "offline"
+home_root = "dsh"
+workspace_root = "work"
+request_timeout_seconds = 10
+""", encoding="utf-8")
+        db = root / "queue.db"
+        prepare_database(db)
+        store = SQLiteWorkerStore(db, profile="ds_test")
+
+        def run_command(*args):
+            return subprocess.run(
+                [sys.executable, "-B", "-m", "agent_workflow.workflow.worker", *args],
+                env={"HOME": str(root), "PATH": os.defpath, "AGENT_WORKFLOW_CONFIG": str(config),
+                     "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
+                text=True, capture_output=True, timeout=10,
+            )
+
+        idle = run_command()
+        self.assertEqual(idle.returncode, 0, idle.stderr)
+        self.assertIn("IDLE", idle.stderr)
+        run_id = submit_task(store, "no-key", now=1)
+        before = store.get(run_id)
+        for args in ((), ("--check",)):
+            with self.subTest(args=args):
+                result = run_command(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.count("ExecutorUnavailableError"), 1)
+                self.assertIn("DEEPSEEK_API_KEY", result.stderr)
+                self.assertNotIn("IDLE", result.stderr)
+                self.assertEqual(store.get(run_id), before)
+
+    def test_config_and_database_errors_are_reported_once_without_raw_sql(self):
+        for failure in (ConfigurationError("请检查配置"), sqlite3.OperationalError("敏感 SQL 内容")):
+            with self.subTest(failure=type(failure)), \
+                    patch("agent_workflow.workflow.worker.get_settings", side_effect=failure), \
+                    self.assertLogs("agent_workflow.workflow.worker", level="ERROR") as messages, \
+                    self.assertRaises(SystemExit) as error:
+                main([])
+            self.assertEqual(error.exception.code, 1)
+            self.assertIs(error.exception.__cause__, failure)
+            self.assertEqual(len(messages.output), 1)
+            self.assertIn(type(failure).__name__, messages.output[0])
+            self.assertNotIn("敏感 SQL 内容", messages.output[0])
+
+
+class PollingWorkerTests(unittest.TestCase):
+    """固定等待信号，无需 sleep。每一轮只运行一次 run_once。"""
+
+    def setUp(self):
+        self.runner = create_autospec(WorkflowRunner, instance=True)
+        self.worker = PollingWorker(worker_id="A", runner=self.runner, idle_wait_ms=250, error_wait_ms=2000)
+        self.stop = Mock(spec=Event)
+
+    def test_only_idle_or_conflict_or_lost_waits(self):
+        outcomes = list(WorkerOutcome)
+        self.stop.is_set.side_effect = [False] * len(outcomes) + [True]
+        self.runner.run_once.side_effect = outcomes
+        self.worker.run_forever(self.stop)
+        self.assertEqual(self.runner.run_once.call_count, 6)
+        self.assertEqual(self.stop.wait.call_args_list, [call(0.25)] * 3)
+
+    def test_invalid_wait_time_or_legacy_return_cannot_spin(self):
+        for value in (0, -1, True, 0.1):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                replace(self.worker, error_wait_ms=value)
+        for legacy in (True, False, "IDLE", None):
+            with self.subTest(legacy=legacy), self.assertRaisesRegex(TypeError, "WorkerOutcome"):
+                self.stop.is_set.side_effect = [False, True]
+                self.runner.run_once.return_value = legacy
+                self.worker.run_forever(self.stop)
+
+    def test_retryable_probe_and_busy_database_back_off_until_stopped(self):
+        busy = sqlite3.OperationalError("模拟写锁竞争")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        self.stop.is_set.side_effect = [False, False, True]
+        self.runner.run_once.side_effect = [ExecutorUnavailableError("HTTP 429", retryable=True), busy]
+        self.worker.run_forever(self.stop)
+        self.assertEqual(self.stop.wait.call_args_list, [call(2.0), call(2.0)])
+
+    def test_permanent_failure_is_never_an_idle_loop(self):
+        for failure in (ExecutorUnavailableError("HTTP 401"), sqlite3.OperationalError("缺表"),
+                        LeaseRenewalError("心跳失败"), WorkflowDataError("任务缺失"), TypeError("代码错误")):
+            with self.subTest(failure=type(failure)):
+                self.stop.is_set.side_effect = [False, True]
+                self.runner.run_once.side_effect = failure
+                with self.assertRaises(type(failure)):
+                    self.worker.run_forever(self.stop)
+                self.stop.wait.assert_not_called()

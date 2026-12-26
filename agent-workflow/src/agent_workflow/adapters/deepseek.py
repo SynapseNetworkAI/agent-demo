@@ -12,14 +12,35 @@ from deepseek_harness_runtime import resolve_bundled_launch_args
 
 from ..config import DeepSeekProfile, PermissionMode
 from ..workflow.entities import WorkflowRun, WorkflowStep
+from ..workflow.errors import ConfigurationError, HarnessFailure
 from ..workflow.executor import CandidateReader
 from ..workflow.health import check_model_service
-from ..workflow.runner import AgentResult, ExecutionInterrupted, HealthCheckResult
+from ..workflow.runner import AgentResult, HealthCheckResult
 from ..workflow.turn_store import ExecutionJournal
 
 
-class HarnessFailure(ExecutionInterrupted):
-    """收到非成功结果。不要把 SDK 的失败诊断当作模型回答或直接回显给看板。"""
+def _failure_reason(result: RunResult) -> str:
+    """只读取最终 turn/end 的安全字段。中途重试的错误不能代表最后结果。
+
+    返回值会出现在看板和日志中。禁止拼接模型正文、错误原文、请求头或整个事件。
+    此处只解释原因，不修改执行日志或推断本次输入能否重发。
+    """
+    allowed = ("error", "cancelled", "canceled", "interrupted", "timeout", "failed", "max_steps")
+    reason = result.finish_reason if result.finish_reason in allowed else "unknown"
+    for event in reversed(result.events):
+        if event.get("type") != "turn/end":
+            continue
+        data = event.get("data")
+        terminal = data.get("reason") if isinstance(data, dict) else None
+        error = terminal.get("error") if isinstance(terminal, dict) else None
+        if isinstance(error, dict):
+            code, status = error.get("code"), error.get("status")
+            if code in ("AUTH", "RATE_LIMIT", "TIMEOUT", "NETWORK", "PERMISSION_DENIED"):
+                reason += f"，错误码={code}"
+            if type(status) is int and 400 <= status <= 599:
+                reason += f"，HTTP {status}"
+        break
+    return reason
 
 
 def _task_dir(root: Path, session_id: str) -> Path:
@@ -54,11 +75,17 @@ class DeepSeekHarnessExecutor:
         """只检查本机依赖。领取后才能确定工单对应的 dsh_home 和工作区。"""
         # 用官方运行时自己的解析器检查当前平台的可执行文件、辅助程序和资源。
         # 不启动共享子进程，不为健康检查创建空 Session。
-        resolve_bundled_launch_args()
+        try:
+            resolve_bundled_launch_args()
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError(f"DeepSeek 运行时不可用，请检查安装和启动模式，{type(exc).__name__}") from exc
         for root in (self.profile.home_root, self.profile.workspace_root):
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ConfigurationError(f"无法创建 DeepSeek 运行时目录或工作区，{type(exc).__name__}") from exc
             if not os.access(root, os.W_OK | os.X_OK):
-                raise PermissionError("DeepSeek 运行时目录或工作区不可写")
+                raise ConfigurationError("DeepSeek 运行时目录或工作区不可写")
 
     def health_check(self) -> HealthCheckResult:
         """与 SDK 读取同一组环境变量，探测模型列表，不运行 Agent。"""
@@ -81,7 +108,7 @@ class DeepSeekHarnessExecutor:
             return self._run(run, step, prompt)
         except (HarnessError, TimeoutError, OSError) as exc:
             # 官方异常可能携带原始响应或本机路径。上层只得到可展示的通用说明。
-            raise HarnessFailure("DeepSeek 运行中断，请核对会话和执行记录") from exc
+            raise HarnessFailure(f"DeepSeek 运行中断，原因类型={type(exc).__name__}，请核对执行记录") from exc
 
     def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
         home = _task_dir(self.profile.home_root, run.session_id)
@@ -107,9 +134,12 @@ class DeepSeekHarnessExecutor:
             # 日志练习 3。区分发送前的失租和发送后未取得回执，保留本次 invocation。
             result = session.run(prompt)
             # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
-            if (result.session_id != session.id or result.finish_reason != "completed"
-                    or not result.final_response.strip()):
-                raise HarnessFailure("运行未正常结束或缺少最终回答，请核查本轮记录")
+            if result.session_id != session.id:
+                raise HarnessFailure("DeepSeek 返回的会话编号与当前句柄不符")
+            if result.finish_reason != "completed":
+                raise HarnessFailure(f"DeepSeek 未完成，结束原因={_failure_reason(result)}")
+            if not result.final_response or not result.final_response.strip():
+                raise HarnessFailure("DeepSeek 最终回答为空")
             # 只有业务输入成功才确认本轮和 SDK 会话。
             turn_id = self.journal.complete(
                 run, step, invocation, session_id=result.session_id, answer=result.final_response,

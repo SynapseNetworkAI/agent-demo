@@ -13,7 +13,7 @@ from deepseek_harness import RunResult
 from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import PermissionMode, load_settings
-from agent_workflow.workflow.runner import HealthCheckResult
+from agent_workflow.workflow.runner import HealthCheckResult, WorkerOutcome
 from agent_workflow.workflow.entities import Candidate, StepStatus
 from agent_workflow.workflow.executor import CandidateReader
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
@@ -83,8 +83,8 @@ class ExecutorTests(unittest.TestCase):
             return response()
 
         self.session.run.side_effect = observe
-        self.assertTrue(self.runner.run_once("A"))
-        self.assertFalse(self.runner.run_once("A"))
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.BLOCKED)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
         self.assertIsInstance(self.executor, DeepSeekHarnessExecutor)
         snapshot = self.worker.get(run_id)
         self.assertEqual(snapshot.run.external_session_id, self.session.id)
@@ -116,7 +116,7 @@ class ExecutorTests(unittest.TestCase):
         executor = replace(self.executor, candidates=reader)
         runner = replace(self.runner, executor=executor)
 
-        self.assertTrue(runner.run_once("A"))
+        self.assertIs(runner.run_once("A"), WorkerOutcome.COMPLETED)
         snapshot = self.worker.get(run_id)
         self.assertIs(snapshot.run.status, WorkflowState.VERIFYING)
         self.assertEqual(snapshot.run.candidate_sha, reader.find.return_value.candidate_sha)
@@ -162,13 +162,43 @@ class ExecutorTests(unittest.TestCase):
     def test_rejects_returned_diagnostics_and_refuses_replay(self):
         work = self.claim()
         self.session.run.return_value = response("错误信息", "error")
-        with self.assertRaises(HarnessFailure):
+        with self.assertRaisesRegex(HarnessFailure, "结束原因=error"):
             self.executor.execute(work.snapshot.run, work.step, prompt="修复")
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(work.snapshot.run, work.step, prompt="再来一次")
         self.session.run.assert_called_once_with("修复")
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_terminal_error_is_paused_without_exposing_raw_diagnostics(self):
+        # SDK 内部可能先遇到 429，最后才遇到 401。只采用最后的终态，绝不写入原文。
+        run_id = submit_task(self.worker, "auth", now=1)
+        failed = response("敏感回答", "error")
+        failed.events[:] = [
+            {"type": "turn/end", "data": {"reason": {"error": {"code": "RATE_LIMIT", "status": 429}}}},
+            {"type": "turn/end", "data": {"reason": {"error": {
+                "code": "AUTH", "status": 401, "message": "敏感诊断",
+            }}}},
+        ]
+        self.session.run.return_value = failed
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
+            self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
+        step, = self.worker.get(run_id).steps
+        self.assertIs(step.status, StepStatus.FAILED)
+        self.assertIsNone(step.owner)
+        for message in (step.error, logs.output[-1]):
+            self.assertIn("AUTH", message)
+            self.assertIn("HTTP 401", message)
+            self.assertNotIn("429", message)
+            self.assertNotIn("敏感", message)
+        # 本轮只接入步骤级暂停。ExecutionJournal.record_failure 仍由后续手写练习实现。
+        self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_empty_text_has_its_own_failure_reason(self):
+        work = self.claim()
+        self.session.run.return_value = response("  ")
+        with self.assertRaisesRegex(HarnessFailure, "最终回答为空"):
+            self.executor.execute(work.snapshot.run, work.step, prompt="分析")
 
     def test_expired_after_begin_never_sends_task(self):
         work = self.claim()
@@ -224,7 +254,7 @@ class ExecutorTests(unittest.TestCase):
     def test_runtime_start_failure_prevents_task_input(self):
         task = submit_task(self.worker, "denied", now=1)
         self.factory.return_value.__enter__.side_effect = PermissionError("敏感诊断")
-        self.assertTrue(self.runner.run_once("worker"))
+        self.assertIs(self.runner.run_once("worker"), WorkerOutcome.PAUSED)
         self.session.run.assert_not_called()
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone(), (0,))
         step, = self.worker.get(task).steps
@@ -258,7 +288,7 @@ class ExecutorTests(unittest.TestCase):
     def test_no_binding_when_result_belongs_to_another_session(self):
         work = self.claim()
         self.session.run.return_value = response(session_id="other")
-        with self.assertRaises(HarnessFailure):
+        with self.assertRaisesRegex(HarnessFailure, "会话编号"):
             self.executor.execute(work.snapshot.run, work.step, prompt="检查")
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))

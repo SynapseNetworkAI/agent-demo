@@ -1,13 +1,26 @@
 """工作流与引擎之间的接口。手写位置见 worker.py 和 executor.py，协议中不写业务逻辑。"""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 from .entities import AttemptFailure, Candidate, DeliveryOperation, VerificationReport, WorkflowRun, WorkflowStep
+from .errors import ExecutionInterrupted, ExecutorUnavailableError
 
 
-class ExecutionInterrupted(RuntimeError):
-    """外部调用未得到可信结果。消息必须脱敏，Worker 只登记暂停，不自动重试。"""
+class WorkerOutcome(StrEnum):
+    """描述一次调度的结果，和工单的 WorkflowState、步骤的 StepStatus 分开。
+
+    调用方应显式比较枚举。COMPLETED 仅表示本步骤成功提交，后续仍可能需要独立验收。
+    基础设施无法工作时直接抛异常，不能把故障转换成 IDLE。
+    """
+
+    IDLE = "IDLE"                      # 队列中没有当前 Worker 能处理的候选。
+    CLAIM_CONFLICT = "CLAIM_CONFLICT"  # 查到候选，但 claim 复查时已不能领取。
+    LEASE_LOST = "LEASE_LOST"          # 曾拿到票据，后来失效或提交被拒绝。
+    COMPLETED = "COMPLETED"            # 本步骤的成功结果已落库。
+    BLOCKED = "BLOCKED"                # 已提交明确的受阻事件，例如缺少 Git 候选。
+    PAUSED = "PAUSED"                  # 已记录暂停，需要核实是否有外部副作用。
 
 
 class AttemptInterrupted(ExecutionInterrupted):
@@ -40,6 +53,12 @@ class HealthCheckResult:
 
     healthy: bool  # False 时保留排队状态，不产生租约、执行尝试或失败事件。
     message: str   # 可以直接写入日志的短句，不能携带密钥、请求地址或远端错误正文。
+    retryable: bool = False  # 仅指服务探测能否退避后重试，与业务尝试次数无关。
+
+    def raise_if_unhealthy(self) -> None:
+        """手动检查和自动检查共享同一异常语义，避免一个返回失败、另一个返回空闲。"""
+        if not self.healthy:
+            raise ExecutorUnavailableError(self.message, retryable=self.retryable)
 
 
 class AgentExecutor(Protocol):
@@ -96,13 +115,13 @@ class DraftGateway(Protocol):
 class WorkflowRunner(Protocol):
     """单个后台 Worker 的入口。先练习执行一步，无需在线程里编写无限循环。"""
 
-    def run_once(self, worker: str) -> bool:
-        """尝试领取并处理一个步骤。没有可执行工作或竞争失败时返回 False。
+    def run_once(self, worker: str) -> WorkerOutcome:
+        """尝试领取并处理一个步骤。区分空闲、竞争失败、失租和三种已提交结果。
 
         用 WorkerStore 查任务与租约，按已开放的步骤类型选择执行器或验收器，
         再用 finish 提交证据。首轮 prompt 来自标题和验收条件，修复轮追加失败
         报告与候选引用。人工审批交由 API 处理，不要让 Worker 一直占着租约等待。
-        返回 True 表示本次步骤结果已提交，记录阻塞也算已提交。失租时返回 False。
+        领取前检查、续租或持久化出错时抛异常，外层决定退出或退避。
         交付与核对由后续练习接入。空闲等待由 PollingWorker 负责。
         """
         ...

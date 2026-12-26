@@ -14,13 +14,13 @@
 | --- | --- | --- |
 | 0 | [执行器初始化与健康检查](workflow-harness.md#health) | 先用 `--profile ds_v1 --check` 观察模型列表检查。再通过[离线测试](../tests/workflow/test_health.py)核对失败时没有领取、没有尝试记录。对比新建和恢复会话如何指定同一权限 |
 | 1 | [main](workflow-worker.md#debug) | 在前端提交任务。Worker 启动后调用 `run_once("worker-01")`，只处理队列中的一步 |
-| 2 | `DefaultWorkflowRunner.run_once` | `work is None` 时返回 `False`，不会执行或提交 |
+| 2 | `DefaultWorkflowRunner.run_once` | 阅读[调度结果与异常边界](workflow-worker.md#outcomes)。学会区分 `IDLE`、`CLAIM_CONFLICT`、`LEASE_LOST` 和真正的系统错误 |
 | 3 | `_claim_one` | 对比领取前的 `step`、领取后的 `ticket` 和重读后的 `current` |
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
 | 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
-| 8 | `store.finish` → `run_once` | 第一次成功记录结果返回 `True`，同一票据重复提交返回 `False` |
+| 8 | `store.finish` → `run_once` | `finish` 接受结果后按事件返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`，拒绝旧票据时返回 `LEASE_LOST` |
 | 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
 | 11a | [ExecutionJournal.latest](execution-journal.md#latest) | 仅按工单和步骤查最近的尝试。两条 `LatestTests` 通过，能解释空行与空字段的区别 |
@@ -29,7 +29,7 @@
 | 12a | [RecoveryManager.decide](execution-journal.md#decisions) | 用执行凭据和预算区分首次执行、采纳、暂停、阻塞与可重试，无需询问模型 |
 | 12b | [RetryPolicy.next_retry_at](execution-journal.md#retry-clock) | 完成退避时间计算和 11c 的重排分支。`PolicyTests` 和 `FailureTests` 两组通过 |
 | 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 先验证重领和成功采纳，再接通 `run_once`。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
-| 13 | `PollingWorker.run_forever` | 退避到期后重新竞争。等待时不持写锁，收到停止信号能退出 |
+| 13 | `PollingWorker.run_forever` | 已实现串行调度，运行 [PollingWorkerTests](../tests/workflow/test_worker_outcomes.py) 观察停止信号、空闲等待和故障退避 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
 | 15 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
 | 16 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
@@ -62,11 +62,11 @@
 flowchart TD
     U["DISK-17 · 提交任务和验收条件"] --> Q["next_step 查询候选"]
     Init["Worker 初始化执行器"] --> Q
-    Q -->|空队列| Idle
+    Q -->|空队列| Idle["IDLE"]
     Q -->|有候选| Ready{"执行器健康或已关闭检查？"}
-    Ready -->|否| Idle
+    Ready -->|否| CheckFailure["抛出 ExecutorUnavailableError，按故障类型退出或退避"]
     Ready -->|是| W["竞争领取已入队的执行步骤"]
-    W -->|未领到| Idle["结束本轮，等待调度"]
+    W -->|未领到| Conflict["CLAIM_CONFLICT"]
     W -->|领取并核对成功| Lease["启动心跳"]
     Lease -->|首次领取| Budget{"还有执行尝试预算吗"}
     Lease -->|接管或重试| Recover{"核对上次尝试"}
@@ -95,11 +95,12 @@ flowchart TD
     Pause --> Commit
     Block --> Commit
     Retry --> Commit
-    Commit -->|失租| Lost["只留诊断，退出本轮"]
+    Commit -->|失租| Lost["LEASE_LOST"]
+    Commit -->|续租异常| HeartbeatError["LeaseRenewalError"]
     Commit -->|已暂停或受阻| X
-    Commit -->|重试已入队，到期后| W
+    Commit -->|重试已入队，到期后| Q
     Commit -->|已登记候选| V{"独立验收候选 v1"}
-    V -->|可修复且仍有修复预算，创建新步骤| W
+    V -->|可修复且仍有修复预算，创建新步骤| Q
     V -->|通过| H{"批准的版本是 v1 吗"}
     V -->|无证据或耗尽预算| X["暂停或交给人"]
     H -->|否| X

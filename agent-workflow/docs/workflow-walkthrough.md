@@ -54,14 +54,15 @@ flowchart TD
 
 打开 [worker.py](../src/agent_workflow/workflow/worker.py)，在 `runner.run_once("worker-01")` 打断点。步入 `_claim_one`，比较 `next_step` 返回的步骤、`claim` 返回的租约和 `get` 重读的快照。三者对应同一个 `run_id`，这个编号由队列顺序决定。具体操作见[六个断点](workflow-worker.md#debug)。
 
-下面是**完成练习后的常驻调用树**。调试入口目前直接调用第三行的 `run_once`。以后再加外层 `run_forever`，让它决定何时再试。常驻进程会使用与 API 相同的数据库文件，各自打开连接。
+下面展示常驻宿主的调用树。当前 `worker.main()` 初始化后直接调用 `run_once`。常驻宿主可以调用 `run_forever`，由它控制调度节奏。
 
 ```text
-worker.main()
+宿主初始化执行器
 └── PollingWorker.run_forever(stop)       空闲时等待，有进展就继续
     └── DefaultWorkflowRunner.run_once(worker_id)   一次最多处理一个步骤
         ├── _claim_one()
         │   ├── store.next_step()          返回候选 WorkflowStep
+        │   ├── health.ensure_ready()      有候选时检查，失败抛异常
         │   ├── store.claim()              返回租约 Lease，竞争失败则停止
         │   └── store.get()                领取提交后，重读快照并核对票据
         ├── _process()                     在写事务外处理，长任务需要续租
@@ -70,7 +71,7 @@ worker.main()
         └── store.finish()                 保存本步结果，必要时登记下一步
 ```
 
-没有候选、竞争失败或失去执行权时，`run_once` 返回 `False`。成功提交结果时返回 `True`，即使提交的是“执行受阻”。`True` 说明这一步已有进展，整张卡可能还没完成。首版只开放 `EXECUTE`，等验收器接好后再开放 `VERIFY`。
+没有候选、竞争失败或失去执行权时，分别返回 `IDLE`、`CLAIM_CONFLICT` 或 `LEASE_LOST`。只有实际提交后才返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`。检查和基础设施故障走[异常路径](workflow-worker.md#outcomes)。首版只开放 `EXECUTE`，等验收器接好后再开放 `VERIFY`。
 
 <a id="state-and-step"></a>
 

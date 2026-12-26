@@ -28,7 +28,9 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 [执行器配置](config/application.toml)按 profile 生效。`ds_v1.permission_mode` 默认 `read-only`，准备好隔离代码副本后可选 `workspace-write`。创建和恢复会话时直接指定权限，每次只提交业务输入。`local_v1` 使用自研 SDK，可用 `./infra/start.sh worker --profile local_v1 --check` 检查会话库和模型服务。
 
-[健康检查](docs/workflow-harness.md#health)默认开启。有候选时才在领取前检查，失败保留原队列。`health_check_interval = 60` 表示同一个 Runner 对成功和失败结果均复用 60 秒。重启进程会重新检查。列表可访问不保证推理一定成功。
+[健康检查](docs/workflow-harness.md#health)默认开启。有候选时才在领取前检查，失败保留原队列，打印脱敏原因并以退出码 `1` 结束。`health_check_interval = 60` 表示同一个 Runner 对成功和失败结果均复用 60 秒。重启进程会重新检查。列表可访问不保证推理一定成功。
+
+[Worker 调度结果与异常](docs/workflow-worker.md#outcomes)解释了 `run_once()` 的六种返回值。空队列为 `IDLE`，竞争失败为 `CLAIM_CONFLICT`，失去租约为 `LEASE_LOST`。只有提交成功后才会返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`。这些调度结果均正常退出，具体情况看 `本轮调度结果` 日志。已知系统故障单独报错。
 
 ## 时间格式与旧库迁移
 

@@ -234,7 +234,9 @@ turn/start → assistant/attempt → llm/retry → llm/retry-started
 turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 ```
 
-**先区分两个 401。** [领取前健康检查](workflow-harness.md#health)的 `GET /models` 若返回 401，本轮跳过 `claim`，不新增尝试，步骤状态保持不变。上表统计的是业务推理请求，复盘时直接调用执行器，或让模型列表返回 200 后仅对推理请求注入错误。两种 HTTP 请求分开计数。
+**先区分两个 401。** [领取前健康检查](workflow-harness.md#health)的 `GET /models` 若返回 401，`ensure_ready` 会抛出 `ExecutorUnavailableError`，本轮跳过 `claim`，不新增尝试，步骤状态保持不变。上表统计的是业务推理请求，复盘时直接调用执行器，或让模型列表返回 200 后仅对推理请求注入错误。两种 HTTP 请求分开计数。
+
+[WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../src/agent_workflow/adapters/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，持票 Worker 提交暂停后返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
 
 **为什么推理时的 401 仍然是 STARTED？** [适配器](../src/agent_workflow/adapters/deepseek.py)已通过 `begin` 提交调用意图。收到错误后，它抛出 `HarnessFailure`，没有进入 `complete`，也还没有把错误写回同一行。`latest` 此时理应读出 `STARTED`。持票 Worker 后续可以记录步骤暂停，但步骤状态和尝试状态存放在不同的表中。
 
@@ -252,7 +254,7 @@ turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 ```mermaid
 flowchart TD
     Q["next_step 找到候选步骤"] --> Ready{"执行器健康或已关闭自动检查？"}
-    Ready -->|否| X
+    Ready -->|否| Preflight["抛出 ExecutorUnavailableError，不新增尝试"]
     Ready -->|是| L{"claim 成功且快照匹配？"}
     L -->|否| X["退出本轮"]
     L -->|是| H["启动心跳，读取本步骤最新尝试"]
@@ -273,8 +275,9 @@ flowchart TD
     F --> Stop
     R --> Stop
     P --> Stop
-    Stop --> Valid{"还有最新有效票据？"}
-    Valid -->|否| X
+    Stop -->|续租异常| FailLease["抛出 LeaseRenewalError，禁止提交"]
+    Stop -->|正常退出| Valid{"还有最新有效票据？"}
+    Valid -->|否| Lost["LEASE_LOST"]
     Valid -->|是| Route{"本轮需要提交什么？"}
     Route -->|新失败| Fail["record_failure 原子记录和分流"]
     Route -->|恢复旧成功| Adopt["adopt 复核新票据和旧回执"]

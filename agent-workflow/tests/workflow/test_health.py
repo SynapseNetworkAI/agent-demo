@@ -16,6 +16,7 @@ from agent_harness import AgentHarness
 from agent_harness.config import get_settings as harness_settings
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import load_settings
+from agent_workflow.workflow.errors import ExecutorUnavailableError
 from agent_workflow.workflow.executor import EngineAgentExecutor
 from agent_workflow.workflow.health import HealthMonitor, check_model_service
 from agent_workflow.workflow.runner import AgentExecutor, HealthCheckResult
@@ -57,12 +58,14 @@ class ModelProbeTests(unittest.TestCase):
                 self.get.return_value = httpx.Response(status, text="offline-secret")
                 result = self.probe()
                 self.assertFalse(result.healthy)
+                self.assertEqual(result.retryable, status in (429, 503))
                 self.assertNotIn("offline-secret", result.message)
         for error in (httpx.ReadTimeout("offline-secret"), httpx.ConnectError("offline-secret")):
             with self.subTest(error=type(error)):
                 self.get.side_effect = error
                 result = self.probe()
                 self.assertFalse(result.healthy)
+                self.assertTrue(result.retryable)
                 self.assertNotIn("offline-secret", result.message)
 
     def test_bad_payload_is_rejected_but_model_aliases_are_allowed(self):
@@ -166,10 +169,14 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 if result.healthy:
                     main(["--check"])
                 else:
-                    with self.assertRaises(SystemExit) as exited:
+                    with self.assertLogs("agent_workflow.workflow.worker", level="ERROR") as logs, \
+                            self.assertRaises(SystemExit) as exited:
                         main(["--check"])
                     self.assertEqual(exited.exception.code, 1)
-                self.assertIn(result.message, out.getvalue())
+                    self.assertIsInstance(exited.exception.__cause__, ExecutorUnavailableError)
+                    self.assertIn(result.message, logs.output[0])
+                if result.healthy:
+                    self.assertIn(result.message, out.getvalue())
                 self.assertEqual(fake.method_calls, [call.initialize(), call.health_check(), call.close()])
                 store.assert_not_called()
 
@@ -199,10 +206,11 @@ class HealthMonitorTests(unittest.TestCase):
         clock = Mock(return_value=10.0)
         monitor = HealthMonitor(interval=60, clock=clock)
         runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=lambda: 100, health=monitor)
-        with self.assertLogs("agent_workflow.workflow.health", level="WARNING"):
-            self.assertFalse(runner.run_once("A"))
-        clock.return_value = 69.999
-        self.assertFalse(runner.run_once("A"))
+        # 首次失败与命中失败缓存都必须暴露相同原因，不允许返回 IDLE。
+        for now in (10.0, 69.999):
+            clock.return_value = now
+            with self.assertRaisesRegex(ExecutorUnavailableError, DOWN.message):
+                runner.run_once("A")
         self.assertEqual(store.get(run_id), before)
         executor.execute.assert_not_called()
         executor.health_check.assert_called_once()
@@ -218,14 +226,14 @@ class HealthMonitorTests(unittest.TestCase):
         monitor = HealthMonitor(interval=30, clock=clock)
         first = create_autospec(AgentExecutor, instance=True)
         first.health_check.return_value = UP
-        self.assertTrue(monitor.ready(first))
+        self.assertIsNone(monitor.ensure_ready(first))
         clock.return_value = 29.99
-        self.assertTrue(monitor.ready(first))
+        self.assertIsNone(monitor.ensure_ready(first))
         first.health_check.assert_called_once()
         second = create_autospec(AgentExecutor, instance=True)
         second.health_check.return_value = UP
-        self.assertTrue(monitor.ready(second))
+        self.assertIsNone(monitor.ensure_ready(second))
         second.health_check.assert_called_once()
         second.reset_mock()
-        self.assertTrue(HealthMonitor(enabled=False).ready(second))
+        self.assertIsNone(HealthMonitor(enabled=False).ensure_ready(second))
         second.health_check.assert_not_called()

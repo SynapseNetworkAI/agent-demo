@@ -9,8 +9,9 @@ if TYPE_CHECKING:
     from agent_harness import AgentHarness
 
 from .entities import Candidate, WorkflowRun, WorkflowStep
+from .errors import ConfigurationError, ExecutionInterrupted
 from .health import check_model_service
-from .runner import AgentResult, ExecutionInterrupted, HealthCheckResult
+from .runner import AgentResult, HealthCheckResult
 from .turn_store import ExecutionJournal
 
 
@@ -38,7 +39,10 @@ class EngineAgentExecutor:
 
     def initialize(self) -> None:
         """由自研 SDK 确认会话可以跨进程恢复，并与 Workflow 的数据库分开。"""
-        self.harness.require_persistence(separate_from=self.journal.path)
+        try:
+            self.harness.require_persistence(separate_from=self.journal.path)
+        except ValueError as exc:
+            raise ConfigurationError("自研 Harness 需要开启 SQLite 自动保存，并与工作流使用独立数据库") from exc
 
     def health_check(self) -> HealthCheckResult:
         """沿用自研 SDK 已加载的配置，不重新读取 TOML，不执行 decide 或工具。"""
@@ -76,11 +80,19 @@ class EngineAgentExecutor:
             # 用 invocation 关联脱敏的 UNKNOWN，不能把所有异常都标成可重试。
             result = session.run(prompt)
         except (HarnessError, TimeoutError, OSError) as exc:
-            raise ExecutionInterrupted("自研 Agent 调用中断，请核对 SDK 会话和执行记录") from exc
+            # SDK 可能已包装底层异常。只记录类型，原始异常链保留给本机调试器。
+            reason = type(exc.__cause__ or exc).__name__
+            raise ExecutionInterrupted(f"自研 Agent 调用中断，原因类型={reason}，请核对执行记录") from exc
 
-        if (result.finish_reason is not FinishReason.COMPLETED or result.session_id != session.id
-                or not result.turn_id or not result.turn_id.strip() or not result.final_response.strip()):
-            raise ExecutionInterrupted("自研 Agent 未返回匹配的完整轮次，已暂停执行")
+        if result.session_id != session.id:
+            raise ExecutionInterrupted("自研 SDK 返回的会话编号与当前句柄不符")
+        if result.finish_reason is not FinishReason.COMPLETED:
+            reason = result.finish_reason.value if isinstance(result.finish_reason, FinishReason) else "unknown"
+            raise ExecutionInterrupted(f"自研 Agent 未完成，结束原因={reason}")
+        if not result.turn_id or not result.turn_id.strip():
+            raise ExecutionInterrupted("自研 SDK 缺少有效的轮次编号")
+        if not result.final_response or not result.final_response.strip():
+            raise ExecutionInterrupted("自研 Agent 最终回答为空")
 
         # SDK 已确认会话保存成功。工作流只写自己的映射和执行凭据，不读取 SDK 消息表。
         turn_id = self.journal.complete(

@@ -62,19 +62,25 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result, AgentResult(turn_id="t2", answer=answer, candidate=None))
 
     def test_wrong_session_or_blank_turn_stops_before_candidate_lookup(self):
-        for invalid in (replace(self.result, session_id=RUN.session_id), replace(self.result, turn_id="  "),
-                        replace(self.result, final_response=""), replace(self.result, finish_reason=FinishReason.TIMEOUT)):
+        for invalid, reason in (
+            (replace(self.result, session_id=RUN.session_id), "会话编号"),
+            (replace(self.result, turn_id="  "), "轮次编号"),
+            (replace(self.result, final_response=""), "最终回答为空"),
+            (replace(self.result, finish_reason=FinishReason.TIMEOUT), "timeout"),
+        ):
             with self.subTest(result=invalid):
                 self.handle.run.return_value = invalid
-                with self.assertRaises(ExecutionInterrupted):
+                with self.assertRaisesRegex(ExecutionInterrupted, reason):
                     self.executor.execute(RUN, EXECUTE, prompt="检查边界")
                 self.reader.find.assert_not_called()
                 self.journal.complete.assert_not_called()
 
     def test_sdk_failure_is_not_retried_or_reported_as_a_candidate(self):
         self.handle.run.side_effect = TimeoutError("模型超时")
-        with self.assertRaises(ExecutionInterrupted):
+        with self.assertRaisesRegex(ExecutionInterrupted, "TimeoutError") as caught:
             self.executor.execute(RUN, EXECUTE, prompt="检查边界")
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+        self.assertNotIn("模型超时", str(caught.exception))
         self.handle.run.assert_called_once()
         self.reader.find.assert_not_called()
         self.journal.complete.assert_not_called()

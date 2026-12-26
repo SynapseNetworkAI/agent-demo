@@ -17,7 +17,8 @@ from threading import Event, current_thread
 from unittest.mock import Mock, call, create_autospec, patch
 
 from agent_workflow.workflow import worker
-from agent_workflow.workflow.runner import AgentExecutor, ExecutionInterrupted
+from agent_workflow.workflow.errors import LeaseRenewalError
+from agent_workflow.workflow.runner import AgentExecutor, ExecutionInterrupted, WorkerOutcome
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent
 from agent_workflow.workflow.store import StepResult, WorkerStore
@@ -128,10 +129,11 @@ class LeaseHeartbeatTests(unittest.TestCase):
             raise RuntimeError("模拟时钟异常")
 
         heartbeat.now_ms = broken_clock
-        with self.assertLogs(worker.logger, level="WARNING"):
-            heartbeat.start()
-            self.assertTrue(failed.wait(TIMEOUT))
-            self.assertIsNone(heartbeat.stop())
+        heartbeat.start()
+        self.assertTrue(failed.wait(TIMEOUT))
+        with self.assertRaisesRegex(LeaseRenewalError, "心跳续租") as caught:
+            heartbeat.stop()
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
         self.store.renew.assert_not_called()
         self.assertFalse(self.signal.thread.is_alive())
 
@@ -141,8 +143,9 @@ class LeaseHeartbeatTests(unittest.TestCase):
         heartbeat.start()
         self.assertTrue(self.signal.parked.wait(TIMEOUT))
         heartbeat.now_ms = Mock(side_effect=RuntimeError("模拟时钟异常"))
-        with self.assertLogs(worker.logger, level="WARNING"):
-            self.assertIsNone(heartbeat.stop())
+        with self.assertRaisesRegex(LeaseRenewalError, "读取时钟") as caught:
+            heartbeat.stop()
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
         self.assertFalse(self.signal.thread.is_alive())
         self.store.renew.assert_not_called()
 
@@ -205,7 +208,14 @@ class LeaseHeartbeatTests(unittest.TestCase):
         # 不发停止信号，检查心跳在发现失租时是否会自己退出。
         self.signal.thread.join(TIMEOUT)
         self.assertFalse(self.signal.thread.is_alive(), "失租后应主动结束心跳")
-        self.assertIsNone(heartbeat.stop())
+        if isinstance(outcome, Exception):
+            # 可确认失租返回 None，无法确认的系统错误则要把原异常带回主线程。
+            with self.assertRaises(LeaseRenewalError) as caught:
+                heartbeat.stop()
+            self.assertIs(caught.exception.__cause__, outcome)
+            self.assertNotIn("模拟数据库不可用", str(caught.exception))
+        else:
+            self.assertIsNone(heartbeat.stop())
         self.assertEqual(self.store.method_calls, [
             call.renew(self.ticket, now=11_125, ttl=30_000),
             call.renew(first, now=21_125, ttl=30_000),
@@ -215,9 +225,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.check_lost(None)
 
     def test_database_error_prevents_submission(self):
-        # 异常留在子线程，主线程不能因此把上一次成功取得的票据当成可提交结果。
-        with self.assertLogs(worker.logger, level="WARNING"):
-            self.check_lost(sqlite3.OperationalError("模拟数据库不可用"))
+        self.check_lost(sqlite3.OperationalError("模拟数据库不可用"))
 
     def test_ticket_expires_while_stopping(self):
         heartbeat = self.make_heartbeat()
@@ -276,8 +284,8 @@ class RunnerHeartbeatTests(unittest.TestCase):
         self.trace.attach_mock(self.store.finish, "finish")
 
     def test_no_claim_does_not_create_heartbeat(self):
-        self.claim.return_value = None
-        self.assertIs(self.runner.run_once("A"), False)
+        self.claim.return_value = WorkerOutcome.IDLE
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
         self.factory.assert_not_called()
         self.assertEqual(self.trace.mock_calls, [])
 
@@ -288,7 +296,7 @@ class RunnerHeartbeatTests(unittest.TestCase):
             return self.latest
 
         self.heartbeat.stop.side_effect = stopped
-        self.assertIs(self.runner.run_once("A"), True)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.BLOCKED)
         self.factory.assert_called_once_with(store=self.store, ticket=self.work.ticket,
                                               policy=self.runner.policy, now_ms=self.clock)
         self.assertEqual(self.trace.mock_calls, [
@@ -298,14 +306,14 @@ class RunnerHeartbeatTests(unittest.TestCase):
 
     def test_lost_lease_skips_finish_even_with_a_result(self):
         self.heartbeat.stop.return_value = None
-        self.assertIs(self.runner.run_once("A"), False)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)
         self.assertEqual(self.trace.mock_calls, [call.start(), call.process(self.work), call.stop()])
         self.store.finish.assert_not_called()
 
     def test_interruption_still_stops_before_saving_pause(self):
         # 适配器能识别的中断仍按原设计请求暂停，只有最新票据才允许提交。
         self.process.side_effect = ExecutionInterrupted("SDK 返回结果不确定")
-        self.assertIs(self.runner.run_once("A"), True)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
         pause = StepResult(event=None, error="SDK 返回结果不确定")
         self.assertEqual(self.trace.mock_calls, [
             call.start(), call.process(self.work), call.stop(),
@@ -324,5 +332,5 @@ class RunnerHeartbeatTests(unittest.TestCase):
     def test_finish_can_still_reject_the_ticket(self):
         # 停止心跳与提交之间仍有时间差，是否提交成功最终由数据库决定。
         self.store.finish.return_value = False
-        self.assertIs(self.runner.run_once("A"), False)
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)
         self.store.finish.assert_called_once_with(self.latest, now=100, result=self.result)

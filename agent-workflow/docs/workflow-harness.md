@@ -22,11 +22,14 @@ flowchart TD
     Boot["Worker 按配置装配执行器并 initialize"] --> Q["next_step 只读查找匹配的步骤"]
     DB --> Q
     Q -->|有候选| Gate{"健康检查通过或已关闭？"}
-    Q -->|空队列| Idle["本轮不领取"]
-    Gate -->|否| Idle
-    Gate -->|是| W{"claim 成功且快照匹配？"}
-    W -->|否| Idle
-    W -->|是| R["首次 EXECUTE 使用已装配的 AgentExecutor"]
+    Q -->|空队列| Idle["IDLE"]
+    Gate -->|否| Down["抛出 ExecutorUnavailableError"]
+    Gate -->|是| W{"claim 是否成功？"}
+    W -->|否| Race["CLAIM_CONFLICT"]
+    W -->|是| Snap{"检查快照与票据"}
+    Snap -->|身份矛盾| Bad["抛出 WorkflowDataError"]
+    Snap -->|已失效| Lost["LEASE_LOST"]
+    Snap -->|有效| R["首次 EXECUTE 使用已装配的 AgentExecutor"]
     R -->|local| L["本地适配器"]
     R -->|deepseek_harness| D["DeepSeek 适配器"]
     R -->|codex| C["Codex 适配器"]
@@ -191,20 +194,22 @@ flowchart TD
     Init["选 profile → initialize"] --> Mode{"仅检查 --check？"}
     Mode -->|是| Manual["强制 health_check，输出结果，成功退出 0，失败退出 1"]
     Mode -->|否| Read["next_step，读完即释放连接"]
-    Read -->|无候选| End["结束本轮"]
+    Read -->|无候选| End["返回 WorkerOutcome"]
     Read -->|有候选| Auto{"health_check_enabled？"}
     Auto -->|否| Lock
     Auto -->|是| Cache{"同一执行器的检查结果仍有效？"}
     Cache -->|是| OK
     Cache -->|否| Check["health_check，缓存成功或失败"]
     Check --> OK{"healthy？"}
-    OK -->|否| End
+    OK -->|否| Error["抛出 ExecutorUnavailableError"]
+    Error --> Close
     OK -->|是| Lock["重新取时，claim 在写事务中复查"]
     Lock -->|竞争失败| End
     Lock -->|领取成功| Exec["核验快照、启动心跳、处理步骤、提交结果"]
     Exec --> End
     End --> Close["finally 调用 close"]
     Manual --> Close
+    Close -->|健康检查失败| Exit["命令退出 1"]
 ```
 
 ### 5.2 权限从哪里来
@@ -237,8 +242,8 @@ health_check_interval = 60
 - 官方版使用 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）。[探测代码](../src/agent_workflow/workflow/health.py) 带认证请求 [GET /models](https://api-docs.deepseek.com/zh-cn/api/list-models/)，HTTP 超时参数最多 5 秒，禁止跳转。不会发送测试提问。缺密钥、401、403、429、超时、空模型列表或响应格式异常都会失败，诊断不输出密钥和响应正文。
 - 模型网关可能仅列出别名。列表中存在可用编号但没有精确匹配时，返回通过并提示核对模型名。检查只验证列表接口，无法保证推理接口权限、额度或本次工具执行成功。
 - 自研版检查会话库文件，再按自研 SDK 的模型配置探测服务。注入测试模型时跳过外部网络，当前尚未实现的 OpenAI 适配器会返回不可用。
-- `HealthMonitor` 使用单调时钟。同一个 Runner 在 0 秒检查失败，第 10 秒再次遇到候选仍跳过领取，第 60 秒可以再次检查。成功结果也按相同间隔复用。没有后台探测线程。当前命令每次只处理一步，重新启动进程会重新检查。关闭自动探测可用于仅支持推理、不提供模型列表的网关。
-- 检查时尚未取得执行权。检查失败不改 `owner`、`epoch` 或步骤状态，也不消耗尝试次数。其他 Worker 可能在检查期间领取任务，需要 `claim` 重新核验。领取后仍靠心跳、[执行日志](execution-journal.md)和 `finish` 处理执行中断。
+- `HealthMonitor` 使用单调时钟。同一个 Runner 在 0 秒检查失败，第 10 秒再次遇到候选时 `ensure_ready` 从缓存抛出相同原因的异常，第 60 秒可以再次检查。成功结果也按相同间隔复用。没有后台探测线程。当前命令每次只处理一步，重新启动进程会重新检查。关闭自动探测可用于仅支持推理、不提供模型列表的网关。
+- 检查时尚未取得执行权。`ensure_ready` 失败时单步命令与 `--check` 均退出 1。常驻循环只对限流、网络超时和指定的临时服务故障等退避，认证失败直接向上抛出。参见[调度结果与异常](workflow-worker.md#outcomes)。检查失败不改 `owner`、`epoch` 或步骤状态，也不消耗尝试次数。其他 Worker 可能在检查期间领取任务，需要 `claim` 重新核验。领取后仍靠心跳、[执行日志](execution-journal.md)和 `finish` 处理执行中断。
 
 可从[权限与会话测试](../tests/workflow/test_harness.py)、[健康检查测试](../tests/workflow/test_health.py)和[官方 SDK 本地回放](../tests/workflow/runtime_lab.py)核对上述行为。
 

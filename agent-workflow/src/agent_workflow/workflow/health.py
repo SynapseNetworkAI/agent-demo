@@ -22,7 +22,7 @@ def check_model_service(*, base_url: str, api_key_env: str, model: str,
     """
     key = os.environ.get(api_key_env, "").strip()
     if not key:
-        return HealthCheckResult(False, "未配置模型服务密钥")
+        return HealthCheckResult(False, f"未配置模型服务密钥，请设置 {api_key_env}")
     try:
         # 探测使用短超时，不能按 Agent 的整个任务时限阻塞队列。
         response = httpx.get(
@@ -31,16 +31,25 @@ def check_model_service(*, base_url: str, api_key_env: str, model: str,
             timeout=min(timeout, 5.0), follow_redirects=False,
         )
         if response.status_code in (401, 403):
-            return HealthCheckResult(False, "模型服务认证或授权失败，请检查凭据")
+            return HealthCheckResult(False, f"模型服务认证或授权失败，HTTP {response.status_code}，请检查凭据")
         if response.status_code == 429:
-            return HealthCheckResult(False, "模型服务限流，请稍后检查")
+            return HealthCheckResult(False, "模型服务限流，HTTP 429", retryable=True)
         if response.status_code != 200:
-            return HealthCheckResult(False, f"模型列表请求失败，HTTP {response.status_code}")
-        payload = response.json()
+            return HealthCheckResult(False, f"模型列表请求失败，HTTP {response.status_code}",
+                                     retryable=response.status_code in (408, 500, 502, 503, 504))
     except httpx.TimeoutException:
-        return HealthCheckResult(False, "模型列表请求超时")
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        return HealthCheckResult(False, "模型列表请求失败或响应格式错误")
+        return HealthCheckResult(False, "模型列表请求超时", retryable=True)
+    except httpx.NetworkError as exc:
+        return HealthCheckResult(False, f"模型服务网络异常，{type(exc).__name__}", retryable=True)
+    except (httpx.InvalidURL, httpx.UnsupportedProtocol, ValueError):
+        return HealthCheckResult(False, "模型服务地址或请求配置无效")
+    except httpx.HTTPError as exc:
+        return HealthCheckResult(False, f"模型列表请求失败，{type(exc).__name__}")
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return HealthCheckResult(False, "模型列表响应不是有效的 JSON")
 
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list):
@@ -66,10 +75,13 @@ class HealthMonitor:
     _next_check: float = field(default=0, init=False)
     _executor: AgentExecutor | None = field(default=None, init=False, repr=False)
 
-    def ready(self, executor: AgentExecutor) -> bool:
-        """同一执行器在间隔内复用成功与失败。到期时再检查，避免故障时反复访问服务。"""
+    def ensure_ready(self, executor: AgentExecutor) -> None:
+        """检查通过或配置关闭时直接放行。缓存的失败也要抛出，不能被当成空队列。
+
+        探测只返回可公开的诊断。由单步命令或常驻调度器决定如何报告、退出或等待。
+        """
         if not self.enabled:
-            return True
+            return
         if self._executor is not executor or self._last is None or self.clock() >= self._next_check:
             result = executor.health_check()
             self._executor = executor
@@ -77,6 +89,4 @@ class HealthMonitor:
             self._next_check = self.clock() + self.interval
             if result.healthy:
                 logger.info("执行器检查通过，%s", result.message)
-            else:
-                logger.warning("执行器暂不可用，本轮不领取任务，%s", result.message)
-        return self._last.healthy
+        self._last.raise_if_unhealthy()

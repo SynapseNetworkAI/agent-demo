@@ -13,9 +13,11 @@
 
 ### 写 latest 前，先观察已经接通的执行器
 
-1. 从仓库根目录运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_health tests.workflow.test_harness -v)`。测试不访问真实模型。在 [worker.main](../src/agent_workflow/workflow/worker.py) 看 `initialize`，在 `_claim_one` 看 `health.ready`。说明为什么健康检查失败时不会新增 `workflow_agent_turns`。
+1. 从仓库根目录运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_health tests.workflow.test_harness -v)`。测试不访问真实模型。在 [worker.main](../src/agent_workflow/workflow/worker.py) 看 `initialize`，在 `_claim_one` 看 `health.ensure_ready`。说明为什么健康检查失败时不会新增 `workflow_agent_turns`。
 2. 需要检查本机配置时，运行 `(cd agent-workflow && ./infra/start.sh worker --profile ds_v1 --check)`。它用当前环境的凭据访问模型列表，不提交任务。对照[检查流程图](workflow-harness.md#health)，说出这个检查无法保证什么。
 3. 在 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 观察首次启动的 `DSH_PERMISSION_MODE` 和恢复时的 `permission_mode`，再检查 `check_before_input` 与唯一一次 `session.run(prompt)` 的先后顺序。比较领取前认证失败和 `begin` 后推理失败各能读到哪些日志。
+
+4. 运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_worker_outcomes -v)`。在[调度结果与异常](workflow-worker.md#outcomes)的表格中找到空队列、查到候选后缺少密钥和失租三条路径。随后运行 `tests.workflow.test_harness.ExecutorTests.test_terminal_error_is_paused_without_exposing_raw_diagnostics`，对比 `PAUSED`、`FAILED` 和 `STARTED` 为什么可以同时出现。
 
 ### 第 06 题的七个练习步骤
 
@@ -50,10 +52,15 @@
 
 ```mermaid
 flowchart TD
-    Boot[初始化执行器，查找候选] --> Gate{有候选且通过或关闭检查吗}
-    Gate -->|否| Skip[不领取，不产生尝试]
-    Gate -->|是| A[领取 EXECUTE 并核对快照]
-    A --> P{首次领取这一步吗}
+    Boot[初始化执行器，查找候选] -->|有候选| Gate{健康检查通过或已关闭吗}
+    Boot -->|空队列| Idle[IDLE]
+    Gate -->|否| Error[抛出 ExecutorUnavailableError，未产生尝试]
+    Gate -->|是| Claim{竞争领取}
+    Claim -->|失败| Conflict[CLAIM_CONFLICT]
+    Claim -->|成功| A[核对身份和执行权]
+    A -->|凭据失效| LOST
+    A -->|数据缺失| Fault[抛出 WorkflowDataError]
+    A -->|有效| P{首次领取这一步吗}
     P -->|是| Init[官方 SDK 子进程设置 DSH_PERMISSION_MODE]
     Init --> B{任务已绑定 SDK 会话吗}
     P -->|否| H[当前先请求暂停，等待核对]
@@ -67,13 +74,13 @@ flowchart TD
     F -->|成功| G[原子确认回执与绑定]
     F -->|结果不确定| H
     H --> T{finish 复核票据}
-    T -->|有效| PAUSE[记录 STEP_PAUSED]
-    T -->|失效| LOST[返回 False，不能改业务状态]
+    T -->|有效| PAUSE[记录 STEP_PAUSED，返回 PAUSED]
+    T -->|失效| LOST[返回 LEASE_LOST，不能改业务状态]
     G --> I{有本步的有效提交吗}
     I -->|无| J[finish 提交 EXECUTION_BLOCKED]
     I -->|有| K[finish 提交 PATCH_READY]
     J -->|有效| BLOCK[BLOCKED]
-    K -->|有效| L[VERIFYING 与 verify-1]
+    K -->|有效| L[返回 COMPLETED，任务为 VERIFYING]
     J -->|失效| LOST
     K -->|失效| LOST
 ```
@@ -86,7 +93,7 @@ flowchart TD
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness.ExecutorTests.test_run_once_queues_verification_for_confirmed_candidate tests.workflow.test_workflow_finish -v)
 ```
 
-1. 在 [run_once](../src/agent_workflow/workflow/worker.py) 的 `return self.store.finish(...)` 前对比 `work.ticket`、`heartbeat.stop()` 返回的 `ticket` 和 `result`，确认事件是 `PATCH_READY`，轮次和候选都有值。
+1. 在 [run_once](../src/agent_workflow/workflow/worker.py) 的 `if not self.store.finish(...)` 前对比 `work.ticket`、`heartbeat.stop()` 返回的 `ticket` 和 `result`，确认事件是 `PATCH_READY`，轮次和候选都有值。
 2. 步入 [finish](../src/agent_workflow/workflow/sqlite_worker.py)，对照 `run["confirmed_turn_id"]` 和 `result.turn_id`。观察同一事务里 `execute-1` 变为 `SUCCEEDED`，任务变为 `VERIFYING`，新步骤 `verify-1` 为 `PENDING`。
 3. 在[事务测试](../tests/workflow/test_workflow_finish.py)里运行 `test_event_failure_rolls_back_candidate_and_verify_step`。最后一条 SQL 故意失败，退出事务后检查候选和验收步骤都已撤销，已确认的 Agent 轮次仍在。
 
@@ -98,7 +105,7 @@ flowchart TD
 | 2 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 模拟慢调用、最后一次续租正在写入和异常退出。停止后取最新票据给 `finish` |
 | 3 | [执行日志与失败原因](execution-journal.md#journal-path) | 先查日志，再读 SDK 事件，统一失败对象并原子落库。未知结果先暂停 |
 | 4 | [有限重试与成功采纳](execution-journal.md#decisions) | 通过程序核实重做条件，补齐退避与领取。最后接入 Worker，采纳旧结果不消耗次数 |
-| 5 | [PollingWorker.run_forever](workflow-worker.md#worker-tests) | 等待期间释放写锁。到达重试时间后重新参与领取，停止信号可唤醒等待 |
+| 5 | [复习 PollingWorker.run_forever](workflow-worker.md#outcomes) | 验证空闲等待、暂时故障退避和永久故障抛出。对比重新查队列与重放同一次执行的区别 |
 | 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。确认旧调用停止后再切换 Harness，保留技术尝试次数 |
 | 7 | [独立验收与修复](python-agent/04-evaluation.md) | 增加 `VERIFY` 的领取与快照验证，再写 `_verify`。修复保留会话，新步骤有新的轮次号 |
 | 8 | [审批与交付](python-agent/02-workflow.md#task07) | 绑定提交和报告。远程写超时先核对，审批通过后才允许创建草稿 PR |

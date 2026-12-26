@@ -1,6 +1,6 @@
 # Worker 如何领取任务并调用 engine.run
 
-[项目首页](../../agent-harness/README.md) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
+[项目首页](../README.md) · [调度结果与异常](#outcomes) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
 **从看板提交，Worker 单独执行。** [worker.py](../src/agent_workflow/workflow/worker.py) 每次从 [application.toml](../config/application.toml) 指定的队列领取一步。默认 `ds_v1` 调用官方 DeepSeek Harness，可能产生模型费用。离线调试见 [SDK 与 Worker 测试](next-steps.md)。
 
@@ -20,7 +20,7 @@
 | `--profile local_v1` | 只处理创建时已绑定自研 SDK 的任务。调试新卡先将默认配置改成 `local_v1` 并重启 API，再在前端提交 |
 | `--database 路径` | 只覆盖 Worker 的数据库路径。调试看板任务时必须与 API 的实际数据库一致 |
 
-先在 `executor.initialize()` 看本机运行时与目录，再在 `self.health.ready(self.executor)` 观察领取前检查。空队列会跳过这个断点。若出现「执行器暂不可用」，当前步骤还没有被这个 Worker 领取。检查密钥和服务地址后可用 `--check` 单独验证。
+先在 `executor.initialize()` 看本机运行时与目录，再在 `self.health.ensure_ready(self.executor)` 观察领取前检查。空队列会跳过这个断点。若出现 `ExecutorUnavailableError`，当前步骤还没有被这个 Worker 领取。检查密钥和服务地址后可用 `--check` 单独验证。
 
 日志中出现「开始调用 Agent」表示已走到执行器，「Agent 返回」表示已得到轮次。查看 `workflow_agent_turns.status` 和看板事件可核对后续结果。只读运行即使取得完整回答，缺少可核验的 Git 候选时也会进入 `BLOCKED`。
 
@@ -43,31 +43,87 @@ flowchart TD
     B -->|读取已有步骤| Q
     R --> Q["3 · next_step<br/>选最早可领取的步骤"]
     Q -->|有候选| Check{"执行器健康或已关闭检查？"}
-    Check -->|否| N
+    Check -->|否| Fault["抛出 ExecutorUnavailableError，尚无租约"]
     Check -->|是| L["4 · claim 取得写锁并复查"]
-    Q -->|无候选| N["返回 False"]
-    L -->|已被领取| N
+    Q -->|无候选| Idle["IDLE"]
+    L -->|已被领取| Conflict["CLAIM_CONFLICT"]
     L -->|首次领取| T["5 · state.transition<br/>PENDING + CLAIMED → EXECUTING"]
     T --> U["写入步骤、任务和事件"]
     L -->|修复或过期接管| U
     U -->|写入失败| E["回滚并抛出错误"]
     U -->|提交成功| G["6 · get 重读并核对租约"]
-    G -->|失效| N
-    G -->|有效| S["返回 ClaimedStep"]
+    G -->|快照或身份异常| Bad["抛出 WorkflowDataError"]
+    G -->|票据失效| Lost["LEASE_LOST"]
+    G -->|有效| S["返回 ClaimedStep，启动心跳"]
     S --> P{"_process · 本步是否被接管"}
     P -->|是| Hold["请求暂停，禁止重发"]
     P -->|否| Exec["首次执行该步骤"]
-    Exec --> F["finish 复核票据并尝试提交"]
-    Hold --> F
-    F -->|票据失效| N
-    F -->|提交成功| OK["返回 True"]
+    Exec -->|取得 StepResult| Stop
+    Exec -->|ExecutionInterrupted| Hold
+    Hold --> Stop["停止心跳，等待线程退出"]
+    Stop -->|时钟或续租异常| Broken["抛出 LeaseRenewalError"]
+    Stop -->|无有效票据| Lost
+    Stop -->|取得最后一张票据| F{"finish 是否成功提交？"}
+    F -->|否| Lost
+    F -->|是| OK{"本次提交的事件"}
+    OK -->|PATCH_READY| Completed["COMPLETED"]
+    OK -->|EXECUTION_BLOCKED| Blocked["BLOCKED"]
+    OK -->|无事件，记录 STEP_PAUSED| Paused["PAUSED"]
 ```
 
 ### 如何判断领取成功
 
-首次领取后应看到 `任务=EXECUTING，版本=2` 和 `状态=RUNNING，owner=worker-01，epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。自研执行器默认租期为 30 秒，DeepSeek 的租期为请求超时加 60 秒。断点停留太久可能导致核验时租约已过期。
+首次领取后在 `work` 中应看到任务阶段 `EXECUTING`、版本 `2`，步骤状态 `RUNNING`、`owner=worker-01`、`epoch=1`。看板时间线为 `SUBMITTED → CLAIMED`。过期接管会沿用原步骤编号并递增 `epoch`。自研执行器默认租期为 30 秒，DeepSeek 的租期为请求超时加 60 秒。断点停留太久可能导致核验时租约已过期。
 
-**先调试一次 [finish 的成功分支](next-steps.md)。** 首轮成功后重新查询任务，检查 `external_session_id`。有可核验的候选时，`finish` 会登记验收步骤。仅有完整回答时，任务会进入 `BLOCKED`。两种结果成功提交后都会返回 `True`。
+**先调试一次 [finish 的成功分支](next-steps.md)。** 首轮成功后重新查询任务，检查 `external_session_id`。有可核验的候选时，`finish` 会登记验收步骤。仅有完整回答时，任务会进入 `BLOCKED`。对应的调度结果分别是 `COMPLETED` 和 `BLOCKED`。
+
+<a id="outcomes"></a>
+
+### 如何区分调度结果、任务状态和故障
+
+[WorkerOutcome](../src/agent_workflow/workflow/runner.py) 只描述本次 `run_once` 发生了什么。数据库仍使用原来的任务阶段、步骤状态和事件。`finish` 保留布尔返回值，只回答这张票据是否成功提交。
+
+| 返回值 | 已经领到过票据 | 本次结果已提交 | 典型情况 |
+| --- | --- | --- | --- |
+| `IDLE` | 否 | 否 | 没有匹配当前配置的候选 |
+| `CLAIM_CONFLICT` | 否 | 否 | 读到候选后，另一名 Worker 先领走 |
+| `LEASE_LOST` | 是 | 否 | 快照已过期、续租返回空票据或最终提交被拒绝 |
+| `COMPLETED` | 是 | 是 | 可信候选已落库，任务进入 `VERIFYING`，仍需验收 |
+| `BLOCKED` | 是 | 是 | 有回答但无可验收提交，已写 `EXECUTION_BLOCKED` |
+| `PAUSED` | 是 | 是 | 结果不确定或接管旧步骤，已写 `STEP_PAUSED`。任务阶段保持原值 |
+
+`WorkerOutcome` 是字符串枚举。六个成员在 Python 条件表达式中都是真值，旧的 `if runner.run_once(...)` 会把空闲也当成成功。调用方应显式比较枚举，测试使用 `assertIs`。
+
+```python
+from agent_workflow.workflow.runner import WorkerOutcome
+
+outcome = runner.run_once("worker-01")
+if outcome is WorkerOutcome.COMPLETED:
+    print("本步骤已完成，请检查下一阶段")
+elif outcome is WorkerOutcome.PAUSED:
+    print("本步骤已暂停，先核对上一次执行证据")
+```
+
+**从哪里抛出，在哪里处理？** [异常定义](../src/agent_workflow/workflow/errors.py)集中声明能安全展示的错误。底层保留异常链。命令入口对已知故障记录一次错误，调试时在抛出位置查看 `__cause__`。无法预料的程序异常保留原始堆栈。
+
+| 错误 | 触发位置 | 上层行为 |
+| --- | --- | --- |
+| `ConfigurationError` | 配置无效、运行时缺失、会话库隔离要求不满足 | 启动失败，修正配置后再运行 |
+| `ExecutorUnavailableError` | `ensure_ready` 发现检查失败，含命中失败缓存 | 跳过领取，单次命令退出 1。常驻模式只对可恢复的探测错误等待重查 |
+| `WorkflowDataError` | 已有票据，却找不到任务、步骤或身份不匹配 | 停止，禁止用可疑票据写入。领取事务可能已提交，需核对现场 |
+| `LeaseRenewalError` | 心跳线程出现数据库异常或停止时读时钟出错 | `join` 后在主线程抛出，保留原始原因，禁止 `finish` |
+| `ExecutionInterrupted` | SDK 会话错配、超时、终态异常或执行凭据冲突 | 转为带脱敏原因的暂停请求。有效票据提交后才返回 `PAUSED` |
+| `sqlite3.Error` | 查询、领取或提交失败 | 原事务回滚。单次命令报告错误类型和 SQLite 代码。常驻模式仅对锁竞争退避 |
+| 其他错误 | 处理逻辑的类型错误、未完成的方法等 | 停止心跳后原样传播。若清理也失败，将清理信息附在原异常的 `__notes__` 中 |
+
+**同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。正常提交后步骤显示 `FAILED`，时间线是 `STEP_PAUSED`，任务保留 `EXECUTING`。`workflow_agent_turns` 仍可能是 `STARTED`，留待[执行日志练习](execution-journal.md#latest)核实。不能据此自动重发。
+
+单次命令正常返回任一枚举时退出码为 `0`，查看日志中的 `本轮调度结果` 区分业务结果。健康检查失败或已知系统故障退出 `1`。非法命令行参数由 argparse 返回 `2`。用[命令级测试](../tests/workflow/test_worker_outcomes.py)对比同一临时库中空队列与缺少密钥两种结果。
+
+```sh
+# 从 agent-workflow 目录运行。无需模型密钥，也不会写入开发数据库。
+../.venv/bin/python -m unittest tests.workflow.test_worker_outcomes tests.workflow.test_health tests.workflow.heartbeat_lab -v
+```
 
 **断点 7**　在 `result = self._process(work)` 处展开 `work.step.kind`。按[分派流程图和引擎时序图](workflow-process.md)进入 `_execute`，返回后查看 `result.event`，再观察 `stop` 返回的票据，最后步入 `finish`。验收、常驻循环仍是后续设计。
 
@@ -124,7 +180,7 @@ flowchart LR
 | [health.py](../src/agent_workflow/workflow/health.py) | `HealthMonitor`、`check_model_service` | 控制领取前的检查频率，验证凭据和模型列表，不发送推理请求 |
 | [deepseek.py](../src/agent_workflow/adapters/deepseek.py) | `DeepSeekHarnessExecutor` | 按配置传递会话权限，记录调用意图，发送业务输入并确认结果 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
-| [worker.py](../src/agent_workflow/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。[独立心跳](workflow-recovery.md#heartbeat)已接入，常驻调度留待后续 |
+| [worker.py](../src/agent_workflow/workflow/worker.py) | `main`、`PollingWorker`、`LeasePolicy`、`LeaseHeartbeat` | `main` 已能单步调试。[独立心跳](workflow-recovery.md#heartbeat)已接入，常驻循环可单独调用，默认命令只运行一步 |
 | [executor.py](../src/agent_workflow/workflow/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
 | [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness` | 创建或恢复 [HarnessSession](../../agent-harness/src/agent_harness/harness/session.py)，由句柄运行引擎、校验本轮并返回 `RunResult` |
 | [engine.py](../../agent-harness/src/agent_harness/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
@@ -136,17 +192,17 @@ flowchart LR
 | 调用位置 | 返回类型 | 在断点里检查什么 |
 | --- | --- | --- |
 | `next_step` | `WorkflowStep 或 None` | 应该看到 execute-1。查到这一行时还没有执行权 |
-| `health.ready(executor)` | `bool` | 只有找到候选才走到这里。开启自动检查时看 `HealthCheckResult` 的布尔值、诊断信息与缓存期限 |
+| `health.ensure_ready(executor)` | `None` 或抛出异常 | 有候选才检查，失败时观察诊断信息和缓存到期时间 |
 | `claim` | `Lease 或 None` | 拿不到票据时，后续模型调用次数应为零 |
 | `get` | `RunSnapshot 或 None` | 实际任务版本等于票据版本，在步骤集合中找到刚领取的步骤 |
-| `_claim_one` | `ClaimedStep 或 None` | 将票据、最新快照和匹配的步骤交给调度器 |
+| `_claim_one` | `ClaimedStep 或 WorkerOutcome` | 将票据、最新快照和匹配的步骤交给调度器 |
 | `renew` | `Lease 或 None` | 续租后使用最新票据。失租时停止提交，禁止自行重试 |
 | `engine.run` | `EngineResult` | 引擎生成的轮次号、回答、结束原因与调用次数 |
 | `HarnessSession.run` | `RunResult` | 会话、真实轮次与回答，不包含任务状态或 Git 候选 |
 | `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
 | `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
 | `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
-| `run_once` | `bool` | 本次是否成功提交步骤结果，供最外层决定何时再调度 |
+| `run_once` | `WorkerOutcome` | 区分六种调度结果。检查、数据、续租和数据库故障向外抛出 |
 
 ```mermaid
 classDiagram
@@ -160,7 +216,7 @@ classDiagram
     }
     class WorkflowRunner {
         <<interface>>
-        run_once()
+        run_once() WorkerOutcome
     }
     class AgentExecutor {
         <<interface>>
@@ -170,7 +226,7 @@ classDiagram
         close()
     }
     class HealthMonitor {
-        ready(executor)
+        ensure_ready(executor)
     }
     class DefaultWorkflowRunner {
         run_once()
@@ -202,56 +258,38 @@ classDiagram
 
 ## 3. 一次轮询到底做几件事
 
-这是**目标流程**。当前入口只跑一次 `run_once`，仅支持 `EXECUTE`。接管时 `_process` 直接请求暂停。已接入[心跳自动续租](workflow-recovery.md#heartbeat)，自动重试留待后续阶段。
+[PollingWorker](../src/agent_workflow/workflow/worker.py) 已实现串行轮询。命令行入口仍只执行一次 `run_once`。常驻宿主须先初始化执行器，循环退出后在 `finally` 中关闭。当前仅开放 `EXECUTE`。对未核实的接管仍提交暂停，业务重试留给执行日志练习。
 
 ```mermaid
 flowchart TD
-    A["run_forever 检查停止信号"] -->|已停止| End["收尾退出"]
-    A -->|继续| B["run_once 通过 _claim_one 调用 next_step"]
-    B -->|无候选| Idle["返回 False，空闲等待"]
-    B -->|找到候选| Ready{"执行器检查通过或已关闭？"}
-    Ready -->|否| Idle
-    Ready -->|是| C["claim 短事务 A"]
-    C -->|被抢先领取| Idle
-    C -->|已提交 Lease| D["get 重读任务与步骤"]
-    D -->|票据已失效| Lost["只保留诊断，退出本轮"]
-    D -->|核对通过| E["为本次领取启动独立心跳"]
-    E -->|过期接管或延迟重试| Recover["新持有人核对上次执行证据"]
-    Recover -->|可采纳结果或需要暂停| R["汇总本步决定"]
-    Recover -->|已证实可安全重做| Kind{"StepKind"}
-    E -->|首次处理| Kind
-    Kind -->|EXECUTE| Check{"检查尝试预算和执行权"}
-    Check -->|有预算且已登记| X["AgentExecutor.execute"]
-    Check -->|耗尽| R
-    Check -->|失租| Stop
-    Kind -->|VERIFY| V["Verifier.verify"]
-    X -->|记录成功、失败或未知，判断能否延迟重试| R
-    V --> R
-    R --> Stop["停止心跳，取得最新票据"]
-    Stop -->|失租| Lost
-    Stop -->|仍持有| F["短事务 B 复核最新票据并提交决定"]
-    F -->|已过期或重复提交| Lost
-    F -->|成功| Next["返回 True，立即查下一步"]
-    Next --> A
-    Lost --> Idle
-    Idle --> A
-    B -->|暂时无法访问数据库| Backoff["记录原因，错误退避"]
+    A{"收到停止信号？"} -->|是| End["退出循环，宿主释放资源"]
+    A -->|否| B["run_once 从队列查找一个步骤"]
+    B -->|COMPLETED 或 BLOCKED 或 PAUSED| A
+    B -->|IDLE 或 CLAIM_CONFLICT 或 LEASE_LOST| Idle["等待 idle_wait_ms 或停止信号"]
+    B -->|ExecutorUnavailableError| Temp{"探测可重试？"}
+    B -->|SQLite 操作异常| Busy{"SQLITE_BUSY 或 SQLITE_LOCKED？"}
+    Temp -->|是| Backoff["记录原因，等待 error_wait_ms 或停止信号"]
+    Busy -->|是| Backoff
+    Temp -->|否| Fail["异常传播给宿主"]
+    Busy -->|否| Fail
+    B -->|其他异常| Fail
     Backoff --> A
+    Idle --> A
 ```
 
 ### 外层循环只管调度节奏
 
-`PollingWorker.run_forever(stop)` 接收 `threading.Event`。每次调用 `runner.run_once(worker_id)` 时最多处理一个步骤，串行 Worker 不会在上一条尚未结束时重叠执行。等待建议使用可被停止信号唤醒的方式。`Event.wait` 接收秒，骨架的等待参数使用毫秒。
+`PollingWorker.run_forever(stop)` 接收 `threading.Event`。每次调用 `runner.run_once(worker_id)` 时最多处理一个步骤，串行 Worker 不会在上一条尚未结束时重叠执行。`Event.wait` 接收秒，Worker 的等待参数使用毫秒。退避期间不会持有写锁。
 
 | 结果 | 外层行为 | 原因 |
 | --- | --- | --- |
-| `True` | 立即尝试下一步 | 成功提交了一次结果，可能已经有验证步骤排队 |
-| `False` | 建议等 1 秒 | 队列空、竞争失败或票据已失效，不要高频空转 |
-| 暂时性数据库错误 | 建议等 5 秒再调度 | 避免故障时反复刷日志。提交结果不确定时先读快照核对 |
+| `COMPLETED / BLOCKED / PAUSED` | 立即重新查队列 | 上一步的处理结果已提交，不直接重放 SDK 调用 |
+| `IDLE / CLAIM_CONFLICT / LEASE_LOST` | 默认等 1 秒 | 避免空转或在失去执行权后立即争抢 |
+| 可恢复的模型探测失败或 SQLite 锁竞争 | 默认等 5 秒再调度 | 每次从队列重新开始。健康检查缓存另有期限，未到期时不会重复探测 |
 | `NotImplementedError`、非法事件、配置错误 | 明确暴露问题并停止调试 | 先修复实现，避免循环掩盖错误 |
 | 收到停止信号 | 停止新领取，让在途工作清理心跳和连接 | 进程停机与用户拒绝任务的语义不同 |
 
-这些数值是练习默认值，尚未写入配置文件。空闲周期影响发现任务的等待时间。若唯一的 Worker 正在工作，排队时间还取决于前一项何时完成。
+这些数值是练习默认值，尚未写入配置文件。等待间隔必须为正整数毫秒。若接入的旧 Runner 仍返回布尔值，轮询器会抛 `TypeError`，避免无限空转。空闲周期影响发现任务的等待时间。若唯一的 Worker 正在工作，排队时间还取决于前一项何时完成。
 
 ### `next_step` 只查，`claim` 才授予执行权
 
@@ -462,7 +500,7 @@ sequenceDiagram
 | 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_workflow/workflow/sqlite_worker.py) | 空库返回 `None`。提交后连续查两次都读到 `execute-1`，任务版本仍为 1 |
 | 3 | `claim → transition`，回到 `_claim_one → get` | 两个连接只有一人领到。赢家看到 `EXECUTING`、`RUNNING` 和版本 2。若新快照已失效，放弃执行 |
 | 4 | `_process → _execute` 和 [EngineAgentExecutor](../src/agent_workflow/workflow/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
-| 5 | `finish` 返回到 `run_once` | 一次提交受阻结果后返回 `True`，重复提交为 `False`。有候选时只产生一个 `verify-1` |
+| 5 | `finish` 返回到 `run_once` | `finish` 成功提交受阻事件后，`run_once` 返回 `BLOCKED`。提交被拒绝则返回 `LEASE_LOST`。有候选时只产生一个 `verify-1` |
 | 6 | [renew](workflow-recovery.md#renew) | 到期前 1 毫秒可延长，恰好到期时拒绝续租。B 接管后 A 不能覆盖 |
 | 7 | [LeaseHeartbeat](workflow-recovery.md#heartbeat) | 慢调用期间按时续租，提交前等待心跳停止，检查最新票据 |
 | 8 | 执行日志和[中断恢复](workflow-recovery.md#recovery) | B 核对旧尝试。已完成就恢复，未知就暂停，只有安全且有余额才重做 |

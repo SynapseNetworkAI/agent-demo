@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from .config import DeepSeekProfile, Profile, WorkflowSettings
+from .workflow.errors import ConfigurationError
 from .workflow.runner import AgentExecutor
 from .workflow.turn_store import ExecutionJournal
 
@@ -15,14 +16,18 @@ def create_executor(settings: WorkflowSettings, profile: Profile,
         try:
             from .adapters.deepseek import DeepSeekHarnessExecutor
         except ModuleNotFoundError as exc:
-            raise RuntimeError("请安装 agent-workflow 的 deepseek 可选依赖") from exc
+            raise ConfigurationError("请安装 agent-workflow 的 deepseek 可选依赖") from exc
         return DeepSeekHarnessExecutor(profile=profile, journal=journal, now_ms=now_ms)
 
     try:
         from agent_harness import AgentHarness
     except ModuleNotFoundError as exc:
-        raise RuntimeError("请安装 agent-workflow 的 local 可选依赖") from exc
+        raise ConfigurationError("请安装 agent-workflow 的 local 可选依赖") from exc
     from .workflow.executor import EngineAgentExecutor
 
     # 工厂只负责装配。执行器的统一 initialize 入口负责检查 SDK 持久化与隔离要求。
-    return EngineAgentExecutor(harness=AgentHarness(), journal=journal, now_ms=now_ms)
+    try:
+        harness = AgentHarness()
+    except (OSError, ValueError, KeyError) as exc:
+        raise ConfigurationError(f"自研 Harness 初始化失败，请检查模型和会话配置，{type(exc).__name__}") from exc
+    return EngineAgentExecutor(harness=harness, journal=journal, now_ms=now_ms)

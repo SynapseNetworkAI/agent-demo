@@ -7,6 +7,7 @@
 
 import argparse
 import logging
+import sqlite3
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -18,8 +19,12 @@ from time import time_ns
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
 from agent_workflow.workflow.entities import StepKind, StepStatus, Verdict, WorkflowStep
+from agent_workflow.workflow.errors import (
+    ConfigurationError, ExecutionInterrupted, ExecutorUnavailableError,
+    LeaseRenewalError, WorkflowDataError, WorkflowError,
+)
 from agent_workflow.workflow.health import HealthMonitor
-from agent_workflow.workflow.runner import AgentExecutor, AgentResult, ExecutionInterrupted, Verifier, WorkflowRunner
+from agent_workflow.workflow.runner import AgentExecutor, AgentResult, Verifier, WorkerOutcome, WorkflowRunner
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowState, WorkflowEvent
 from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
@@ -40,9 +45,9 @@ class LeasePolicy:
     def __post_init__(self) -> None:
         # dataclass 在构造对象时自动调用。严格检查类型，避免把 True 当成 1 毫秒。
         if type(self.ttl_ms) is not int or type(self.renew_interval_ms) is not int:
-            raise ValueError("租期和续租间隔必须为整数毫秒")
+            raise ConfigurationError("租期和续租间隔必须为整数毫秒")
         if not 0 < self.renew_interval_ms < self.ttl_ms:
-            raise ValueError("续租间隔必须大于零且小于租期")
+            raise ConfigurationError("续租间隔必须大于零且小于租期")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -68,10 +73,11 @@ class LeaseHeartbeat:
     ticket: Lease  # 初始来自 claim。运行时只有心跳线程替换它，不能修改冻结的 Lease。
     policy: LeasePolicy  # 续期间隔和租期都用毫秒。传入 Runner 的实际配置，不能写死 30 秒。
     now_ms: ClockMs  # 可调用的时钟，每次续租前重新取值。测试可以控制时间前进。
-    # 两种情况都要退出循环。正常停止仍可提交，失租后必须放弃提交。
+    # 主线程先 join 再读下列字段。已知失租和无法确认租约是两种不同结果。
     _stop_event: Event = field(init=False, repr=False)
     _thread: Thread | None = field(init=False, default=None, repr=False)
     _lost: bool = field(init=False, default=False)
+    _error: Exception | None = field(init=False, default=None, repr=False)
 
     def start(self) -> None:
         """主线程为本次领取启动一个心跳线程，然后继续执行 _process。"""
@@ -104,8 +110,17 @@ class LeaseHeartbeat:
                 # 即使写入期间收到了停止信号，也要保存已经提交的新截止时间。
                 self.ticket = latest
         except Exception as exc:
-            # join 不会把线程异常抛给主线程，必须显式记录租约已不可信。
-            self._mark_lost(type(exc).__name__)
+            # Thread.join 只等待退出，不会把子线程的异常交给调用方。
+            # 保留原始异常及其堆栈，等主线程 stop 时再抛出，避免在两处重复记录。
+            self._error = exc
+
+    def _renewal_error(self, phase: str, cause: Exception) -> LeaseRenewalError:
+        """输出可定位的任务标识和异常类别，数据库原文仅保留在异常链中。"""
+        ticket = self.ticket
+        return LeaseRenewalError(
+            f"{phase}失败，run_id={ticket.run_id}，step_id={ticket.step_id}，"
+            f"owner={ticket.owner}，epoch={ticket.epoch}，原因类型={type(cause).__name__}"
+        )
 
     def stop(self) -> Lease | None:
         """主线程收尾。短任务可返回原票据，长任务必须拿到最后一次续租的结果。"""
@@ -115,6 +130,8 @@ class LeaseHeartbeat:
         # 先唤醒等待中的线程，再等正在进行的续租完成。此后票据不会再被替换。
         self._stop_event.set()
         self._thread.join()
+        if self._error is not None:
+            raise self._renewal_error("心跳续租", self._error) from self._error
         if self._lost:
             return None
 
@@ -122,8 +139,7 @@ class LeaseHeartbeat:
         try:
             now = self.now_ms()
         except Exception as exc:
-            self._mark_lost(type(exc).__name__)
-            return None
+            raise self._renewal_error("停止心跳时读取时钟", exc) from exc
         if now >= self.ticket.lease_until:
             self._mark_lost("停止心跳时租约已过期")
             return None
@@ -132,7 +148,7 @@ class LeaseHeartbeat:
 
 @dataclass(frozen=True, kw_only=True)
 class DefaultWorkflowRunner:
-    """WorkflowRunner 的单步入口。先跑通领取分支，再补处理和提交。
+    """WorkflowRunner 的单步入口。调度结果、步骤提交与系统异常分别处理。
 
     store 管事务与状态迁移，executor 管一次 Agent Loop，verifier 管独立验收。
     没接 verifier 时仓储只应开放 EXECUTE。审批和远端交付留给后续练习。
@@ -145,111 +161,131 @@ class DefaultWorkflowRunner:
     policy: LeasePolicy = LeasePolicy()
     health: HealthMonitor = field(default_factory=HealthMonitor)  # 每个 Worker 独立缓存，不跨配置共享。
 
-    def run_once(self, worker: str) -> bool:
-        """一次最多处理一个步骤。无候选或竞争失败立即返回 False，不在这里 sleep。
+    def run_once(self, worker: str) -> WorkerOutcome:
+        """一轮最多处理一个步骤，明确区分调度结果和基础设施异常。
 
-        只有 finish 成功提交结果才返回 True，包括成功记录受阻的情况。
-        失租或重复提交返回 False。数据库不可用等异常交给外层退避处理。
-        下一次调度才能领取新步骤，禁止在本方法中递归调用自己。
+        空队列或竞争失败都没有票据。拿到票据后必须先停止心跳，再用最新票据提交。
+        只有 finish 真正提交成功，才允许返回 COMPLETED、BLOCKED 或 PAUSED。
+        数据库故障、错误配置和代码缺陷向外传播，外层负责退出或退避。
         """
-        # 常驻调度时缺少执行器应该在领取前暴露，避免占着任务却无法处理。
         if self.executor is None:
-            raise ValueError("执行任务需要提供 AgentExecutor")
+            raise ConfigurationError("执行任务需要提供 AgentExecutor")
 
-        # 断点 2。main 传来的 worker 是进程标识。按“步入”进入 _claim_one，
-        # 观察它如何把一次数据库查询变成“拿到执行权”或“本轮结束”。
         logger.info("run_once | worker=%s，尝试处理一个步骤", worker)
         work = self._claim_one(worker)
-        # 队列为空和竞争失败都走这里。不应调用执行器、提交结果或在这里等待。
-        if work is None:
-            return False
+        # _claim_one 只有在持有有效票据时才交回 ClaimedStep。
+        if isinstance(work, WorkerOutcome):
+            return work
 
-        # 使用实际领到的步骤。它可能来自更早的提交，也可能是一条过期后重新领取的步骤。
-        logger.info("领取成功 | run_id=%s，任务=%s，版本=%s，步骤=%s，状态=%s，owner=%s，epoch=%s",
-                    work.ticket.run_id, work.snapshot.run.status, work.snapshot.run.version,
-                    work.step.step_id, work.step.status, work.ticket.owner, work.ticket.epoch)
-        # 断点 7。调用前展开 work.step.kind、work.ticket.epoch 和 work.snapshot.run。
-        # 传入时钟函数，由每次续租自行取时。空队列和领取失败不会启动线程。
+        logger.info("领取成功 | run_id=%s，步骤=%s，owner=%s，epoch=%s",
+                    work.ticket.run_id, work.step.step_id, work.ticket.owner, work.ticket.epoch)
         heartbeat = LeaseHeartbeat(store=self.store, ticket=work.ticket,
                                    policy=self.policy, now_ms=self.now_ms)
         heartbeat.start()
+        primary: BaseException | None = None
         try:
             result = self._process(work)
         except ExecutionInterrupted as exc:
-            # 日志练习 3。以后由适配器携带 invocation_id 和 AttemptFailure，
-            # 先暂存在本轮局部变量。此处心跳仍在更新票据，不要拿 work.ticket 写失败。
-            # SDK 可能已执行过工具，先请求暂停，不自动重发。其他异常继续向外传播。
+            # 日志练习 3。以后在这里细分带 invocation_id 的 AttemptInterrupted。
+            # 目前只提交脱敏暂停原因。SDK 可能已经写入外部系统，不直接重放。
             result = StepResult(event=None, error=str(exc))
+        except BaseException as exc:
+            # 仅暂存并原样抛出，包括调试器中断。不能让随后 stop 的故障覆盖这条堆栈。
+            primary = exc
+            raise
         finally:
-            # 无论正常完成、业务中断还是意外异常，都要收回线程。这里不能 return。
-            ticket = heartbeat.stop()
+            try:
+                ticket = heartbeat.stop()
+            except Exception as cleanup:
+                if primary is None:
+                    raise
+                detail = str(cleanup) if isinstance(cleanup, LeaseRenewalError) else type(cleanup).__name__
+                primary.add_note(f"同时停止心跳失败，禁止提交。{detail}")
 
         if ticket is None:
-            return False
-        # 日志练习 3。若收到已登记尝试的失败证据，用 ticket 调用 record_failure
-        # 并直接返回。它会结束本次领取，不能继续走下面的 finish 重复提交。
-        # 续租后 work.ticket 已过时。使用最后一张票据并重新取时，最终由数据库复核。
-        return self.store.finish(ticket, now=self.now_ms(), result=result)
+            return WorkerOutcome.LEASE_LOST
 
-    def _claim_one(self, worker: str) -> ClaimedStep | None:
-        """用 next_step 找候选，检查执行器后调用 claim 竞争，再用 get 取领取后的新快照。
+        # 日志练习 3。后续 record_failure 与 finish 必须二选一，不能重复提交。
+        # stop 后仍有竞争窗口，finish 用当前时间、版本、持有人与 epoch 做最终判断。
+        if not self.store.finish(ticket, now=self.now_ms(), result=result):
+            logger.warning("提交被拒绝 | run_id=%s，步骤=%s，epoch=%s",
+                           ticket.run_id, ticket.step_id, ticket.epoch)
+            return WorkerOutcome.LEASE_LOST
+        if result.event is None:
+            logger.warning("步骤暂停 | run_id=%s，步骤=%s，epoch=%s，原因=%s",
+                           ticket.run_id, ticket.step_id, ticket.epoch, result.error)
+            return WorkerOutcome.PAUSED
+        if result.event is WorkflowEvent.EXECUTION_BLOCKED:
+            logger.info("步骤受阻 | run_id=%s，步骤=%s，原因=%s",
+                        ticket.run_id, ticket.step_id, result.error)
+            return WorkerOutcome.BLOCKED
+        return WorkerOutcome.COMPLETED
 
-        分别为查询与领取读取当前毫秒数。重新检查任务版本、步骤编号、持有人、
-        代次、状态和期限。若已不属于本 Worker 就停止，不能继续使用旧查询结果。
-        同一步再次被领取时要先做恢复核对，不能自动重复有副作用的工具调用。
+    def _claim_one(self, worker: str) -> ClaimedStep | WorkerOutcome:
+        """查候选 → 确认执行器可用 → 竞争领取 → 重读快照。
+
+        没有工作、没抢到、抢到后失效三条路径都不会调用 SDK，但原因必须能区分。
         """
-        # 在 next_step 内查看查询结果。此时只读到候选，尚未获得执行权。
         logger.info("_claim_one | next_step 查询候选")
         step = self.store.next_step(now=self.now_ms())
         if step is None:
             logger.info("_claim_one | 没有候选，跳过 claim")
-            return None
+            return WorkerOutcome.IDLE
 
-        # next_step 的读事务已经结束，检查模型服务时没有占用写锁、租约或尝试次数。
-        # 不健康时保留原队列，下轮再来。检查期间其他 Worker 可能已经领取同一步，
-        # 所以后面必须重新取时，并由 claim 在事务内复查候选。
-        if not self.health.ready(self.executor):
-            return None
-
-        # 只有拿到候选才能确定要领哪个 (run_id, step_id)。
-        # 查询和领取之间可能有另一个 Worker 抢先提交，所以重新读时钟、申请租约。
+        # 此处读事务已结束。检查失败抛 ExecutorUnavailableError，尚未修改任务或消耗尝试。
+        # 其他 Worker 可能在检查期间抢到同一步，必须让 claim 重新读取时间并复查。
+        self.health.ensure_ready(self.executor)
         logger.info("_claim_one | claim 申请领取 run_id=%s，step_id=%s", step.run_id, step.step_id)
-        ticket = self.store.claim(
-            step.run_id,
-            step.step_id,
-            worker,
-            now=self.now_ms(),
-            ttl=self.policy.ttl_ms,
-        )
-        # 竞争失败时正常返回。数据库异常会照常抛出，不能当成竞争失败。
+        ticket = self.store.claim(step.run_id, step.step_id, worker,
+                                  now=self.now_ms(), ttl=self.policy.ttl_ms)
         if ticket is None:
-            logger.info("_claim_one | 未获得租约，跳过执行和提交")
-            return None
+            return WorkerOutcome.CLAIM_CONFLICT
 
-        # 断点 6。claim 的写事务已经提交。重新查询后看旧 step 和最新步骤的区别，
-        # 首次领取前的对象仍为 PENDING。若是过期接管，注意观察 epoch 的变化。
+        # 断点 6。claim 的写事务已提交。先核对不应改变的身份，再看可能变化的执行权。
         snapshot = self.store.get(ticket.run_id)
         if snapshot is None:
-            return None
+            raise WorkflowDataError(f"领取后缺少任务快照，run_id={ticket.run_id}，step_id={ticket.step_id}")
+        current = self._validate_snapshot(step, ticket, snapshot, worker)
+        if not self._owns_lease(snapshot, current, ticket):
+            logger.warning("领取后票据已失效 | run_id=%s，步骤=%s，epoch=%s，当前代次=%s",
+                           ticket.run_id, ticket.step_id, ticket.epoch, current.epoch)
+            return WorkerOutcome.LEASE_LOST
+        return ClaimedStep(ticket=ticket, snapshot=snapshot, step=current)
+
+    @staticmethod
+    def _validate_snapshot(step: WorkflowStep, ticket: Lease, snapshot: RunSnapshot,
+                           worker: str) -> WorkflowStep:
+        """验证同一次 claim 的输入、返回凭据和快照指向同一个步骤。
+
+        数据库中的持有人会改变，但仓储发给本调用者的票据必须属于本 Worker。
+        这里发现矛盾时不能伪装成正常竞争，也不能用可疑票据写 finish。
+        """
+        context = f"run_id={step.run_id}，step_id={step.step_id}"
+        if (ticket.run_id, ticket.step_id) != (step.run_id, step.step_id):
+            raise WorkflowDataError(f"领取票据与候选编号不符，{context}")
+        if ticket.owner != worker:
+            raise WorkflowDataError(f"领取票据持有人与申请者不符，{context}")
+        if snapshot.run.run_id != ticket.run_id:
+            raise WorkflowDataError(f"重读的任务编号与票据不符，{context}")
         current = next((item for item in snapshot.steps
                         if item.run_id == ticket.run_id and item.step_id == ticket.step_id), None)
-        if (
-                current is None
-                or snapshot.run.run_id != ticket.run_id
-                or ticket.run_id != step.run_id
-                or ticket.step_id != step.step_id
-                or snapshot.run.version != ticket.run_version
-                or snapshot.run.status is not WorkflowState.EXECUTING
-                or current.status is not StepStatus.RUNNING
-                or current.owner != ticket.owner
-                or ticket.owner != worker
-                or current.epoch != ticket.epoch
-                or current.lease_until != ticket.lease_until
-                or ticket.lease_until <= self.now_ms()
-        ):
-            logger.info("_claim_one | 快照与租约不匹配或已过期，停止执行")
-            return None
-        return ClaimedStep(ticket=ticket, snapshot=snapshot, step=current)
+        if current is None:
+            raise WorkflowDataError(f"领取后快照缺少对应步骤，{context}")
+        if current.kind is not step.kind:
+            raise WorkflowDataError(f"领取前后步骤类型不符，{context}")
+        return current
+
+    def _owns_lease(self, snapshot: RunSnapshot, current: WorkflowStep, ticket: Lease) -> bool:
+        """重读时可能已到期、被其他 Worker 接管或发生任务版本变化。旧持有人应立即停止。"""
+        return (
+            snapshot.run.version == ticket.run_version
+            and snapshot.run.status is WorkflowState.EXECUTING
+            and current.status is StepStatus.RUNNING
+            and current.owner == ticket.owner
+            and current.epoch == ticket.epoch
+            and current.lease_until == ticket.lease_until
+            and ticket.lease_until > self.now_ms()
+        )
 
     def _process(self, work: ClaimedStep) -> StepResult:
         """按 StepKind 分派工作。执行调用 _execute，验收调用 _verify。
@@ -392,14 +428,44 @@ class PollingWorker:
     idle_wait_ms: int = 1_000  # 空闲轮询间隔。Event.wait 的单位为秒，调用前需换算。
     error_wait_ms: int = 5_000  # 例如数据库短暂不可用时的等待，防止连续空转并刷日志。
 
-    def run_forever(self, stop: Event) -> None:
-        """反复调用 runner.run_once(worker_id)，同一个 Worker 串行处理步骤。
+    def __post_init__(self) -> None:
+        # Event.wait(0) 立即返回。错误的等待配置会让队列空闲时仍持续读库。
+        if not self.worker_id.strip():
+            raise ConfigurationError("常驻 Worker 必须指定非空标识")
+        for value in (self.idle_wait_ms, self.error_wait_ms):
+            if type(value) is not int or value <= 0:
+                raise ConfigurationError("轮询等待与故障退避时间必须为正整数毫秒")
 
-        有进展时马上尝试下一步。空闲或竞争失败时可中断地等待 idle_wait_ms。
-        可恢复的存储异常记录脱敏原因并退避。编程错误与未实现的方法应明确暴露。
-        收到 stop 后停止新领取，允许在途步骤完成清理。不能把一次停机算成用户拒绝。
+    def run_forever(self, stop: Event) -> None:
+        """串行轮询。只允许重新检查服务、重新查队列，不能在这里重发一次 SDK 输入。
+
+        运行前由宿主初始化执行器，退出后由宿主释放资源。等待用 Event.wait，停机时
+        可以立即唤醒。限流和短暂网络故障可退避，配置、续租、数据或程序错误直接上抛。
         """
-        raise NotImplementedError("最后练习：可停止的数据库轮询")
+        while not stop.is_set():
+            try:
+                outcome = self.runner.run_once(self.worker_id)
+            except ExecutorUnavailableError as exc:
+                if not exc.retryable:
+                    raise
+                logger.warning("模型服务暂不可用，稍后重新探测 | worker=%s，原因=%s", self.worker_id, exc)
+                stop.wait(self.error_wait_ms / 1000)
+                continue
+            except sqlite3.OperationalError as exc:
+                # 只能根据 SQLite 错误码识别锁竞争。缺表、只读、磁盘已满等必须暴露。
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                logger.warning("SQLite 锁竞争，稍后重新查队列 | worker=%s，错误码=%s", self.worker_id, code)
+                stop.wait(self.error_wait_ms / 1000)
+                continue
+
+            # 老版本的 bool 或普通字符串在这里属于协议错误，绝不能当成有进展而无限空转。
+            if not isinstance(outcome, WorkerOutcome):
+                raise TypeError("WorkflowRunner.run_once 必须返回 WorkerOutcome")
+            if outcome in (WorkerOutcome.IDLE, WorkerOutcome.CLAIM_CONFLICT, WorkerOutcome.LEASE_LOST):
+                stop.wait(self.idle_wait_ms / 1000)
+            # COMPLETED、BLOCKED、PAUSED 都已提交。本轮结束，下一轮从队列重新选取。
 
 
 def now_ms() -> int:
@@ -408,12 +474,30 @@ def now_ms() -> int:
 
 def main(argv: list[str] | None = None) -> None:
     """从看板队列领取一步，调用配置指定的 Agent。空队列直接退出。"""
+    if argv is None:
+        # PyCharm、python -m 和安装后的 agent-worker 入口使用相同日志格式，导入时不改日志。
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
     parser = argparse.ArgumentParser(description="从前端已提交的任务中领取一个步骤并执行")
     parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
     parser.add_argument("--profile", help="仅领取此配置的任务，默认使用 harness.default_profile")
     parser.add_argument("--check", action="store_true", help="只检查执行器和模型连通性，不访问工作队列")
     args = parser.parse_args(argv)
 
+    # 命令边界统一记录已知错误。仅捕获明确的运行故障，程序缺陷保留原始堆栈。
+    try:
+        _run_command(args)
+    except WorkflowError as exc:
+        logger.error("Worker 运行失败 | %s，%s", type(exc).__name__, exc)
+        raise SystemExit(1) from exc
+    except sqlite3.Error as exc:
+        # sqlite3 的原始消息可能携带 SQL 或数据。保留异常链，仅公开错误类型和代码。
+        logger.error("工作流数据库异常 | %s，%s", type(exc).__name__,
+                     getattr(exc, "sqlite_errorname", "UNKNOWN"))
+        raise SystemExit(1) from exc
+
+
+def _run_command(args: argparse.Namespace) -> None:
+    """装配本次命令所需资源。手动检查和单步执行都只初始化一次执行器。"""
     settings = get_settings()
     if args.database is not None:
         settings = replace(settings, database=args.database.resolve())
@@ -427,9 +511,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.check:
             # 手动诊断绕过自动检查开关与缓存。即使工作流库尚未建表也能检查外部后端。
             result = executor.health_check()
+            result.raise_if_unhealthy()
             print(result.message)
-            if not result.healthy:
-                raise SystemExit(1)
             return
 
         store = SQLiteWorkerStore(settings.database, profile=profile.name)
@@ -440,14 +523,13 @@ def main(argv: list[str] | None = None) -> None:
         health = HealthMonitor(enabled=profile.health_check_enabled, interval=profile.health_check_interval)
         runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=now_ms, policy=policy,
                                        health=health)
-        committed = runner.run_once("worker-01")
-        logger.info("本轮是否已提交步骤结果=%s", committed)
+        outcome = runner.run_once("worker-01")
+        # 退出码表示本次调度是否正常完成。业务是否成功要看明确的枚举和任务时间线。
+        logger.info("本轮调度结果=%s", outcome.value)
     finally:
         # 空队列、初始化中断、手动检查失败和执行异常都要释放执行器持有的资源。
         executor.close()
 
 
 if __name__ == "__main__":
-    # 仅直接运行时设置输出，让 PyCharm 按调用顺序显示调试提示。导入时不改应用日志。
-    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     main()
