@@ -1,5 +1,6 @@
 """每仓库一个裸缓存。每次尝试单独检出工作树，模型看不到控制端的 Git 索引。"""
 import fcntl
+import logging
 import os
 import re
 import subprocess
@@ -14,6 +15,8 @@ from ..workflow.entities import Candidate, StepPurpose, WorkflowRun, WorkflowSte
 from ..workflow.errors import ExecutionInterrupted
 from ..workflow.repository import Repository, branch
 
+logger = logging.getLogger(__name__)
+
 
 class WorkspaceError(ExecutionInterrupted):
     """命令可能包含网络信息，只向看板返回操作名和安全的故障描述。"""
@@ -23,7 +26,7 @@ def git(cache: Path, *args: str, tree: Path | None = None, timeout: int = 120) -
     # 禁止继承调用者的 GIT_DIR、索引或模型密钥。SSH 和 HTTPS 分别使用本机 Git 凭据。
     env = {k: os.environ[k] for k in ("PATH", "HOME", "SSH_AUTH_SOCK", "TMPDIR") if k in os.environ}
     # 缓存若被误删，Git 发现仓库时也不能退回上层的开发工程。
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
                GIT_CEILING_DIRECTORIES=str(cache.parent),
                GIT_AUTHOR_NAME="Agent Workflow", GIT_COMMITTER_NAME="Agent Workflow",
                GIT_AUTHOR_EMAIL="agent-workflow@users.noreply.github.com",
@@ -38,8 +41,46 @@ def git(cache: Path, *args: str, tree: Path | None = None, timeout: int = 120) -
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise WorkspaceError(f"Git {args[0]} 无法运行或超时") from exc
     if result.returncode:
-        raise WorkspaceError(f"Git {args[0]} 失败，检查仓库地址、目标分支和 Git 凭据（{result.returncode}）")
+        # stderr 可能包含 URL、用户名或本机路径。仅映射已知原因，不把原文写进看板。
+        error = result.stderr.lower()
+        if b"couldn't find remote ref" in error:
+            reason = "远端分支不存在或已被删除"
+        elif b"permission denied" in error or b"authentication failed" in error:
+            reason = "认证失败或没有仓库访问权限"
+        elif b"could not resolve" in error or b"failed to connect" in error:
+            reason = "无法连接远端，请检查网络和代理"
+        elif args[0] == "push":
+            reason = "远端未确认写入，请检查推送权限和分支保护规则"
+        else:
+            reason = "请检查仓库地址、分支和 Git 凭据"
+        raise WorkspaceError(f"Git {args[0]} 失败，{reason}（{result.returncode}）")
     return result.stdout.decode("utf-8", errors="replace").rstrip("\n")
+
+
+def _remote_heads(cache: Path, remote: str, *names: str) -> dict[str, str]:
+    """只查指定的远端分支。查询失败让异常向上传播，成功且没有匹配记录才表示缺失。"""
+    refs = {"refs/heads/" + branch(name): name for name in names}
+    output = git(cache, "ls-remote", "--heads", remote, *refs)
+    heads = {}
+    for line in output.splitlines():
+        sha, _, ref = line.partition("\t")
+        if not ref or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+            raise WorkspaceError("Git ls-remote 返回了无效的分支记录，停止写入")
+        # ls-remote 的模式也能匹配路径后缀，必须再次比较完整引用名。
+        if ref in refs:
+            heads[refs[ref]] = sha
+    return heads
+
+
+def _create_branch(cache: Path, remote: str, name: str, sha: str) -> None:
+    """仅在远端分支不存在时创建。并发创建或回执丢失时，由调用方核实远端的实际版本。"""
+    ref = "refs/heads/" + branch(name)
+    try:
+        # 冒号后预期值为空，要求旧引用不存在。即使可快进，也不能移动别人的分支。
+        git(cache, "push", "--no-follow-tags", "--force-with-lease=" + ref + ":", remote, sha + ":" + ref)
+    except WorkspaceError as exc:
+        if name not in _remote_heads(cache, remote, name):
+            raise WorkspaceError(f"无法创建远端分支 {name}，{exc}") from exc
 
 
 def _test_file(path: str) -> bool:
@@ -78,7 +119,27 @@ class WorkspaceManager:
     def base(self, run: WorkflowRun) -> str:
         return git(self.cache(run), "rev-parse", "--verify", self.prefix(run) + "/base^{commit}")
 
-    def _pin(self, run: WorkflowRun) -> str:
+    def _ensure_target(self, run: WorkflowRun, before_create: Callable[[], None] | None) -> None:
+        """取得 PR 的目标分支。只允许复制主干提交，Agent 生成的代码经独立验收后另发任务分支。"""
+        cache, remote, target = self.cache(run), self.remote(run), run.target_branch
+        heads = _remote_heads(cache, remote, target, "master", "main")
+        if target in heads:
+            return
+
+        source = next((name for name in ("master", "main") if name in heads), None)
+        if source is None:
+            raise WorkspaceError(f"目标分支 {target} 不存在，远端也没有 master 或 main，无法创建")
+
+        # 位于仓库锁内，先取回主干对象。此时不能固定工单基线，推送仍可能失败或输给其他 Worker。
+        git(cache, "fetch", "--no-tags", "--no-recurse-submodules", remote, "refs/heads/" + source)
+        sha = git(cache, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        if before_create is not None:
+            before_create()
+        logger.info("尝试创建目标分支 | run_id=%s，目标=%s，来源=%s，提交=%s",
+                    run.run_id, target, source, sha)
+        _create_branch(cache, remote, target, sha)
+
+    def _pin(self, run: WorkflowRun, before_create: Callable[[], None] | None = None) -> str:
         """只在首次开发时 fetch，技术重试继续使用该任务已固定的基线。"""
         cache = self.cache(run)
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -88,7 +149,10 @@ class WorkspaceManager:
                 git(cache, "init", "--bare", ".")
             ref = self.prefix(run) + "/base"
             if not git(cache, "for-each-ref", "--format=%(objectname)", ref):
-                git(cache, "fetch", "--no-tags", "--no-recurse-submodules", self.remote(run), f"refs/heads/{run.target_branch}:{ref}")
+                self._ensure_target(run, before_create)
+                # 两条路径都拉取真实目标。若别人抢先创建，采用对方的提交，不能假定它仍等于主干。
+                git(cache, "fetch", "--no-tags", "--no-recurse-submodules",
+                    self.remote(run), f"refs/heads/{run.target_branch}:{ref}")
             return self.base(run)
 
     def parent(self, run: WorkflowRun) -> str:
@@ -116,9 +180,10 @@ class WorkspaceManager:
             yield path
 
     @contextmanager
-    def prepare(self, run: WorkflowRun, step: WorkflowStep) -> Iterator[Path]:
+    def prepare(self, run: WorkflowRun, step: WorkflowStep, *,
+                before_create: Callable[[], None] | None = None) -> Iterator[Path]:
         self.ref(run, step)
-        sha = run.candidate_sha or self._pin(run)
+        sha = run.candidate_sha or self._pin(run, before_create)
         with self.checkout(run, sha, f"{step.step_id}-e{step.epoch}") as path:
             yield path
 
@@ -162,28 +227,20 @@ class WorkspaceManager:
                          diff_ref=f"git:{self.base(run)}..{sha}", created_at=self.clock())
 
     def preflight(self, run: WorkflowRun) -> None:
-        remote = git(self.cache(run), "ls-remote", "--heads", self.remote(run),
-                     "refs/heads/" + run.target_branch)
-        if not remote or remote.split()[0] != self.base(run):
+        # 发布阶段只核对，不能把开发期间被删除的目标分支自动建回来。
+        heads = _remote_heads(self.cache(run), self.remote(run), run.target_branch)
+        if heads.get(run.target_branch) != self.base(run):
             raise WorkspaceError("目标分支基线已变化，请从最新代码重新开发和验收")
 
     def publish(self, run: WorkflowRun, candidate: Candidate) -> None:
         """推送的源永远是已验证 SHA。仅在远端分支不存在时创建，不能覆盖任何既有分支。"""
         self.preflight(run)
         cache, remote = self.cache(run), self.remote(run)
-        ref = "refs/heads/" + branch(candidate.source_branch)
-        def head() -> str | None:
-            row = git(cache, "ls-remote", "--heads", remote, ref)
-            return row.split()[0] if row else None
-        current = head()
+        name = candidate.source_branch
+        current = _remote_heads(cache, remote, name).get(name)
         if current is None:
-            try:
-                git(cache, "push", "--force-with-lease=" + ref + ":", remote, candidate.candidate_sha + ":" + ref)
-            except WorkspaceError:
-                # 推送成功但回执丢失时，先读远端。相同提交可以继续创建草稿。
-                if head() != candidate.candidate_sha:
-                    raise
-            current = head()
+            _create_branch(cache, remote, name, candidate.candidate_sha)
+            current = _remote_heads(cache, remote, name).get(name)
         if current != candidate.candidate_sha:
             raise WorkspaceError("远端任务分支已存在不同版本，停止交付")
         self.preflight(run)

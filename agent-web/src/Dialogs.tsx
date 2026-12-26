@@ -257,7 +257,10 @@ export function CreateDialog({
             <small className="warn">请填写完整的 GitHub HTTPS 或 SSH 地址，不要包含访问令牌。</small>}
           {data.target_branch && !taskInput.shape.target_branch.safeParse(data.target_branch).success &&
             <small className="warn">请填写有效的目标分支短名。</small>}
-          <small>独立工作区 · 验收通过后自动创建草稿 PR，不合并目标分支。</small>
+          <small>
+            目标分支不存在时，Worker 会在远端从 master 创建，若无 master 则从 main 创建。
+            验收通过后自动创建草稿 PR，不自动合并。
+          </small>
           {error && (
             <p className="warn" role="alert">
               {error}

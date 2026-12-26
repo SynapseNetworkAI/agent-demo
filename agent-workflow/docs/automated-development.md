@@ -19,7 +19,7 @@ verification_image = "agent-workflow-check:local"
 ```
 
 - 添加项目时将完整地址追加到 `repositories`，重启 API 和 Worker。当前支持 github.com 的 HTTPS、`git@github.com:组织/仓库.git` 和 SSH URL。地址必须能用本机 Git 凭据访问。应用按小写的组织名与仓库名核对登记范围，下载使用任务中实际选择的协议。
-- [仓库输入校验](../src/agent_workflow/workflow/repository.py) 拒绝本机路径、嵌入令牌的 URL、任意主机和非法分支名。分支填 `main`、`master` 或 `release/1.0` 这样的短名。指定的分支必须已存在。
+- [仓库输入校验](../src/agent_workflow/workflow/repository.py) 拒绝本机路径、嵌入令牌的 URL、任意主机和非法分支名。分支填 `main`、`master` 或 `release/1.0` 这样的短名。目标分支缺失时，Worker 在首次开发前尝试创建它，需要远端写权限。
 - 本机单用户应用仅绑定回环地址。只登记受信任的项目和允许自动推送任务分支、创建草稿的仓库。任务内容与模型按需读取的源码可能发送给模型服务。文件编辑权限、Git 路径过滤和测试沙箱各有边界，无法替代对不受信任仓库的整机隔离。
 
 ```text
@@ -31,7 +31,40 @@ data/workspaces/
 └── evidence/<run_id>/<report_id>.json     验收记录与截断后的测试日志
 ```
 
-[WorkspaceManager](../src/agent_workflow/adapters/workspace.py) 在首次开发时初始化裸仓库并 fetch 目标分支。新任务复用对象缓存，仍向远端查询新基线。已有工单的重试和恢复读取固定的 `refs/workflow/<session_id>/base`。相同远端的首次初始化和更新由文件锁串行保护。缓存和运行时目录要保留到相关任务结束，所有 Worker 需访问同一套数据库和工作根目录。
+### 1.1 目标分支如何创建
+
+目标分支是 PR 最终合入的位置。假设填写 `codex/test01`，远端只有 `main`，首次开发时 Worker 会让远端的 `codex/test01` 指向与 `main` 相同的提交 B。开发和测试改动留在隔离副本，验收通过后才推送到另一个任务分支，例如 `agent/42-1234abcd`。最后创建的草稿 PR 从该任务分支合入 `codex/test01`。
+
+```mermaid
+flowchart TD
+    A["首次开发，尚未固定基线"] --> B{"查询远端分支成功？"}
+    B -->|否| X["停止并记录具体原因"]
+    B -->|是| C{"目标分支已存在？"}
+    C -->|是| F["拉取真实目标分支，固定本任务的基线"]
+    C -->|否| D{"远端有哪些主干分支？"}
+    D -->|有 master| M["取回 master 的提交"]
+    D -->|只有 main| N["取回 main 的提交"]
+    D -->|两者都没有| X
+    M --> E{"租约仍有效？"}
+    N --> E
+    E -->|否| S["停止写入，由当前持有人继续"]
+    E -->|是| P["仅在远端目标不存在时创建"]
+    P -->|成功| F
+    P -->|未确认| R{"回读时目标是否存在？"}
+    R -->|是| F
+    R -->|否或查询失败| X
+    F --> G["创建隔离副本，再调用开发 Agent"]
+```
+
+[WorkspaceManager._ensure_target](../src/agent_workflow/adapters/workspace.py) 用本机 Git 查询完整的 `refs/heads/...`。只有查询成功且结果中没有目标分支，才考虑创建。网络、认证或权限问题会单独报错。即便仓库默认分支是 `develop`，也只按 `master → main` 选择来源。
+
+同机 Worker 对仓库缓存加文件锁。跨机器还要依靠 Git 的远端条件写入。命令中的 `--force-with-lease=refs/heads/codex/test01:` 最后一个冒号后故意留空，表示只有远端尚无该引用才能创建。若其他人已抢先创建，即使普通推送能快进也不移动对方分支。重新拉取实际目标后才记录基线。创建分支是发生在模型调用前的独立操作，后续任务失败不会自动删除已创建的分支。
+
+**职责划分**　[Worker](../src/agent_workflow/workflow/worker.py) 决定何时执行并在创建前复核租约。[工作区管理器](../src/agent_workflow/adapters/workspace.py) 管理路径、分支、检出和提交。模型负责理解需求、修改实现和编写测试。这样即使模型更换、网络超时或任务接管，分支选择和防覆盖规则仍然一致。模型回答中的分支名与 SHA 不能作为交付凭据。
+
+### 1.2 如何复用缓存
+
+新任务复用对象缓存，仍向远端查询新基线。已有工单的重试和恢复读取固定的 `refs/workflow/<session_id>/base`。目标分支在开发期间被删除或移动时，发布前检查会阻止交付，不能按当前主干重新创建并沿用旧验收结果。缓存和运行时目录要保留到相关任务结束，所有 Worker 需访问同一套数据库和工作根目录。
 
 ```mermaid
 flowchart TD
@@ -131,7 +164,7 @@ sequenceDiagram
     end
 ```
 
-- 新建分支名由 Worker 生成，例如 `agent/42-1234abcd`。推送要求远端分支尚不存在，已有同一 SHA 时可复用。已有不同版本时停止，不覆盖远端，也不修改目标分支。
+- 任务分支名由 Worker 生成，例如 `agent/42-1234abcd`。推送要求远端任务分支尚不存在，已有同一 SHA 时可复用。已有不同版本时停止。交付阶段不移动目标分支。
 - [GitHubDraftGateway](../src/agent_workflow/adapters/github.py) 使用 `gh api`。收到创建响应后仍回读 PR，要求唯一匹配且处于打开的草稿状态。请求超时进入核对流程。即使进程在登记发送后、发出请求前崩溃，也宁可停止并等待核实，避免重复创建。
 - 目标分支发生变化、凭据失效或 GitHub 写入后核对失败时，任务可能已留下远端分支或草稿。查看时间线和原操作，不要直接重复发起新任务。
 

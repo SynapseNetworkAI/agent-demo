@@ -488,8 +488,16 @@ class DefaultWorkflowRunner:
         if self.workspaces:
             if work.step.purpose is None:
                 raise WorkspaceError("缺少工作区执行用途，不能确定可修改的文件范围")
+
+            def check_before_create() -> None:
+                # 等仓库锁或下载主干时可能已经失租。与发送模型输入前共用同一个只读检查，
+                # 用数据库中的最新续租时间，不沿用领取时的旧截止时间。检查结束后才访问远端。
+                if not isinstance(self.executor, JournaledExecutor):
+                    raise WorkspaceError("执行器缺少租约核验能力，不能创建远端目标分支")
+                self.executor.journal.check_before_input(work.snapshot.run, work.step, self.now_ms)
+
             # 每次调用创建独立副本。不可修改共享执行器，否则并发时会串用目录。
-            with self.workspaces.prepare(work.snapshot.run, work.step) as tree:
+            with self.workspaces.prepare(work.snapshot.run, work.step, before_create=check_before_create) as tree:
                 executor = replace(self.executor, workspace=tree, candidates=self.workspaces)
                 agent_result = executor.execute(work.snapshot.run, work.step, prompt=prompt)
         else:

@@ -111,7 +111,7 @@ class DeliveryTests(unittest.TestCase):
         repo = {"full_name": "demo/repo"}
         return [[dict(created, state="open", number=7, html_url="https://github.com/demo/repo/pull/7",
                       head=dict(ref=created["head"], sha=self.base if self.wrong_sha else sha, repo=repo),
-                      base=dict(ref="main", sha=self.base, repo=repo))]]
+                      base=dict(ref=created["base"], sha=git(self.origin, "rev-parse", created["base"]), repo=repo))]]
 
     def step(self, expected):
         self.now += 10000
@@ -162,6 +162,122 @@ class DeliveryTests(unittest.TestCase):
         done = self.step(WorkflowState.READY)
         self.assertEqual(done.operation.operation_id, ready.operation.operation_id)
         self.assertEqual(len(self.posted), 1)
+
+    def test_missing_target_from_main_reaches_pr_without_pushing_code_into_target(self):
+        # 模拟从看板提交 codex/test01。这个临时远端只有 main，没有 master。
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE workflow_runs SET target_branch='codex/test01' WHERE run_id=1")
+        ready = self.through_verification()
+        self.assertEqual(git(self.origin, "rev-parse", "codex/test01"), self.base)
+        self.assertNotEqual(ready.run.candidate_sha, self.base)
+        self.step(WorkflowState.READY)
+        self.assertEqual(self.posted[0]["base"], "codex/test01")
+        self.assertNotEqual(self.posted[0]["head"], "codex/test01")
+        self.assertEqual(git(self.origin, "rev-parse", "codex/test01"), self.base)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), self.base)
+
+    def test_existing_target_wins_and_missing_target_prefers_master(self):
+        # 三个分支的内容不同，防止测试仅凭分支名就误判基线正确。
+        seed = self.root / "source"
+        for name in ("master", "topic/existing"):
+            (seed / "README.md").write_text(name)
+            git(seed, "commit", "-am", name)
+            git(seed, "push", str(self.origin), "HEAD:refs/heads/" + name)
+        snap = self.store.get(1)
+        for target, expected in (("topic/existing", "topic/existing"), ("topic/new", "master")):
+            run = replace(snap.run, session_id=str(uuid4()), target_branch=target)
+            with self.subTest(target=target), self.manager.prepare(run, snap.steps[0]) as tree:
+                self.assertEqual((tree / "README.md").read_text(), expected)
+                self.assertEqual(self.manager.base(run), git(self.origin, "rev-parse", expected))
+                self.assertEqual(git(self.origin, "rev-parse", target), self.manager.base(run))
+
+    def test_no_master_or_main_blocks_before_agent_without_using_default_branch(self):
+        # 即使 HEAD 指向有效的 develop，也不能自行决定用它创建目标分支。
+        git(self.origin, "branch", "-m", "main", "develop")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE workflow_runs SET target_branch='topic/new' WHERE run_id=1")
+        blocked = self.step(WorkflowState.BLOCKED)
+        for name in ("topic/new", "master", "main"):
+            self.assertIn(name, blocked.steps[-1].error)
+        self.assertIsNone(self.runner.executor.journal.latest(1, "execute-1"))
+        self.assertEqual(git(self.origin, "for-each-ref", "--format=%(refname)", "refs/heads"),
+                         "refs/heads/develop")
+
+    def test_concurrent_create_uses_other_writers_commit_even_on_fast_forward(self):
+        # 在查询和推送之间，另一位开发者从较早的提交创建了目标。普通 push 会快进它。
+        seed = self.root / "source"
+        git(seed, "commit", "--allow-empty", "-m", "new main")
+        git(seed, "push", str(self.origin), "main")
+        snap = self.store.get(1)
+        run = replace(snap.run, target_branch="topic/race")
+        pushes = []
+
+        def race(cache, *args, **kwargs):
+            if args[0] == "push":
+                pushes.append(args)
+                git(self.origin, "branch", "topic/race", self.base)
+            return git(cache, *args, **kwargs)
+
+        with patch("agent_workflow.adapters.workspace.git", side_effect=race):
+            with self.manager.prepare(run, snap.steps[0]):
+                self.assertEqual(self.manager.base(run), self.base)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(git(self.origin, "rev-parse", "topic/race"), self.base)
+
+    def test_failed_remote_query_never_creates_target(self):
+        snap = self.store.get(1)
+        run = replace(snap.run, target_branch="topic/new")
+        with patch.object(LocalRepo, "remote", return_value=str(self.root / "missing.git")), \
+                patch("agent_workflow.adapters.workspace.git", wraps=git) as commands:
+            with self.assertRaisesRegex(WorkspaceError, "ls-remote"), self.manager.prepare(run, snap.steps[0]):
+                self.fail("不能将远端查询失败误判为目标分支不存在")
+        self.assertNotIn("push", [call.args[1] for call in commands.call_args_list])
+
+    def test_failed_push_does_not_pin_parent_or_start_development(self):
+        snap = self.store.get(1)
+        run = replace(snap.run, target_branch="topic/denied")
+
+        def refuse(cache, *args, **kwargs):
+            if args[0] == "push":
+                raise WorkspaceError("分支保护拒绝写入")
+            return git(cache, *args, **kwargs)
+
+        with patch("agent_workflow.adapters.workspace.git", side_effect=refuse):
+            with self.assertRaisesRegex(WorkspaceError, "topic/denied.*分支保护"), \
+                    self.manager.prepare(run, snap.steps[0]):
+                self.fail("远端创建失败时不能检出主干代替目标分支")
+        ref = self.manager.prefix(run) + "/base"
+        self.assertFalse(git(self.manager.cache(run), "for-each-ref", ref))
+        with self.manager.prepare(run, snap.steps[0]):
+            self.assertEqual(git(self.origin, "rev-parse", run.target_branch), self.base)
+
+    def test_expired_lease_prevents_remote_creation_after_slow_fetch(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE workflow_runs SET target_branch='topic/expired' WHERE run_id=1")
+
+        def slow_fetch(cache, *args, **kwargs):
+            output = git(cache, *args, **kwargs)
+            if args[0] == "fetch":
+                self.now += self.runner.policy.ttl_ms
+            return output
+
+        with patch("agent_workflow.adapters.workspace.git", side_effect=slow_fetch):
+            self.assertIs(self.runner.run_once("worker"), WorkerOutcome.LEASE_LOST)
+        self.assertFalse(git(self.origin, "for-each-ref", "refs/heads/topic/expired"))
+        self.assertIsNone(self.runner.executor.journal.latest(1, "execute-1"))
+
+    def test_deleted_target_is_not_recreated_after_baseline_was_pinned(self):
+        snap = self.store.get(1)
+        run = replace(snap.run, target_branch="topic/temp")
+        with self.manager.prepare(run, snap.steps[0]):
+            self.assertEqual(self.manager.base(run), self.base)
+        git(self.origin, "branch", "-D", "topic/temp")
+        # 恢复任务只读已固定的基线。发布前独立检查，不能替用户恢复已删除的分支。
+        with self.manager.prepare(run, replace(snap.steps[0], epoch=2)):
+            self.assertEqual(self.manager.base(run), self.base)
+        with self.assertRaisesRegex(WorkspaceError, "基线已变化"):
+            self.manager.preflight(run)
+        self.assertFalse(git(self.origin, "for-each-ref", "refs/heads/topic/temp"))
 
     def test_wrong_pr_head_blocks(self):
         self.through_verification()

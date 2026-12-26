@@ -4,6 +4,8 @@
 
 从看板提交需求、完整 Git 地址和目标分支。FastAPI 将工单写入 SQLite，Worker 按步骤开发、编写测试和独立验收。**验收通过后自动创建草稿 PR，核对成功即完成。** 不需要人工审批，不自动合并。
 
+**目标分支**是 PR 要合入的分支。已有分支直接拉取。缺失时，Worker 在首次开发前从远端 `master` 创建，缺少 `master` 时使用 `main`。两者都不存在则报错。创建目标分支需要写权限，开发代码另行发布到任务分支。详见[分支创建与并发处理](docs/automated-development.md)。
+
 **开始前**　查看[配置、目录结构与流程图](docs/automated-development.md)。按 [application.toml](config/application.toml) 的 `workflow.repositories` 登记有权自动交付的 GitHub 仓库，`workflow.workspace_root` 默认是 `data/workspaces`。每个仓库一份缓存，每次尝试独立检出。
 
 ## 本地启动

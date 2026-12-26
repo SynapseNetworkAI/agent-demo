@@ -1,7 +1,7 @@
 # API 和 Worker 共享这一份工作流配置。相对路径以 agent-workflow/ 为基准。
 [workflow]
 # 目录相对于 agent-workflow。缓存、私有工作树和验收证据统一归到这里。
-workspace_root = "data/workspaces"
+workspace_root = "/Users/cliff/workspace/test/"
 # 只有已登记的 GitHub 仓库可以由本机 Worker 自动建草稿 PR。HTTPS 与 SSH 按仓库名匹配。
 repositories = ["https://github.com/SynapseNetworkAI/agent-demo.git"]
 verification_image = "agent-workflow-check:local"  # 见 infra/verify.Dockerfile
