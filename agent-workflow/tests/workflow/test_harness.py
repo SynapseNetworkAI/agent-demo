@@ -238,10 +238,21 @@ class ExecutorTests(unittest.TestCase):
     def test_transport_timeout_after_input_pauses_and_redacts_sensitive_data(self):
         run_id = submit_task(self.worker, "timeout", now=1)
         self.session.run.side_effect = TimeoutError("敏感请求原文")
-        self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
+            self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
         attempt = self.executor.journal.latest(run_id, "execute-1")
         self.assertEqual((attempt.status, attempt.error_code, attempt.retryable), ("UNKNOWN", "TIMEOUT", False))
         self.assertNotIn("敏感请求原文", attempt.error_message)
+        message, = logs.output
+        self.assertIn("in _run", message)
+        self.assertIn("in _execute", message)
+        self.assertIn("in run_once", message)
+        self.assertIn("TimeoutError", message)
+        self.assertIn("AttemptInterrupted", message)
+        self.assertIn(attempt.invocation_id, message)
+        self.assertNotIn("敏感请求原文", message)
+        self.assertNotIn("Traceback", attempt.error_message)
+        self.assertNotIn("Traceback", self.worker.get(run_id).steps[0].error)
         self.assertIs(self.runner.run_once("B"), WorkerOutcome.IDLE)
         self.session.run.assert_called_once()
 
@@ -305,7 +316,13 @@ class ExecutorTests(unittest.TestCase):
     def test_runtime_start_failure_prevents_task_input(self):
         task = submit_task(self.worker, "denied", now=1)
         self.factory.return_value.__enter__.side_effect = PermissionError("敏感诊断")
-        self.assertIs(self.runner.run_once("worker"), WorkerOutcome.PAUSED)
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
+            self.assertIs(self.runner.run_once("worker"), WorkerOutcome.PAUSED)
+        message, = logs.output
+        self.assertIn("PermissionError", message)
+        self.assertIn("in run_once", message)
+        self.assertIn("in execute", message)
+        self.assertNotIn("敏感诊断", message)
         self.session.run.assert_not_called()
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone(), (0,))
         step, = self.worker.get(task).steps

@@ -133,8 +133,8 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         # 兼容未指定权限的配置。拼错或越权的值在启动时拒绝，不能沿用 SDK 的默认写权限。
         try:
             mode = PermissionMode(spec.get("permission_mode", PermissionMode.READ_ONLY))
-        except ValueError:
-            raise ConfigurationError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from None
+        except ValueError as exc:
+            raise ConfigurationError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from exc
         profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout,
                                          permission_mode=mode, **health)
     settings = WorkflowSettings(source, (root / Path(database).expanduser()).resolve(),

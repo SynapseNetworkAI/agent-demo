@@ -78,6 +78,22 @@ class ModelProbeTests(unittest.TestCase):
         self.assertTrue(result.healthy)
         self.assertIn("别名", result.message)
 
+    def test_cached_failure_keeps_probe_frames_without_request_or_response(self):
+        self.get.side_effect = httpx.ReadTimeout("offline-secret")
+        failure = self.probe()
+        fake = create_autospec(AgentExecutor, instance=True)
+        fake.health_check.return_value = failure
+        with patch("agent_workflow.workflow.worker.create_executor", return_value=fake), \
+                self.assertLogs("agent_workflow.workflow.worker", level="ERROR") as logs, \
+                self.assertRaises(SystemExit):
+            main(["--check"])
+        message, = logs.output
+        self.assertIn("in check_model_service", message)
+        self.assertIn("ReadTimeout", message)
+        self.assertIn("in raise_if_unhealthy", message)
+        self.assertNotIn("offline-secret", message)
+        self.assertNotIn("Traceback", repr(failure))
+
 
 class ExecutorLifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -144,6 +160,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
 
     def test_disabling_automatic_checks_still_initializes_before_claim(self):
         # 某些网关没有模型列表接口。关闭自动探测后，保留启动检查和正常竞争领取。
+        prepare_database(self.settings.database)
         settings = replace(self.settings, default_profile=self.profile.name,
                            profiles={self.profile.name: replace(self.profile, health_check_enabled=False)})
         fake = create_autospec(AgentExecutor, instance=True)
@@ -181,11 +198,14 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 store.assert_not_called()
 
     def test_close_even_when_initialize_or_processing_raises(self):
+        # 普通启动会真实预检数据库。不要让这个测试依赖开发机的工作流库。
+        prepare_database(self.settings.database)
         for failed_method in ("initialize", "run_once"):
             fake = create_autospec(AgentExecutor, instance=True)
             if failed_method == "initialize":
                 fake.initialize.side_effect = RuntimeError("初始化失败")
             with self.subTest(failed_method=failed_method), \
+                    patch("agent_workflow.workflow.worker.get_settings", return_value=self.settings), \
                     patch("agent_workflow.workflow.worker.create_executor", return_value=fake), \
                     patch.object(DefaultWorkflowRunner, "run_once", side_effect=RuntimeError("执行失败")) as run:
                 with self.assertRaises(RuntimeError):

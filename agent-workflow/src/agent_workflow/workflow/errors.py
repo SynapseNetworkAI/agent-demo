@@ -13,11 +13,17 @@ class ConfigurationError(WorkflowError, ValueError):
     """部署或配置有误，修改配置后重新启动。保留配置加载器原有的 ValueError 约定。"""
 
 
+class DatabaseCheckError(WorkflowError):
+    """启动预检失败。尚未初始化执行器、领取任务或改变任务状态。"""
+
+
 class ExecutorUnavailableError(WorkflowError):
     """领取前检查失败。本轮没有拿到票据，也没有产生业务尝试。"""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, probe_trace: str = "") -> None:
         super().__init__(message)
+        # 仅用于本地日志。str(exc) 仍是短消息，不能把堆栈写入任务或 API。
+        self.probe_trace = probe_trace
         # 只用于判断常驻 Worker 能否稍后重新探测服务，不能授权重发业务请求。
         self.retryable = retryable
 

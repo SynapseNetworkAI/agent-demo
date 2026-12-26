@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -132,6 +133,9 @@ request_timeout_seconds = 10
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stderr.count("ExecutorUnavailableError"), 1)
                 self.assertIn("DEEPSEEK_API_KEY", result.stderr)
+                self.assertIn("Traceback (most recent call last)", result.stderr)
+                self.assertIn("in raise_if_unhealthy", result.stderr)
+                self.assertIn("in _run_command", result.stderr)
                 self.assertNotIn("IDLE", result.stderr)
                 self.assertEqual(store.get(run_id), before)
 
@@ -146,7 +150,47 @@ request_timeout_seconds = 10
             self.assertIs(error.exception.__cause__, failure)
             self.assertEqual(len(messages.output), 1)
             self.assertIn(type(failure).__name__, messages.output[0])
+            self.assertRegex(messages.output[0], r'worker\.py", line \d+, in _run_command')
             self.assertNotIn("敏感 SQL 内容", messages.output[0])
+
+    def test_database_failure_shows_failing_column_and_caller_without_sql_text(self):
+        # 真实 SQLite 抛出 no such column，模拟旧版 next_step 查询。日志不能带出 SQL 其他部分。
+        def read_queue():
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("SELECT s.next_retry_at, 'secret-value' FROM (SELECT 1) AS s")
+
+        with patch("agent_workflow.workflow.worker.get_settings", side_effect=read_queue), \
+                self.assertLogs("agent_workflow.workflow.worker", level="ERROR") as logs, \
+                self.assertRaises(SystemExit):
+            main([])
+        message, = logs.output
+        self.assertIn("in read_queue", message)
+        self.assertIn("SQLITE_ERROR", message)
+        self.assertIn("no such column: s.next_retry_at", message)
+        self.assertNotIn("secret-value", message)
+
+    def test_heartbeat_error_keeps_both_stacks_without_leaking_the_raw_cause(self):
+        # 心跳线程捕获底层异常，stop 在主线程用 raise ... from 重新关联。
+        def renew():
+            raise sqlite3.OperationalError("private-sql-content")
+
+        def stop():
+            try:
+                renew()
+            except sqlite3.Error as cause:
+                raise LeaseRenewalError("心跳续租失败，run_id=17") from cause
+
+        with patch("agent_workflow.workflow.worker.get_settings", side_effect=stop), \
+                self.assertLogs("agent_workflow.workflow.worker", level="ERROR") as logs, \
+                self.assertRaises(SystemExit) as exited:
+            main([])
+        message, = logs.output
+        self.assertIn("in renew", message)
+        self.assertIn("in stop", message)
+        self.assertLess(message.index("OperationalError"), message.index("LeaseRenewalError"))
+        self.assertIn("run_id=17", message)
+        self.assertNotIn("private-sql-content", message)
+        self.assertIsInstance(exited.exception.__cause__.__cause__, sqlite3.OperationalError)
 
 
 class PollingWorkerTests(unittest.TestCase):
@@ -185,7 +229,11 @@ class PollingWorkerTests(unittest.TestCase):
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
         self.stop.is_set.side_effect = [False, False, True]
         self.runner.run_once.side_effect = [ExecutorUnavailableError("HTTP 429", retryable=True), busy]
-        self.worker.run_forever(self.stop)
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
+            self.worker.run_forever(self.stop)
+        self.assertEqual(len(logs.output), 2)
+        for message in logs.output:
+            self.assertIn("in run_forever", message)
         self.assertEqual(self.stop.wait.call_args_list, [call(2.0), call(2.0)])
 
     def test_permanent_failure_is_never_an_idle_loop(self):

@@ -17,6 +17,7 @@ from threading import Event, current_thread
 from unittest.mock import Mock, call, create_autospec, patch
 
 from agent_workflow.workflow import worker
+from agent_workflow.workflow.diagnostics import exception_trace
 from agent_workflow.workflow.errors import LeaseRenewalError
 from agent_workflow.workflow.runner import AgentExecutor, ExecutionInterrupted, WorkerOutcome
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
@@ -210,10 +211,20 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.assertFalse(self.signal.thread.is_alive(), "失租后应主动结束心跳")
         if isinstance(outcome, Exception):
             # 可确认失租返回 None，无法确认的系统错误则要把原异常带回主线程。
-            with self.assertRaises(LeaseRenewalError) as caught:
+            # assertRaises 离开上下文时会清掉异常自身的 traceback，需在捕获处读取。
+            try:
                 heartbeat.stop()
-            self.assertIs(caught.exception.__cause__, outcome)
-            self.assertNotIn("模拟数据库不可用", str(caught.exception))
+            except LeaseRenewalError as exc:
+                self.assertIs(exc.__cause__, outcome)
+                self.assertNotIn("模拟数据库不可用", str(exc))
+                trace = exception_trace(exc)
+            else:
+                self.fail("续租线程发生异常后，stop 必须抛出 LeaseRenewalError")
+            # 子线程已退出。主线程仍应能同时定位续租出错的位置和 stop 的重新抛出位置。
+            self.assertIn("in _renew_loop", trace)
+            self.assertIn("in renew", trace)
+            self.assertIn("in stop", trace)
+            self.assertNotIn("模拟数据库不可用", trace)
         else:
             self.assertIsNone(heartbeat.stop())
         self.assertEqual(self.store.method_calls, [

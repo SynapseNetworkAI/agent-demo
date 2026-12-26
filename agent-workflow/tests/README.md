@@ -1,6 +1,7 @@
 # 按类或函数查找测试
 
 | [调度结果与异常](../docs/workflow-worker.md#outcomes) | [workflow/test_worker_outcomes.py](workflow/test_worker_outcomes.py) | 临时库子进程退出码、快照异常与失租、处理和清理同时失败、常驻轮询退避 |
+| [Worker 数据库预检](../docs/workflow-worker.md#database-check) | [workflow/test_database_check.py](workflow/test_database_check.py) | 缺库、缺列、缺索引、无效文件、外键异常、写锁冲突、独立检查与正常启动 |
 | [执行器生命周期与检查](../docs/workflow-harness.md#health) | [workflow/test_health.py](workflow/test_health.py)、[test_config.py](test_config.py) | 初始化与释放、手动探测、认证失败、缓存到期、检查失败不领取、配置校验 |
 | [权限和会话恢复](../src/agent_workflow/adapters/deepseek.py) | [workflow/test_harness.py](workflow/test_harness.py)、[workflow/runtime_lab.py](workflow/runtime_lab.py) | 创建及恢复权限、发送前复核、单次业务输入、真实 SDK 本地回放 |
 ## 第 06 题怎样测试执行日志

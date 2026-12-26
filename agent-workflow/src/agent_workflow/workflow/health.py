@@ -8,6 +8,7 @@ from time import monotonic
 
 import httpx
 
+from .diagnostics import exception_trace
 from .runner import AgentExecutor, HealthCheckResult
 
 logger = logging.getLogger(__name__)
@@ -37,19 +38,20 @@ def check_model_service(*, base_url: str, api_key_env: str, model: str,
         if response.status_code != 200:
             return HealthCheckResult(False, f"模型列表请求失败，HTTP {response.status_code}",
                                      retryable=response.status_code in (408, 500, 502, 503, 504))
-    except httpx.TimeoutException:
-        return HealthCheckResult(False, "模型列表请求超时", retryable=True)
+    except httpx.TimeoutException as exc:
+        return HealthCheckResult(False, "模型列表请求超时", retryable=True, probe_trace=exception_trace(exc))
     except httpx.NetworkError as exc:
-        return HealthCheckResult(False, f"模型服务网络异常，{type(exc).__name__}", retryable=True)
-    except (httpx.InvalidURL, httpx.UnsupportedProtocol, ValueError):
-        return HealthCheckResult(False, "模型服务地址或请求配置无效")
+        return HealthCheckResult(False, f"模型服务网络异常，{type(exc).__name__}", retryable=True,
+                                 probe_trace=exception_trace(exc))
+    except (httpx.InvalidURL, httpx.UnsupportedProtocol, ValueError) as exc:
+        return HealthCheckResult(False, "模型服务地址或请求配置无效", probe_trace=exception_trace(exc))
     except httpx.HTTPError as exc:
-        return HealthCheckResult(False, f"模型列表请求失败，{type(exc).__name__}")
+        return HealthCheckResult(False, f"模型列表请求失败，{type(exc).__name__}", probe_trace=exception_trace(exc))
 
     try:
         payload = response.json()
-    except ValueError:
-        return HealthCheckResult(False, "模型列表响应不是有效的 JSON")
+    except ValueError as exc:
+        return HealthCheckResult(False, "模型列表响应不是有效的 JSON", probe_trace=exception_trace(exc))
 
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list):

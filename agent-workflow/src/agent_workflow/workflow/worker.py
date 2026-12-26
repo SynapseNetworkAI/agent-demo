@@ -1,7 +1,7 @@
 """在 PyCharm 直接 Debug 本文件，或运行 python -m agent_workflow.workflow.worker。
 
 先从前端提交任务，由 FastAPI 写入 SQLite。Worker 只领取已有步骤，每次最多处理一步。
-沿 main → initialize → run_once → _claim_one → 健康检查 → claim 跟踪真实状态变化。
+沿 main → 数据库预检 → initialize → run_once → _claim_one → 模型健康检查 → claim 跟踪状态变化。
 导入模块不会写入数据库。执行步骤可提交候选并登记验收步骤，独立验收仍为手写练习。
 """
 
@@ -18,6 +18,8 @@ from time import time_ns
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
+from agent_workflow.workflow.database_check import check_worker_database
+from agent_workflow.workflow.diagnostics import exception_trace
 from agent_workflow.workflow.entities import AttemptStatus, StepKind, StepStatus, Verdict, WorkflowStep
 from agent_workflow.workflow.errors import (
     ConfigurationError, ExecutionInterrupted, ExecutorUnavailableError,
@@ -196,15 +198,19 @@ class DefaultWorkflowRunner:
         heartbeat.start()
         primary: BaseException | None = None
         result: StepResult | AttemptInterrupted
+        interruption_logged = False
         try:
             result = self._process(work)
-        except AttemptInterrupted as exc:
-            # 已有 invocation_id，不能丢掉这次调用的失败证据。先等心跳线程退出，
-            # 否则它可能在失败事务释放租约的同时又尝试续租。
-            result = exc
         except ExecutionInterrupted as exc:
-            # 没有可更新的本次登记，例如创建 SDK 会话就失败。只记录步骤级暂停。
-            result = StepResult(event=None, error=str(exc))
+            # 这里会把异常转换为调度结果，main 收不到这个异常。趁原始调用链还在，
+            # 先记录一次，即使随后失租或停止心跳失败也能追查本次 SDK 调用。
+            invocation = exc.invocation_id if isinstance(exc, AttemptInterrupted) else "不可用"
+            logger.warning("执行中断 | worker=%s，run_id=%s，step_id=%s，epoch=%s，invocation_id=%s\n%s",
+                           worker, work.ticket.run_id, work.ticket.step_id, work.ticket.epoch,
+                           invocation, exception_trace(exc))
+            interruption_logged = True
+            # 已登记的失败在停止心跳后提交。没有调用编号时只保存步骤级暂停原因。
+            result = exc if isinstance(exc, AttemptInterrupted) else StepResult(event=None, error=str(exc))
         except BaseException as exc:
             # 仅暂存并原样抛出，包括调试器中断。不能让随后 stop 的故障覆盖这条堆栈。
             primary = exc
@@ -215,6 +221,9 @@ class DefaultWorkflowRunner:
             except Exception as cleanup:
                 if primary is None:
                     raise
+                # 主异常继续向上抛出。清理异常不再传播，单独记录其栈，避免覆盖主故障。
+                logger.error("同时停止心跳失败 | run_id=%s，step_id=%s\n%s",
+                             work.ticket.run_id, work.ticket.step_id, exception_trace(cleanup, stop_at=primary))
                 detail = str(cleanup) if isinstance(cleanup, LeaseRenewalError) else type(cleanup).__name__
                 primary.add_note(f"同时停止心跳失败，禁止提交。{detail}")
 
@@ -229,8 +238,8 @@ class DefaultWorkflowRunner:
             outcome = self.executor.journal.record_failure_outcome(
                 ticket, result.invocation_id, result.failure, clock=self.now_ms,
             )
-            logger.warning("执行尝试中断 | run_id=%s，步骤=%s，epoch=%s，结果=%s，原因=%s",
-                           ticket.run_id, ticket.step_id, ticket.epoch, outcome, result.failure.error_message)
+            logger.info("中断处理结果 | run_id=%s，步骤=%s，epoch=%s，结果=%s",
+                        ticket.run_id, ticket.step_id, ticket.epoch, outcome)
             return outcome
 
         if isinstance(result, RecoveredResult):
@@ -249,8 +258,10 @@ class DefaultWorkflowRunner:
                            ticket.run_id, ticket.step_id, ticket.epoch)
             return WorkerOutcome.LEASE_LOST
         if result.event is None:
-            logger.warning("步骤暂停 | run_id=%s，步骤=%s，epoch=%s，原因=%s",
-                           ticket.run_id, ticket.step_id, ticket.epoch, result.error)
+            # 缺少恢复证据也会暂停，此时没有异常栈。已经记录过的 SDK 中断不重复告警。
+            if not interruption_logged:
+                logger.warning("步骤暂停 | run_id=%s，步骤=%s，epoch=%s，原因=%s",
+                               ticket.run_id, ticket.step_id, ticket.epoch, result.error)
             return WorkerOutcome.PAUSED
         if result.event is WorkflowEvent.EXECUTION_BLOCKED:
             logger.info("步骤受阻 | run_id=%s，步骤=%s，原因=%s",
@@ -506,7 +517,8 @@ class PollingWorker:
             except ExecutorUnavailableError as exc:
                 if not exc.retryable:
                     raise
-                logger.warning("模型服务暂不可用，稍后重新探测 | worker=%s，原因=%s", self.worker_id, exc)
+                logger.warning("模型服务暂不可用，稍后重新探测 | worker=%s\n%s",
+                               self.worker_id, exception_trace(exc))
                 stop.wait(self.error_wait_ms / 1000)
                 continue
             except sqlite3.OperationalError as exc:
@@ -514,7 +526,8 @@ class PollingWorker:
                 code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
                 if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     raise
-                logger.warning("SQLite 锁竞争，稍后重新查队列 | worker=%s，错误码=%s", self.worker_id, code)
+                logger.warning("SQLite 锁竞争，稍后重新查队列 | worker=%s，错误码=%s\n%s",
+                               self.worker_id, code, exception_trace(exc))
                 stop.wait(self.error_wait_ms / 1000)
                 continue
 
@@ -538,27 +551,36 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="从前端已提交的任务中领取一个步骤并执行")
     parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
     parser.add_argument("--profile", help="仅领取此配置的任务，默认使用 harness.default_profile")
-    parser.add_argument("--check", action="store_true", help="只检查执行器和模型连通性，不访问工作队列")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--check", action="store_true", help="只检查执行器和模型连通性，不访问工作队列")
+    checks.add_argument("--check-db", action="store_true", help="只检查工作流数据库，不领取任务或连接模型")
     args = parser.parse_args(argv)
 
     # 命令边界统一记录已知错误。仅捕获明确的运行故障，程序缺陷保留原始堆栈。
     try:
         _run_command(args)
-    except WorkflowError as exc:
-        logger.error("Worker 运行失败 | %s，%s", type(exc).__name__, exc)
-        raise SystemExit(1) from exc
-    except sqlite3.Error as exc:
-        # sqlite3 的原始消息可能携带 SQL 或数据。保留异常链，仅公开错误类型和代码。
-        logger.error("工作流数据库异常 | %s，%s", type(exc).__name__,
-                     getattr(exc, "sqlite_errorname", "UNKNOWN"))
+    except (WorkflowError, sqlite3.Error) as exc:
+        # SystemExit 只设置退出码，不会替我们打印 traceback。这里是已知致命故障的
+        # 最终处理点。只写一条含调用链的本地日志，保留原异常供 PyCharm 查看。
+        stage = "工作流数据库异常" if isinstance(exc, sqlite3.Error) else "Worker 运行失败"
+        logger.error("%s\n%s", stage, exception_trace(exc))
         raise SystemExit(1) from exc
 
 
 def _run_command(args: argparse.Namespace) -> None:
-    """装配本次命令所需资源。手动检查和单步执行都只初始化一次执行器。"""
+    """先确定实际库路径，再预检。单独检查数据库时不加载执行器或启动 SDK。"""
     settings = get_settings()
     if args.database is not None:
-        settings = replace(settings, database=args.database.resolve())
+        settings = replace(settings, database=args.database.expanduser().resolve())
+
+    # 数据库预检只在启动时做一次，不放进每次连接、轮询或心跳续期。
+    # --check 保留原来的独立模型诊断语义，即使任务库未建好也可以使用。
+    if not args.check:
+        check_worker_database(settings.database)
+        if args.check_db:
+            print(f"工作流数据库检查通过 | {settings.database}")
+            return
+        logger.info("工作流数据库检查通过 | %s", settings.database)
 
     # API 在入队时固定执行配置。Worker 只领取相同配置的任务，领取成功后才创建业务会话。
     profile = settings.profile(args.profile)

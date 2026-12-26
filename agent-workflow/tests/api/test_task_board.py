@@ -95,5 +95,13 @@ class TaskBoardTests(unittest.TestCase):
     def test_database_missing_never_triggers_runtime_creation(self):
         other = self.path.with_name("missing.sqlite3")
         app.dependency_overrides[database_path] = lambda: other
-        self.assertEqual(self.http.get("/api/tasks").status_code, 503)
+        with self.assertLogs("agent_workflow.api.main", level="ERROR") as logs:
+            response = self.http.get("/api/tasks?q=private-search")
+        self.assertEqual(response.status_code, 503)
+        message, = logs.output
+        self.assertIn("in open_database", message)
+        self.assertIn("FileNotFoundError", message)
+        self.assertNotIn("private-search", message)
+        self.assertNotIn("Traceback", response.text)
+        self.assertNotIn(str(other), response.text)
         self.assertFalse(other.exists())

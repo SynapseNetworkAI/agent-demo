@@ -4,6 +4,7 @@
 导入该模块不会连接数据库、启动 Worker、读取模型配置或执行建表脚本。
 """
 
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Annotated
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
+from ..workflow.diagnostics import exception_trace
 from ..workflow.sqlite_tasks import SQLiteTaskStore
 from ..workflow.state import WorkflowState
 from .board import LocalTaskBoard
@@ -20,6 +22,8 @@ from .schemas import (
     CreateTask, DecideTask, EventView, Identifier, MessageView, ReconcileTask,
     RunId, TaskDetail, TaskPage, TaskReceipt,
 )
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Agent 任务看板",
@@ -60,7 +64,11 @@ Actor = Annotated[str, Depends(local_actor)]
 @app.exception_handler(FileNotFoundError)
 @app.exception_handler(sqlite3.OperationalError)
 async def database_error(request: Request, exc: Exception) -> JSONResponse:
-    # 不向浏览器回显本机路径、SQL 和底层异常。
+    # 返回 503 后异常不会再交给服务器。只在服务端记录路由模板和调用栈，
+    # 不记录带搜索词的原始 URL、请求体或凭据，也不把堆栈发给浏览器。
+    route = request.scope.get("route")
+    logger.error("任务接口数据库异常 | %s %s\n%s",
+                 request.method, getattr(route, "path", "未知路由"), exception_trace(exc))
     return JSONResponse(status_code=503, content={"detail": "数据库不可用，请检查 SQLite 配置和离线建表脚本"})
 
 

@@ -192,6 +192,11 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 
 ```mermaid
 flowchart TD
+    Start{"启动模式"} -->|仅检查模型| Init
+    Start -->|正常运行或仅检查数据库| DB{"工作流数据库预检"}
+    DB -->|失败| DbExit["退出 1，不初始化执行器"]
+    DB -->|通过且仅检查数据库| Healthy["退出 0，不领取任务"]
+    DB -->|通过且正常运行| Init
     Init["选 profile → initialize"] --> Mode{"仅检查 --check？"}
     Mode -->|是| Manual["强制 health_check，输出结果，成功退出 0，失败退出 1"]
     Mode -->|否| Read["next_step，读完即释放连接"]

@@ -19,12 +19,19 @@ uv sync --locked --all-packages --all-extras --python 3.12
 [启动脚本](infra/start.sh) 默认只运行 [FastAPI](http://127.0.0.1:8000/docs)。另开终端按 [前端说明](../agent-web/README.md) 启动看板。提交任务后，在本目录的第三个终端启动一次 Worker。真实任务会向官方服务发送任务内容并可能产生费用，先在本机设置 `DEEPSEEK_API_KEY`。只想学习时可用下方的离线测试。
 
 ```sh
-# 只检查本机运行时和模型列表，不领取任务
+# 只检查工作流库，不初始化 SDK、不请求模型、不领取任务
+./infra/start.sh worker --check-db
+
+# 只检查本机运行时和模型列表，不访问工作流库
 ./infra/start.sh worker --profile ds_v1 --check
 
 # 按默认配置执行队列中的一步
 ./infra/start.sh worker
 ```
+
+正常启动 Worker 会在初始化执行器之前自动做一次[数据库预检](docs/workflow-worker.md#database-check)。预检失败时打印实际库路径及原因，进程以 `1` 退出。检查不会改表或自动升级。`--check-db` 和 `--check` 分别诊断数据库和模型，二者不能同时使用。
+
+排查故障时看 [PyCharm 中的异常堆栈](docs/workflow-worker.md#traceback)。本地日志显示文件、行号和函数名。任务看板和数据库只保留脱敏原因。
 
 [执行器配置](config/application.toml)按 profile 生效。`ds_v1.permission_mode` 默认 `read-only`，准备好隔离代码副本后可选 `workspace-write`。创建和恢复会话时直接指定权限，每次只提交业务输入。`local_v1` 使用自研 SDK，可用 `./infra/start.sh worker --profile local_v1 --check` 检查会话库和模型服务。
 

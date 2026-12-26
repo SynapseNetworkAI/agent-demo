@@ -321,7 +321,7 @@ flowchart TD
 
 [AttemptInterrupted](../src/agent_workflow/workflow/runner.py) 携带 `invocation_id` 和 `AttemptFailure`。异常和日志共用 `AttemptFailure.validate()`，当前只有 `FAILED` 且分类为 `BEFORE_INPUT` 或 `SDK_REJECTED` 才允许标记 `retryable=True`。适配器仍须确认故障是暂时的、能够安全重做，并提供不超过 500 字的脱敏短句。校验长度不能替代脱敏。`ExecutionConflict`、失租、登记前异常及已确认成功后的错误单独处理。
 
-**Worker 只提交一次失败。** `run_once` 先捕获 `AttemptInterrupted`，再处理普通 `ExecutionInterrupted`。在 `finally` 中停止心跳，拿到最新票据后，带调用编号的失败只走 `record_failure_outcome`。原有 `record_failure` 是同一事务的布尔入口。直接返回事务内计算的枚举，避免提交后重新查询时读到另一个 Worker 的更新。
+**Worker 只提交一次失败。** `run_once` 捕获 `ExecutionInterrupted` 后先记录一次[本地异常堆栈](workflow-worker.md#traceback)，再区分带调用编号的 `AttemptInterrupted` 和普通中断。堆栈不写进步骤、尝试表或时间线。在 `finally` 中停止心跳，拿到最新票据后，带调用编号的失败只走 `record_failure_outcome`。原有 `record_failure` 是同一事务的布尔入口。直接返回事务内计算的枚举，避免提交后重新查询时读到另一个 Worker 的更新。
 
 | 事实 | 写入步骤 | 调度结果 |
 | --- | --- | --- |

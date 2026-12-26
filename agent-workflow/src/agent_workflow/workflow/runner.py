@@ -1,6 +1,6 @@
 """工作流与引擎之间的接口。手写位置见 worker.py 和 executor.py，协议中不写业务逻辑。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
@@ -37,7 +37,7 @@ class AttemptInterrupted(HarnessFailure):
         """保存两个字段，交给父类的展示文案仅用 failure.error_message。
 
         适配器尚未取得调用编号、失租或已有 COMPLETED 时不创建这个异常。
-        run_once 须先捕获本子类，再捕获通用 ExecutionInterrupted。
+        run_once 捕获 ExecutionInterrupted 后，优先识别本子类并保留这两个字段。
         """
         failure.validate()
         # Worker 用这两个字段定位本次登记。str(exc) 只给看板展示安全短句。
@@ -71,11 +71,13 @@ class HealthCheckResult:
     healthy: bool  # False 时保留排队状态，不产生租约、执行尝试或失败事件。
     message: str   # 可以直接写入日志的短句，不能携带密钥、请求地址或远端错误正文。
     retryable: bool = False  # 仅指服务探测能否退避后重试，与业务尝试次数无关。
+    # 当探测把底层异常转为检查结果时，保留已经脱敏的调用位置。普通 HTTP 状态没有底层异常。
+    probe_trace: str = field(default="", repr=False, compare=False)
 
     def raise_if_unhealthy(self) -> None:
         """手动检查和自动检查共享同一异常语义，避免一个返回失败、另一个返回空闲。"""
         if not self.healthy:
-            raise ExecutorUnavailableError(self.message, retryable=self.retryable)
+            raise ExecutorUnavailableError(self.message, retryable=self.retryable, probe_trace=self.probe_trace)
 
 
 class AgentExecutor(Protocol):

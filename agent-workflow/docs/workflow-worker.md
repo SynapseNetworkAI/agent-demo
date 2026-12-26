@@ -16,11 +16,24 @@
 | PyCharm 运行参数 | 领取范围 |
 | --- | --- |
 | 留空 | 读取和 API 相同的配置，按 `harness.default_profile` 调度。没有可领的步骤时直接退出 |
+| `--check-db` | 仅检查工作流数据库，打印实际文件路径，不初始化执行器、不请求模型或领取任务 |
 | `--profile ds_v1 --check` | [只检查执行器和模型列表](workflow-harness.md#health)，不访问任务队列，不创建会话 |
 | `--profile local_v1` | 只处理创建时已绑定自研 SDK 的任务。调试新卡先将默认配置改成 `local_v1` 并重启 API，再在前端提交 |
 | `--database 路径` | 只覆盖 Worker 的数据库路径。调试看板任务时必须与 API 的实际数据库一致 |
 
-先在 `executor.initialize()` 看本机运行时与目录，再在 `self.health.ensure_ready(self.executor)` 观察领取前检查。空队列会跳过这个断点。若出现 `ExecutorUnavailableError`，当前步骤还没有被这个 Worker 领取。检查密钥和服务地址后可用 `--check` 单独验证。
+<a id="database-check"></a>
+
+### 启动时先检查任务库
+
+在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `check_worker_database(settings.database)` 打断点。普通启动解析完 `--database` 和配置后先检查数据库。预检失败会在创建执行器之前退出，既不会消耗一次尝试，也不会把故障报告成空队列。`--check-db` 可以单独复查，退出码为 `0` 表示检查通过，`1` 表示失败。
+
+1. [预检函数](../src/agent_workflow/workflow/database_check.py) 复用 `open_database`，只打开已存在的文件。检查 8 张表的必需字段、时间列类型、执行日志主键和两个关键部分唯一索引。
+2. 在读事务中执行 `PRAGMA quick_check(1)` 和 `PRAGMA foreign_key_check`。释放读快照后再用 `BEGIN IMMEDIATE` 申请写事务并立即回滚，不修改数据。若其他连接长时间持有写锁，先检查未完成的事务。
+3. 检查只在启动时进行。预检成功不保留写锁，`claim` 和 `finish` 仍须各自核验执行权。普通连接、续租和每次轮询不重复扫描数据库。
+
+例如旧库文件本身没有损坏，仍可能因为缺少 `workflow_steps.next_retry_at`，让 `next_step` 在查询前就报 `SQLITE_ERROR`。现在日志会列出缺失的表或字段。先确认实际数据库路径，再按[离线建库说明](../README.md)处理，Worker 不会在启动时删表或建表。可用[启动测试](../tests/workflow/test_database_check.py)在临时库中复现。
+
+数据库检查通过后，在 `executor.initialize()` 看本机运行时与目录，再在 `self.health.ensure_ready(self.executor)` 观察领取前的模型检查。空队列会跳过这个断点。若出现 `ExecutorUnavailableError`，当前步骤还没有被这个 Worker 领取。检查密钥和服务地址后可用 `--check` 单独验证。
 
 日志中出现「开始调用 Agent」表示已走到执行器，「Agent 返回」表示已得到轮次。查看 `workflow_agent_turns.status` 和看板事件可核对后续结果。只读运行即使取得完整回答，缺少可核验的 Git 候选时也会进入 `BLOCKED`。
 
@@ -39,7 +52,10 @@
 flowchart TD
     A["前端提交任务"] --> C["FastAPI · POST /api/tasks"]
     C --> B[("SQLite 队列 · PENDING")]
-    M["1 · Worker main 初始化执行器，调用 run_once"] --> R["2 · _claim_one"]
+    DB{"Worker 启动预检数据库"} -->|失败| DBError["列出故障并退出，不领取"]
+    DB -->|通过且只检查数据库| DBOnly["输出路径并退出"]
+    DB -->|通过且正常运行| M["1 · 初始化执行器，调用 run_once"]
+    M --> R["2 · _claim_one"]
     B -->|读取已有步骤| Q
     R --> Q["3 · next_step<br/>选最早可领取的步骤"]
     Q -->|有候选| Check{"执行器健康或已关闭检查？"}
@@ -117,15 +133,55 @@ elif outcome is WorkerOutcome.PAUSED:
 
 **从哪里抛出，在哪里处理？** [异常定义](../src/agent_workflow/workflow/errors.py)集中声明能安全展示的错误。底层保留异常链。命令入口对已知故障记录一次错误，调试时在抛出位置查看 `__cause__`。无法预料的程序异常保留原始堆栈。
 
+<a id="traceback"></a>
+
+### 为什么原来只有 SQLITE_ERROR，怎样从日志找到出错行
+
+`logger.error("数据库异常 | %s", type(exc).__name__)` 只会输出传入的字符串。`raise SystemExit(1) from exc` 保留了原异常，但 Python 遇到 `SystemExit` 会按退出码结束进程，不会自动打印原异常。另一种情况发生在 `run_once` 把中断转为 `PAUSED` 时，命令入口接下来只能看到枚举。
+
+**由最终处理这次异常的代码记录堆栈。** 只负责向上传递时用 `raise`。如果需要补充业务含义，用 `raise ... from exc` 保留根因。在决定退出、返回业务结果或等待重试时记录一次。
+
+```mermaid
+flowchart TD
+    Raise["SQLite、模型探测、SDK 或心跳出错"] --> Translate{"是否要换成业务异常"}
+    Translate -->|需要| Cause["raise 业务异常 from exc"]
+    Translate -->|原样传播| Propagate["保留原异常和 traceback"]
+    Translate -->|探测返回可缓存结果| Probe["只保留脱敏后的堆栈文本"]
+    Cause --> Boundary{"最终由谁处理"}
+    Propagate --> Boundary
+    Probe --> Boundary
+    Boundary -->|已知启动或运行故障| Main["main 记录堆栈，退出 1"]
+    Boundary -->|业务中断| Once["run_once 记录任务标识与堆栈，再按租约决定能否提交"]
+    Boundary -->|可恢复的探测或锁竞争| Poll["PollingWorker 记录堆栈，退避后重查"]
+    Boundary -->|API 已处理的数据库不可用| Api["服务端记录堆栈，浏览器只收到 503 摘要"]
+```
+
+[exception_trace](../src/agent_workflow/workflow/diagnostics.py) 按根因到外层的顺序展示各段调用栈。每段从上往下读，最后一个 `File` 是该段实际抛出的位置。遇到 `no such column: s.next_retry_at`，先定位 `_find_candidate` 的查询，再核对 Worker 启动时打印的库路径。表结构不匹配通常会被启动预检提前发现。
+
+在 PyCharm 中可以按以下顺序定位。
+
+1. 看第一段异常类型和最下面的项目代码行，点击文件路径跳转。随后看外层怎样处理它，例如心跳线程在 `_renew_loop` 收到数据库异常，主线程在 `stop` 抛出 `LeaseRenewalError`。
+2. 执行中断时用 `run_id`、`step_id`、`epoch` 和可用的 `invocation_id` 对照执行日志。收到异常时可能仍在续租，最终是否已提交要看后续调度结果。正常的 `IDLE`、竞争失败或证据不足没有 Python 异常，不编造堆栈。
+3. 在 `except` 中打断点，展开 `exc.__cause__` 或 `exc.__context__` 查看原异常。配置、SDK 和 HTTP 错误原文可能包含凭据。默认日志不展示第三方错误正文、源码行或局部变量，也不把堆栈写入任务表。远端服务若只返回错误码，本地只能定位到收到错误和抛出异常的地方。
+
+在 `agent-workflow/` 运行下面的命令可复现缺库错误。路径应指向不存在的文件，命令不会创建数据库或调用模型。
+
+```sh
+./infra/start.sh worker --check-db --database /tmp/agent-workflow-missing-example.sqlite3
+```
+
+### 各类故障的处理规则
+
 | 错误 | 触发位置 | 上层行为 |
 | --- | --- | --- |
 | `ConfigurationError` | 配置无效、运行时缺失、会话库隔离要求不满足 | 启动失败，修正配置后再运行 |
+| `DatabaseCheckError` | 文件缺失、表结构不匹配、完整性异常或无法申请写事务 | 打印实际路径及诊断，停止启动，不调用 SDK |
 | `ExecutorUnavailableError` | `ensure_ready` 发现检查失败，含命中失败缓存 | 跳过领取，单次命令退出 1。常驻模式只对可恢复的探测错误等待重查 |
 | `WorkflowDataError` | 已有票据，却找不到任务、步骤或身份不匹配 | 停止，禁止用可疑票据写入。领取事务可能已提交，需核对现场 |
 | `LeaseRenewalError` | 心跳线程出现数据库异常或停止时读时钟出错 | `join` 后在主线程抛出，保留原始原因，禁止 `finish` |
 | `AttemptInterrupted` | 已登记的业务输入缺少可信回执或有明确失败证据 | 终止心跳后提交失败事务，按是否确定可重做及剩余次数分流 |
 | 其他 `ExecutionInterrupted` | 创建会话失败或执行凭据冲突 | 转为带脱敏原因的暂停请求。有效票据提交后才返回 `PAUSED` |
-| `sqlite3.Error` | 查询、领取或提交失败 | 原事务回滚。单次命令报告错误类型和 SQLite 代码。常驻模式仅对锁竞争退避 |
+| `sqlite3.Error` | 查询、领取或提交失败 | 原事务回滚。打印堆栈、SQLite 错误码，以及可安全展示的缺表、缺列或缺索引提示。常驻模式仅对锁竞争退避 |
 | 其他错误 | 处理逻辑的类型错误、未完成的方法等 | 停止心跳后原样传播。若清理也失败，将清理信息附在原异常的 `__notes__` 中 |
 
 **同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。正常提交后步骤显示 `FAILED`，时间线是 `STEP_PAUSED`，任务保留 `EXECUTING`。尝试更新为 `UNKNOWN`。若在提交失败前失租，[执行日志](execution-journal.md#latest)可能仍是 `STARTED`。不能据此自动重发。
