@@ -8,13 +8,13 @@
 
 | 进度 | 可以观察到的行为 |
 | --- | --- |
-| 已可运行 | 新表、离线升级、首次 `begin`、`complete`、原有心跳和 `finish`。两种适配器共用日志。新表能保存多条尝试 |
-| 留给你手写 | `latest`、SDK 错误解析、统一失败对象、失败事务、恢复判断、退避与 Worker 接线 |
-| 保护措施 | 当前 `begin` 只登记序号 1，`_process` 接管时仍暂停，带 `next_retry_at` 的步骤暂不领取。现在运行 Worker 不会自动重发，旧异常路径仍可能留下 `STARTED` |
+| 已可运行 | `begin` 支持首次和[重试登记](#retry-begin)。仓储测试已覆盖 `record_failure`、退避、[到期重领](#retry-queue)、再次登记和次数耗尽 |
+| 已接通 | [run_once](../src/agent_workflow/workflow/worker.py) 停止心跳后，用最新票据提交失败、[采纳旧成功](#adoption)或提交普通结果 |
+| 默认保护 | 两个 SDK 适配器在发送后超时、断连或缺少可信回执时记录 `UNKNOWN`。命令行暂未装配真实 Git 读取器，无法核实旧产物时暂停 |
 
 <a id="journal-path"></a>
 
-## 第 06 题接下来的手写顺序
+## 第 06 题的调试顺序
 
 先把一次失败完整记录下来，再开放自动重试。下面是学习顺序，源码注释里的练习编号沿用既有测试分组。例如 `PolicyTests` 同时覆盖第 5、6 步。
 
@@ -23,10 +23,10 @@
 | 1 | [ExecutionJournal.latest](#latest) | `LatestTests` 两条通过。返回最近一次真实登记 |
 | 2 | [DeepSeek 错误解析](#harness-replay) | 读 `result.events`，区分中间的 429 和最终的 401，先看本次业务输入的终态 |
 | 3 | [AttemptFailure 与 AttemptInterrupted](#failure-evidence) | 把 SDK 事实翻译成统一对象，向上携带调用编号和脱敏原因 |
-| 4 | [ExecutionJournal.record_failure](#failure-transaction) | 先写票据校验、未知暂停、永久阻塞与事务回滚。延迟入队依赖第 6 步，暂不开放 |
+| 4 | [ExecutionJournal.record_failure](#failure-transaction) | 运行 `FailureTests`，检查延迟重排、未知暂停、永久阻塞与事务回滚 |
 | 5 | [RecoveryManager.decide](#decisions) | 用已有凭据区分执行、采纳、暂停、重试和阻塞，先跑 `PolicyTests` 的决策用例 |
-| 6 | [RetryPolicy.next_retry_at](#retry-clock) | 计算重试时间，补齐第 4 步的延迟入队分支，跑完 `PolicyTests` 与 `FailureTests` |
-| 7 | [队列与 Worker 接线](#retry-queue) | 到期重领、再次登记、[采纳旧回执](#adoption)，最后接到 `run_once`。未知结果不重发 |
+| 6 | [RetryPolicy.next_retry_at](#retry-clock) | 第 4 步已调用此方法。验证默认延迟、整秒取整和次数用尽的行为 |
+| 7 | [队列与 Worker 接线](#retry-queue) | 到期重领、再次登记、[采纳旧回执](#adoption)，对照 `run_once` 复测。未知结果不重发 |
 
 ## 先看一张工单
 
@@ -113,7 +113,7 @@ flowchart TD
 | `retryable` 的整数 0 或 1 | 布尔值 `False` 或 `True` | `1 == True` 成立，但单测用 `assertIs` 检查对象身份 |
 | `invocation_id`、`attempt_no`、`epoch`、`turn_id` 等其他列 | 依照原记录保留 | 不生成新编号，不重算预算，也不根据错误文案修正状态 |
 
-两个枚举都在 `entities.py`。如果选用父类模块的辅助函数，注意 `_fields` 是模块级函数，`_transaction` 才是继承来的实例方法。将来若想复用查询，可把“接收已有连接并读一行”抽为私有方法。`latest` 负责打开只读事务，`begin` 等写方法在自己的写锁内用同一连接重查。旧快照无法授予执行权。
+两个枚举都在 `entities.py`。`_fields` 是模块级函数，`_transaction` 是继承来的实例方法。公共方法 `latest` 打开只读事务，私有方法 `_latest(db, run_id, step_id)` 复用传入的连接。`begin` 在写锁内调用 `_latest`，用同一连接完成查询和登记。
 
 ### 在 PyCharm 调试两条用例
 
@@ -126,7 +126,7 @@ flowchart TD
 
 - **第一条用例会进入四次 `latest`。** 在取行之后和返回之前设断点。前两次分别查另一张工单和不存在的步骤，均应为空。第三次得到 `STARTED`，开始时间为 3000 毫秒。第四次得到 `COMPLETED`，完成时间为 4000 毫秒、回答长度为 2、`turn_id` 为 `sdk-turn`。两次快照的 `invocation_id` 相同，旧快照仍是 `STARTED`。
 - **第二条用例在同一秒写入两次尝试。** 它独立构造失败数据，预期读到 `invocation_id=second`、`attempt_no=2`、`epoch=3`，并得到错误枚举 `SDK_REJECTED` 与真正的布尔值 `True`。如果日志行选对但测试仍失败，先在调试器里查看字段的实际类型。
-- **完成标准**　只替换 `latest` 的占位异常并补齐必要导入后，`LatestTests` 两条都应通过。此时不要求其他手写组通过。遇到 401 回放中的 `STARTED`，不要在查询方法里自动把它改成 `FAILED`。
+- **并发与异常**　[LatestReadTests](../tests/workflow/test_execution_journal.py) 用两个连接验证读写隔离。写事务尚未提交时，`latest` 读到已提交的 `STARTED`，提交后再读才得到 `UNKNOWN`。遇到无法识别的错误码时，枚举转换会抛出异常，避免将损坏的记录误判为从未执行。
 
 <a id="retry-layers"></a>
 
@@ -238,18 +238,18 @@ turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 
 [WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../src/agent_workflow/adapters/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，持票 Worker 提交暂停后返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
 
-**为什么推理时的 401 仍然是 STARTED？** [适配器](../src/agent_workflow/adapters/deepseek.py)已通过 `begin` 提交调用意图。收到错误后，它抛出 `HarnessFailure`，没有进入 `complete`，也还没有把错误写回同一行。`latest` 此时理应读出 `STARTED`。持票 Worker 后续可以记录步骤暂停，但步骤状态和尝试状态存放在不同的表中。
+**为什么直接调用适配器和运行完整 Worker 看到的状态不同？** 单独调用适配器时，`begin` 已经提交，抛出 `AttemptInterrupted` 后还没有人提交失败，所以此时仍能读到 `STARTED`。完整 Worker 在停止心跳后用最终票据更新同一行。若只能确认 HTTP 401、无法排除本轮已执行过工具，则尝试为 `UNKNOWN`，步骤为 `FAILED`，工单保持 `EXECUTING`，调度返回 `PAUSED`。失租时不能补写失败。
 
 复现时可参考 [runtime_lab.py](../tests/workflow/runtime_lab.py) 的隔离环境、`LocalMessages` 和临时目录。该文件现有测试只覆盖正常回放及会话恢复。上表来自另外进行的三次临时故障注入，直接运行原用例不会得到这三个错误。按以下顺序复盘即可。
 
 1. 使用临时 HOME、临时工作区、测试密钥和仅指向 `127.0.0.1` 的模型端点。每组重新创建会话、任务库和请求计数器。
 2. 本机服务第一次接到业务请求时返回对应 HTTP 状态以及模拟错误类型 `overloaded_error`、`rate_limit_error` 或 `authentication_error`。若再次收到请求，返回夹具中正常的 SSE 回答。
-3. 在 `result = session.run(prompt)` 下一行、抛出 `HarnessFailure` 之前查看业务事件。对比请求数、`turn/end` 终态和文末查询结果。不要把模型列表探测计入业务推理次数。
+3. 在 `result = session.run(prompt)` 下一行、抛出 `AttemptInterrupted` 之前查看业务事件。对比请求数、`turn/end` 终态和文末查询结果。不要把模型列表探测计入业务推理次数。
 4. `COMPLETED` 表示已确认有效 SDK 回执。没有受控 Git 候选时，完整 Worker 仍可能把任务置为 `BLOCKED`。若进程中断连 `RunResult` 都没有拿到，需要独立核实外部结果。
 
 ## Worker 怎样串起来
 
-下图是手写目标。先读 [DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/worker.py)，再对照每个事务的位置。所有 SDK、Git 和文件检查都在写事务之外。
+下图对应当前执行路径。先读 [DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/worker.py)，再对照每个事务的位置。所有 SDK、Git 和文件检查都在写事务之外。
 
 ```mermaid
 flowchart TD
@@ -257,21 +257,21 @@ flowchart TD
     Ready -->|否| Preflight["抛出 ExecutorUnavailableError，不新增尝试"]
     Ready -->|是| L{"claim 成功且快照匹配？"}
     L -->|否| X["退出本轮"]
-    L -->|是| H["启动心跳，读取本步骤最新尝试"]
+    L -->|是| H["启动心跳，查询最新尝试，旧成功先只读核验产物"]
     H --> D{"RecoveryManager.decide"}
     D -->|EXECUTE 或 RETRY| SDK["按配置初始化权限，创建或恢复 SDK 会话"]
     SDK -->|取得句柄| B["短事务 begin 复查并登记 STARTED"]
     SDK -->|尚未登记就中断| P
     B -->|执行权失效或重复| Guard["停止心跳，不重发"]
-    B -->|提交成功| Input{"DeepSeek 发送前租约仍有效？"}
+    B -->|提交成功| Input{"发送前租约仍有效？"}
     Input -->|否| Guard
-    Input -->|是或自研路径| Run["事务外提交业务输入"]
-    Run -->|可信成功| C["complete 确认回执和会话"]
-    C --> G["独立核实本步候选"]
+    Input -->|是| Run["事务外提交业务输入"]
+    Run -->|可信成功| G["独立核实本步候选"]
+    G --> C["complete 保存回执、会话和可用的产物引用"]
     Run -->|失败或结果不明| F["携带调用编号和脱敏失败证据"]
     D -->|RESTORE| R["读取已核实的旧结果和候选"]
     D -->|PAUSE 或 BLOCK| P["构造暂停或受阻结果"]
-    G --> Stop["停止心跳，等待线程退出"]
+    C --> Stop["停止心跳，等待线程退出"]
     F --> Stop
     R --> Stop
     P --> Stop
@@ -279,17 +279,19 @@ flowchart TD
     Stop -->|正常退出| Valid{"还有最新有效票据？"}
     Valid -->|否| Lost["LEASE_LOST"]
     Valid -->|是| Route{"本轮需要提交什么？"}
-    Route -->|新失败| Fail["record_failure 原子记录和分流"]
+    Route -->|新失败| Fail["record_failure_outcome 原子记录和分流"]
     Route -->|恢复旧成功| Adopt["adopt 复核新票据和旧回执"]
     Adopt -->|采纳成功| Finish["finish 复核并提交"]
-    Adopt -->|拒绝| X
+    Adopt -->|拒绝| Lost
     Route -->|正常结果或暂停| Finish
-    Fail --> X
+    Fail -->|成功| Status["RETRY_SCHEDULED、PAUSED 或 BLOCKED"]
+    Fail -->|拒绝| Lost
+    Status --> X
     Finish --> X
     Guard --> X
 ```
 
-`heartbeat.stop()` 等线程退出并返回最后一张票据，**不会额外再续租一次**。从停止心跳到数据库拿到写锁仍有时间差。新方法在取得锁后读取 `clock()`，核对数据库里的最新票据。原有 `finish(now=...)` 由调用方传入时间，后续也可统一成锁内取时，避免锁等待跨过截止点。
+`heartbeat.stop()` 等线程退出并返回最后一张票据，**不会额外再续租一次**。从停止心跳到数据库拿到写锁仍有时间差。新方法在取得锁后读取 `clock()`，核对数据库里的最新票据。命令行 Worker 给 SQLite 仓储注入时钟，`finish` 也在取得写锁后再次取时，避免锁等待跨过截止点。
 
 <a id="failure-evidence"></a>
 
@@ -305,7 +307,7 @@ flowchart TD
 
 ### 适配器负责区分事实
 
-在 [自研适配器](../src/agent_workflow/workflow/executor.py) 和 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 的 `begin`、`session.run(prompt)`、`complete` 前后设断点。DeepSeek 路径还可以观察 `check_before_input` 拦截失租的情况。
+在 [自研适配器](../src/agent_workflow/workflow/executor.py) 和 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 的 `begin`、`session.run(prompt)`、`complete` 前后设断点。两条路径都可观察 `check_before_input` 拦截失租的情况。
 
 | 故障位置 | 建议状态和原因 | 允许自动重发 |
 | --- | --- | --- |
@@ -314,16 +316,36 @@ flowchart TD
 | SDK 明确拒绝且确认没有产生副作用 | FAILED / SDK_REJECTED | 还需区分暂时和永久错误 |
 | 发出后超时或连接断开 | UNKNOWN / TIMEOUT 或 DISCONNECTED | 否 |
 | SDK 返回其他会话或未给出可信结果 | UNKNOWN / INVALID_RECEIPT | 否 |
-| `complete` 提交后读取 Git 失败 | 保持 COMPLETED，单独核对产物 | 否 |
+| SDK 成功后读取 Git 抛错 | 租约有效时仍记录 COMPLETED，引用留空，保留异常 | 否 |
 | 进程直接退出，来不及捕获异常 | 保持 STARTED，交给新持有人核对 | 否 |
 
-实现 [AttemptInterrupted](../src/agent_workflow/workflow/runner.py) 时，携带 `invocation_id` 和 `AttemptFailure`。异常的展示文案只使用脱敏短句，最多 500 字。禁止把原始响应、密钥、栈、本机路径或提示词写入看板。不要仅靠异常类名或字符串决定可否重试。`ExecutionConflict`、失租、登记前异常及已确认成功后的错误单独处理。
+[AttemptInterrupted](../src/agent_workflow/workflow/runner.py) 携带 `invocation_id` 和 `AttemptFailure`。异常和日志共用 `AttemptFailure.validate()`，当前只有 `FAILED` 且分类为 `BEFORE_INPUT` 或 `SDK_REJECTED` 才允许标记 `retryable=True`。适配器仍须确认故障是暂时的、能够安全重做，并提供不超过 500 字的脱敏短句。校验长度不能替代脱敏。`ExecutionConflict`、失租、登记前异常及已确认成功后的错误单独处理。
 
-`run_once` 先捕获带证据的子类，再处理普通 `ExecutionInterrupted`。临时保存失败事实，在 `finally` 中停止心跳。新日志分支拿到票据后直接返回 `record_failure` 的结果。原有 `finish` 负责成功、暂停和普通受阻。将装配层已经创建的 Journal 注入 Worker，两个 SDK 继续共用一套协议，避免 Worker 解析某个厂商的响应。
+**Worker 只提交一次失败。** `run_once` 先捕获 `AttemptInterrupted`，再处理普通 `ExecutionInterrupted`。在 `finally` 中停止心跳，拿到最新票据后，带调用编号的失败只走 `record_failure_outcome`。原有 `record_failure` 是同一事务的布尔入口。直接返回事务内计算的枚举，避免提交后重新查询时读到另一个 Worker 的更新。
+
+| 事实 | 写入步骤 | 调度结果 |
+| --- | --- | --- |
+| 已确认安全失败且还有次数 | `PENDING`，设置 `next_retry_at` | `RETRY_SCHEDULED` |
+| 发送后结果未知 | `FAILED`，写 `STEP_PAUSED` | `PAUSED` |
+| 永久失败或达到上限 | `FAILED`，工单转为 `BLOCKED` | `BLOCKED` |
+| 票据失效或本次登记已被处理 | 不写入 | `LEASE_LOST` |
+
+两个内置适配器没有根据超时、HTTP 状态码或模型回答自动生成可重试凭据。可重试场景由[队列测试](../tests/workflow/test_worker_recovery.py)提供明确的 `BEFORE_INPUT` 证据，生产适配器也必须能证明业务输入没有生效。调度器不会在异常处理中直接重发。
 
 <a id="failure-transaction"></a>
 
 ### 一笔短事务内同时落四处
+
+可以从 [FailureTests](../tests/workflow/journal_lab.py) 直接进入 [record_failure](../src/agent_workflow/workflow/turn_store.py)。假设同一个 `execute-1` 的 `max_attempts=3`，工单的 `retries_left=0`。第一次调用在输入发出前遇到暂时故障，且确认可以安全重做。提交后可观察到四处变化。
+
+| 表 | 本次提交的结果 |
+| --- | --- |
+| `workflow_agent_turns` | `begin` 登记的第 1 行由 `STARTED` 改为 `FAILED`，保留调用编号，记录错误、`retryable=1` 和完成时间 |
+| `workflow_steps` | 同一个 `execute-1` 从 `RUNNING` 回到 `PENDING`，释放租约，保存错误和 `next_retry_at` |
+| `workflow_runs` | 工单保持 `EXECUTING`，版本加 1，`retries_left` 仍为 0 |
+| `workflow_outbox` | 新增一条 `STEP_RETRY_SCHEDULED`，版本与工单一致 |
+
+`record_failure` 负责安排下次可领取的时间。[到期重领](#retry-queue)只增加 `epoch`。第 2 条尝试要等持票者复核后调用 `begin` 才能创建。
 
 ```mermaid
 flowchart TD
@@ -356,7 +378,16 @@ flowchart TD
 
 ### 接管后判断能否重做
 
-打开 [recovery.py](../src/agent_workflow/workflow/recovery.py)。`RecoveryManager.decide` 只决定动作。先在事务外查证，做决定后仍要在写事务中重查关键事实。
+**为什么 `record_failure` 已经判断过，还要调用 `decide`？** 两个方法可能由不同的 Worker 执行。旧 Worker 只有拿到失败证据且仍持有效租约时才能提交失败。新 Worker 接管的步骤也可能从未调用过 Agent，或者 Agent 已经成功。
+
+| 时机 | 要解决的问题 | 对数据库的影响 |
+| --- | --- | --- |
+| A 提交 `record_failure` | 本次失败应该暂停、阻塞，还是安排何时重试？ | 写本次失败、释放租约、更新步骤和工单、追加事件 |
+| B 领取后读取 `latest`，调用 [decide](../src/agent_workflow/workflow/recovery.py) | 按最新记录和当前上限，接下来允许做什么？ | 只返回 `RecoveryAction`，不新增尝试、不重新计时 |
+
+举例，A 在 `begin` 后发送请求，Agent 已经改完文件，但 A 在收到回执前断电。此时没有执行 `record_failure`，库中只留下 `STARTED`。即使 `attempt_no=1`、`max_attempts=3`，B 也必须先暂停。若 A 在 `complete` 后、`finish` 前退出，B 读到的是 `COMPLETED`，可以在核实产物后补交已有结果。
+
+只有 `FAILED` 分支需要复核重试资格。失败入库和接管共用 `RetryPolicy.has_attempts_left` 比较次数。接管时直接使用已保存的 `retryable`，不再解析 SDK 异常。例如第 1 次失败时上限为 3，A 已安排重试。如果之后上限调整为 1，B 以当前上限为准，返回 `BLOCK`。在上限不变的普通重试中，两次判断应当一致。
 
 | 最近一条记录 | 补充条件 | 动作 | 再发业务请求 |
 | --- | --- | --- | --- |
@@ -381,17 +412,14 @@ flowchart TD
     C -->|COMPLETED| D{"会话、回执和产物可信？"}
     D -->|是| R["RESTORE · 只补交结果"]
     D -->|否| P
-    C -->|FAILED| T{"属于暂时故障？"}
+    C -->|FAILED| T{"已记录 retryable 为真？"}
     T -->|否| K["BLOCK · 需要修复或人工处理"]
-    T -->|是| S{"已证明可安全重做？"}
-    S -->|证据不足| P
-    S -->|确认不可重做| K
-    S -->|是| M{"还有尝试预算？"}
+    T -->|是| M{"attempt_no 小于当前 max_attempts？"}
     M -->|否| K
-    M -->|是| W["RETRY · 到期后重新竞争"]
+    M -->|是| W["RETRY · 调用前由 begin 在写事务中复核"]
 ```
 
-图里“故障是否暂时”和“能否安全重做”是两个独立问题。适配器与失败处理先依据事实分类，`decide` 只消费已存的结论。证据不足时记 `UNKNOWN` 并暂停。已确认失败时，仅当故障为暂时性且能安全重做才标 `retryable=True`。当前 `decide` 接口只有这一个布尔标记，`FAILED` 且该值为假时走 `BLOCK`。日志读取失败不能传入 `None`，由调用方停止调度并核查。
+从 [RecoveryManagerTests](../tests/workflow/test_recovery.py) 调试上述场景。`evidence_verified=True` 表示调用方已经独立核实会话、回执和真实产物，只对 `COMPLETED` 有效。若记录缺少 `sdk_session_id`、`turn_id` 或 `result_ref`，仍然返回 `PAUSE`。`complete` 在有可信候选时保存 `result_ref`，恢复时再次读取该步骤的真实产物并核对引用。
 
 例如 Agent 已创建草稿 PR，返回途中连接超时。超时可能是暂时的，外部 PR 却可能已存在。先用稳定操作号核对远端。查到匹配项就复用，查询本身失败则继续保持未知。代码测试未通过属于验收修复流程，消耗的是 `retries_left`。
 
@@ -407,11 +435,33 @@ flowchart TD
 
 ## 让重试重新排队
 
-1. 在 [SQLiteWorkerStore._find_candidate](../src/agent_workflow/workflow/sqlite_worker.py) 中让普通 `PENDING` 和等待已到期的 `PENDING` 都能入选。边界包含等号。`next_step` 读候选、`claim` 写锁内复查共用这段条件。只改前者会让直接传主键的领取绕过等待。
-2. 在 `claim` 把状态改为 `RUNNING` 时，同一条更新清空 `next_retry_at`。仍用原 `step_id`，只增加领取代次，保留工单现有的 `EXECUTING` 状态。
-3. `begin` 目前把序号固定为 1。改造时在写锁内复查执行权、最近尝试、配置、会话和上限。优先检查是否存在未决或成功凭据。只有新代次、上次明确安全失败、已通过到期领取且还有预算，才能分配下一序号。按连续且不删除的历史分配，若有缺口先暂停查证。
-4. 新插入成功后才能实际发送。主键保证每个 `epoch` 至多一条，步骤内序号和全局调用编号也分别唯一。部分唯一索引让同一步至多保留一条 `retryable=0` 的记录。索引无法证明已到时间或仍有余额，这两项交给事务。不要用覆盖写入抹掉上次的错误。
-5. 完成下一节的成功采纳后，再替换 `Worker._process` 中仅针对 `EXECUTE` 的接管分支。保留其他步骤的保护。重试重新经过普通队列，不在异常处理里循环调用 `session.run`。
+从 [RetryClaimTests](../tests/workflow/test_retry_claim.py) 进入 [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py)。A 在 4 000 毫秒记录一次安全失败，等待 5 秒。假设 B 在到期时尝试领取同一个 `execute-1`。
+
+| 时间（毫秒） | 操作 | 步骤状态 | next_retry_at | epoch | attempt_no |
+| ---: | --- | --- | --- | ---: | ---: |
+| 4 000 | A 提交失败并释放租约 | PENDING | 9 000 | 1 | 1 |
+| 8 999 | 查询或直接按主键领取，均返回 `None` | PENDING | 9 000 | 1 | 1 |
+| 9 000 | B 调用 `next_step`，只读到候选 | PENDING | 9 000 | 1 | 1 |
+| 9 000 | B 调用 `claim`，提交新租约 | RUNNING | NULL | 2 | 1 |
+| 9 001 | B 调用 `begin`，新增 `STARTED` | RUNNING | NULL | 2 | 2 |
+| 9 002 | B 用同一代票据重复登记，抛出 `ExecutionConflict` | RUNNING | NULL | 2 | 2 |
+
+1. `next_step` 和 `claim` 共用 `_find_candidate`。普通 `PENDING` 没有等待时间，技术重试必须满足 `next_retry_at <= 当前整秒`。先过滤再排序，避免等待中的队首挡住其他工单。
+2. `claim` 取得写锁后在同一连接复查。若 B、C 都看到候选，先提交者将步骤改为 `RUNNING`，同时清空 `next_retry_at`。另一方会看到尚未过期的新租约，返回 `None`。这次领取记录 `STEP_CLAIMED`，工单保持 `EXECUTING`，版本加一。写事件失败时租约、等待时间和版本一起回滚。
+
+<a id="retry-begin"></a>
+
+### begin 如何分配尝试序号
+
+在 [BeginRetryTests](../tests/workflow/test_execution_journal.py) 的 `test_skipped_epoch_does_not_consume_an_attempt` 打断点。沿用上面的时序，假如 B 在第 9 秒领取后立刻退出，C 在第 17 秒接管，C 的 `epoch=3`。日志里只有 A 的第 1 次失败，因此 C 登记 `attempt_no=2`。同一步保留两行，调用编号各不相同。
+
+1. [begin](../src/agent_workflow/workflow/turn_store.py) 先取得 `BEGIN IMMEDIATE` 写锁，再读取时钟。`_check` 同时核对版本、配置、会话、持有人、代次和租约，返回当前步骤的 `max_attempts`。
+2. `_next_attempt_no` 在同一个事务中读取最新登记。没有记录时返回 1。有记录时要求当前 `epoch` 严格大于上次，并核对配置与已绑定的会话。首次成功前工单尚未绑定，确认安全失败后可以取得新的 SDK 句柄。
+3. 复用 `RecoveryManager.decide`，只有 `RETRY` 才允许再次登记。序号是唯一正整数，因此行数应等于最大序号。若只查到 1、3 两行，历史存在缺口，先停止登记核查。
+4. 通过检查后写入 `latest.attempt_no + 1`。主键 `(run_id, step_id, epoch)` 防止同代重复，唯一键 `(run_id, step_id, attempt_no)` 防止序号重复。两个连接同时登记时，后取得锁的一方会看到前者已提交的记录。若写入失败并回滚，该序号仍可使用。
+5. 提交成功后才把本次 `invocation_id` 返回给适配器。`ExecutionConflict` 表示本次请求不能发送。调用 SDK 期间不持有工作流数据库写锁。
+
+[采纳已核实的旧结果](#adoption)已接入 `_process → _recover_or_execute`。重试仍须经过普通队列，避免在异常处理里循环调用 `session.run`。
 
 <a id="adoption"></a>
 
@@ -440,7 +490,18 @@ sequenceDiagram
     A-->>J: 迟到的旧票据提交被拒绝
 ```
 
-- 先扩展 `complete`，由适配器在能取得可信凭据时传入 `finish_reason` 和 `result_ref`。当前只有会话、轮次、字符数等信息，不能从字符数还原回答。`result_ref` 是可重新读取的受控引用，不能由模型回答指定任意路径。没有可信来源时保留空值并暂停。
+**按两个断点看懂 A 和 B 的分工。** 在 [恢复集成测试](../tests/workflow/test_harness.py) 的 `test_crash_after_complete_recovers_same_candidate_without_resending_prompt` 打断点，从 `run_once` 跟到 [adopt](../src/agent_workflow/workflow/turn_store.py)，再跟到 [finish](../src/agent_workflow/workflow/sqlite_worker.py)。
+
+| 时点 | 步骤 epoch | 日志 epoch | attempt_no | adopted_epoch | 调用 SDK 的累计次数 |
+| --- | ---: | ---: | ---: | --- | ---: |
+| A 完成 `complete` 后退出 | 1 | 1 | 1 | NULL | 1 |
+| B 到期接管，尚未核对 | 2 | 1 | 1 | NULL | 1 |
+| B 核验后 `adopt` 成功 | 2 | 1 | 1 | 2 | 1 |
+| B 用原 turn_id 补交 `finish` | 2 | 1 | 1 | 2 | 1 |
+
+- 两个适配器共用 [confirm_result](../src/agent_workflow/workflow/executor.py)。业务输入成功后，受控 `CandidateReader.find` 校验工作区。`complete` 将 `finish_reason=completed` 与可信候选的 `git:<完整 SHA>` 一起提交。没有可信候选时引用为空。首次正常返回无候选会受阻，若此时宕机后接管则因缺证暂停。
+- 默认命令行没有绑定真实 Git 读取器。自动恢复使用注入的读取器，要求工单、步骤、配置、已绑定 SDK 会话、轮次和提交号一致，且不能借用上一修复轮的旧提交。`adopt` 自身不访问 Git，也不会执行模型。
+
 - 心跳运行时，在写事务外核验 SDK 会话、调用、结果及同一步骤的真实 Git 提交。已有工单的旧候选不能冒充本次产物。核查只读，不重新运行模型。官方 SDK 或只读环境无法提供证据时走暂停。
 - 新持有人停止心跳后，`adopt` 核对新票据与原回执，写入 `adopted_epoch`。`finish` 只额外接收已由本代采纳的对应旧成功凭据，仍检查同一配置、绑定、轮次、候选和当前票据。若两笔事务之间再次崩溃，下一代需重新核验，不能继承上代的批准。
 - 若没有 `complete` 就断电，局部事务不能保证外部工具恰好执行一次。旧进程也可能仍在运行。先核实、隔离写入或由工具端按业务操作号去重，单靠 `invocation_id` 和数据库租约无法撤销已发请求。
@@ -478,14 +539,20 @@ ORDER BY s.step_id, t.attempt_no;
 # 第 1 步先跑最近一次尝试。第 2 步对照本文的 SDK 故障回放。
 ../.venv/bin/python -m unittest tests.workflow.journal_lab.LatestTests -v
 
-# 第 3、4 步先验证异常传递与暂停。第 5 步单测恢复决策。
-../.venv/bin/python -m unittest tests.workflow.journal_lab.FailureTests.test_adapter_error_carries_evidence_but_displays_safe_message_only tests.workflow.journal_lab.FailureTests.test_unknown_is_paused_and_never_scheduled -v
-../.venv/bin/python -m unittest tests.workflow.journal_lab.PolicyTests.test_decide_uses_evidence_before_budget -v
+# 第 3～6 步可直接验证异常、失败事务、接管决策和退避时间。
+../.venv/bin/python -m unittest tests.workflow.journal_lab.FailureTests \
+  tests.workflow.journal_lab.PolicyTests tests.workflow.test_recovery -v
 
-# 第 6 步补完延迟分支，第 7 步验证队列与成功采纳。
-../.venv/bin/python -m unittest tests.workflow.journal_lab.PolicyTests tests.workflow.journal_lab.FailureTests -v
+# 第 7 步先验证到期重领。该组只验证领取，不调用第二次 begin。
+../.venv/bin/python -m unittest tests.workflow.test_retry_claim -v
+
+# 重试登记与并发保护。第二条命令复测到期后再次登记、三次失败后停止。
+../.venv/bin/python -m unittest tests.workflow.test_execution_journal.BeginRetryTests -v
 ../.venv/bin/python -m unittest tests.workflow.journal_lab.RetryQueueTests -v
-../.venv/bin/python -m unittest tests.workflow.journal_lab.AdoptionTests -v
+
+# 旧成功采纳、失租、到期重试与适配器联调。
+../.venv/bin/python -m unittest tests.workflow.journal_lab.AdoptionTests \
+  tests.workflow.test_worker_recovery tests.workflow.test_harness -v
 ```
 
-[journal_lab.py](../tests/workflow/journal_lab.py) 共 15 个验收用例，分 5 组。七个学习步骤中的事件解析与最终 Worker 接线还需单独验证。失败事务组会故意让 outbox 写入报错，要求整批回滚。重试组先验证提前 1 毫秒不可领，再走完 3 次失败。采纳组检查未采纳时 `finish` 拒绝旧成功，采纳后只创建一次验收。组内用时间参数模拟等待，不调用付费模型。最后再跑 `./infra/test.sh` 以及心跳和续租用例，确认原有路径保持正常。
+[journal_lab.py](../tests/workflow/journal_lab.py) 共 15 个验收用例，分 5 组。事件解析与 Worker 接线由上面的另外两组测试覆盖。失败事务组会故意让 outbox 写入报错，要求整批回滚。重试组先验证提前 1 毫秒不可领，再走完 3 次失败。采纳组检查未采纳时 `finish` 拒绝旧成功，采纳后只创建一次验收。组内用时间参数模拟等待，不调用付费模型。最后再跑 `./infra/test.sh` 以及心跳和续租用例，确认原有路径保持正常。

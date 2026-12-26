@@ -3,15 +3,15 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from agent_harness import AgentHarness
 
-from .entities import Candidate, WorkflowRun, WorkflowStep
+from .entities import AttemptErrorCode, Candidate, WorkflowRun, WorkflowStep
 from .errors import ConfigurationError, ExecutionInterrupted
 from .health import check_model_service
-from .runner import AgentResult, HealthCheckResult
+from .runner import AgentResult, AttemptInterrupted, HealthCheckResult
 from .turn_store import ExecutionJournal
 
 
@@ -25,6 +25,68 @@ class CandidateReader(Protocol):
         自然语言提取 SHA，也不把用户输入的仓库别名直接解释成本机文件路径。
         """
         ...
+
+
+@runtime_checkable
+class JournaledExecutor(Protocol):
+    """可恢复执行器的附加约定。所有业务输入必须先 begin，Worker 和适配器共享同一份日志。"""
+
+    @property
+    def journal(self) -> ExecutionJournal:
+        """登记业务输入时使用的日志，接管与写入失败原因也应使用它。"""
+        ...
+
+    @property
+    def candidates(self) -> CandidateReader | None:
+        """用于独立核验本步产物。未配置时不允许自动采纳旧成功。"""
+        ...
+
+
+def verified_candidate(reader: CandidateReader | None, run: WorkflowRun, step: WorkflowStep) -> Candidate | None:
+    """成功和接管共用同一条只读取证路径。找不到可靠证据时，禁止复用旧提交。"""
+    if reader is None:
+        return None
+    candidate = reader.find(run, step)
+    if candidate is None or candidate.candidate_sha == run.candidate_sha:
+        return None
+    try:
+        candidate.validate(run.run_id, step.step_id)
+    except ValueError:
+        # 仅拒绝格式或归属不符的证据。读取器本身的故障应向上传播。
+        return None
+    return candidate
+
+
+def confirm_result(executor: JournaledExecutor, run: WorkflowRun, step: WorkflowStep, invocation: str, *,
+                   session_id: str, answer: str, clock: Callable[[], int],
+                   turn_id: str | None = None, external_turn: int | None = None) -> AgentResult:
+    """两种 SDK 共用同一条成功路径。先在事务外核对 Git，再一次提交轮次、会话与引用。"""
+    candidate = None
+    try:
+        candidate = verified_candidate(executor.candidates, run, step)
+    finally:
+        # SDK 成功与 Git 取证是两件事。即使读取器抛异常，仍记录已完成的轮次，
+        # 保留空引用且让原异常继续传播。后来接管的 Worker 不能把它当作从未执行。
+        confirmed = executor.journal.complete(
+            run, step, invocation, session_id=session_id, answer=answer, clock=clock,
+            turn_id=turn_id, external_turn=external_turn, finish_reason="completed",
+            result_ref=candidate.result_ref if candidate is not None else None,
+        )
+    return AgentResult(turn_id=confirmed, answer=answer, candidate=candidate)
+
+
+def interrupted_input(invocation: str, provider: str, exc: Exception) -> AttemptInterrupted:
+    """发送后失联不能证明工具没有执行。只传递异常类型，禁止把 SDK 原始响应写进看板。"""
+    reason = exc.__cause__ or exc
+    if isinstance(reason, TimeoutError):
+        code = AttemptErrorCode.TIMEOUT
+    elif isinstance(reason, OSError):
+        code = AttemptErrorCode.DISCONNECTED
+    else:
+        code = AttemptErrorCode.INTERRUPTED
+    return AttemptInterrupted.unknown(
+        invocation, f"{provider} 调用中断，原因类型={type(reason).__name__}，请核对执行记录", code=code,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -73,32 +135,32 @@ class EngineAgentExecutor:
                 session = self.harness.start_session(workspace=self.workspace)
             else:
                 session = self.harness.resume_session(run.external_session_id, workspace=self.workspace)
-
-            # 在发送提示词前留下意图。SDK 运行期间没有工作流数据库写锁。
-            invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
-            # 日志练习 3。进入 run 后即使抛 TimeoutError，也可能已经写文件。
-            # 用 invocation 关联脱敏的 UNKNOWN，不能把所有异常都标成可重试。
-            result = session.run(prompt)
         except (HarnessError, TimeoutError, OSError) as exc:
-            # SDK 可能已包装底层异常。只记录类型，原始异常链保留给本机调试器。
+            # 尚未登记调用，没有 invocation_id，只能报告步骤级中断。
             reason = type(exc.__cause__ or exc).__name__
             raise ExecutionInterrupted(f"自研 Agent 调用中断，原因类型={reason}，请核对执行记录") from exc
 
+        invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+        self.journal.check_before_input(run, step, self.now_ms)
+        try:
+            result = session.run(prompt)
+        except (HarnessError, TimeoutError, OSError) as exc:
+            raise interrupted_input(invocation, "自研 Agent", exc) from exc
+
         if result.session_id != session.id:
-            raise ExecutionInterrupted("自研 SDK 返回的会话编号与当前句柄不符")
+            raise AttemptInterrupted.unknown(invocation, "自研 SDK 返回的会话编号与当前句柄不符")
         if result.finish_reason is not FinishReason.COMPLETED:
             reason = result.finish_reason.value if isinstance(result.finish_reason, FinishReason) else "unknown"
-            raise ExecutionInterrupted(f"自研 Agent 未完成，结束原因={reason}")
+            code = AttemptErrorCode.TIMEOUT if reason == "timeout" else AttemptErrorCode.INTERRUPTED
+            raise AttemptInterrupted.unknown(invocation, f"自研 Agent 未完成，结束原因={reason}",
+                                             code=code, finish_reason=reason)
         if not result.turn_id or not result.turn_id.strip():
-            raise ExecutionInterrupted("自研 SDK 缺少有效的轮次编号")
+            raise AttemptInterrupted.unknown(invocation, "自研 SDK 缺少有效的轮次编号")
         if not result.final_response or not result.final_response.strip():
-            raise ExecutionInterrupted("自研 Agent 最终回答为空")
+            raise AttemptInterrupted.unknown(invocation, "自研 Agent 最终回答为空")
 
         # SDK 已确认会话保存成功。工作流只写自己的映射和执行凭据，不读取 SDK 消息表。
-        turn_id = self.journal.complete(
-            run, step, invocation, session_id=result.session_id, turn_id=result.turn_id,
+        return confirm_result(
+            self, run, step, invocation, session_id=result.session_id, turn_id=result.turn_id,
             answer=result.final_response, clock=self.now_ms,
         )
-        # 完成确认以后读取 Git 失败，恢复时只重新核验候选，保留原 COMPLETED。
-        candidate = self.candidates.find(run, step) if self.candidates is not None else None
-        return AgentResult(turn_id=turn_id, answer=result.final_response, candidate=candidate)

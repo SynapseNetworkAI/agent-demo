@@ -7,10 +7,10 @@
 | 当前进度 | 可以从哪里验证 |
 | --- | --- |
 | 已实现 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) 支持查询、原子领取、过期接管与提交执行结果。当前仅领取 `EXECUTE` |
-| 已实现的保守处理 | [Worker._process](../src/agent_workflow/workflow/worker.py) 遇到 `epoch > 1` 直接返回暂停。持有效票据的 `finish` 会把步骤记为 `FAILED`，写入 `STEP_PAUSED`，任务阶段保持不变 |
+| 已接入 | [Worker._recover_or_execute](../src/agent_workflow/workflow/worker.py) 根据最近一次登记选择首次执行、重试、采纳、暂停或阻塞，领取次数不会直接决定重发 |
 | 已实现 | [SQLiteWorkerStore.renew](../src/agent_workflow/workflow/sqlite_worker.py) 能给有效的最新票据续租，12 个 [RenewTests](../tests/workflow/renew_lab.py) 可复测 |
 | 已实现 | [LeaseHeartbeat](../src/agent_workflow/workflow/worker.py) 在领取后启动，`run_once` 在提交前停止心跳，失租时放弃提交。测试见 [heartbeat_lab.py](../tests/workflow/heartbeat_lab.py) |
-| 下一步手写 | [执行日志与有限重试](execution-journal.md) 已提供多次尝试的表结构、首次登记和成功确认。失败分流、重领和恢复仍是练习。常驻轮询和跨 Harness 交接尚未接入 |
+| 已接入 | [执行日志与有限重试](execution-journal.md) 用同一张最终票据记录失败或采纳旧成功。[恢复测试](../tests/workflow/test_worker_recovery.py)覆盖退避、接管和失租 |
 
 ## 1. 从 AG-3 看租约为什么会过期
 
@@ -96,7 +96,7 @@ flowchart TD
 
 `renew` 每次只尝试续租一次。调用结束后，数据库不会自行延长租约。`LeaseHeartbeat` 要解决的问题是，主线程卡在 `session.run(prompt)` 的几十秒内，谁能按时发起下一次续租？
 
-**一个成功领取的步骤配一个心跳对象。** 主线程负责启动、处理任务、回收线程、提交结果。心跳线程只负责等待、续租和保存最新票据。`PollingWorker` 在常驻模式下负责寻找下一条工作，与本次续租互相独立。下图包含后续的接管核对设计，现阶段接管后先暂停。
+**一个成功领取的步骤配一个心跳对象。** 主线程负责启动、处理任务、回收线程、提交结果。心跳线程只负责等待、续租和保存最新票据。`PollingWorker` 在常驻模式下负责寻找下一条工作，与本次续租互相独立。接管与首次领取共用同一个心跳周期。
 
 ### 3.1 跟着两条线程读一次执行
 
@@ -115,7 +115,10 @@ sequenceDiagram
             W->>D: 复核所有权并登记 STARTED
             W->>S: session.run
             S-->>W: 返回结果或异常
-            W->>D: 保存本次尝试的事实
+            W->>W: 成功时核实候选，失败时暂存异常
+            opt SDK 成功
+                W->>D: complete 保存回执与可用引用
+            end
         end
     and 独立心跳线程
         loop 等待间隔后且未收到停止信号
@@ -126,7 +129,14 @@ sequenceDiagram
     W->>H: finally 中 stop 并等待线程退出
     H-->>W: 最新票据、失租标志或保留的异常
     alt 仍有有效票据且有可提交的决定
-        W->>D: finish 在事务内重新检查到期点与归属
+        alt 已登记的失败
+            W->>D: record_failure_outcome 独立提交
+        else 旧成功或普通结果
+            opt 已核实旧候选
+                W->>D: adopt 授权当前代次使用旧回执
+            end
+            W->>D: 普通结果或采纳成功时由 finish 再核对票据
+        end
         D-->>W: 提交成功或票据已失效
     else 失租
         W->>W: 返回 LEASE_LOST
@@ -223,7 +233,9 @@ sequenceDiagram
 | --- | --- |
 | 无候选、领取失败或快照失效 | 不创建心跳，不调用执行器和 `finish` |
 | 正常得到 `StepResult` | `finish` 接受后返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`，票据被拒绝返回 `LEASE_LOST` |
-| 捕获到 `ExecutionInterrupted` | 保存脱敏原因，提交暂停成功后才报告 `PAUSED` |
+| 已核实旧成功 | `adopt` 成功后才可 `finish`，任何一次被拒都停止提交 |
+| 捕获到 `AttemptInterrupted` | 由失败事务记录本次尝试，返回 `RETRY_SCHEDULED`、`PAUSED`、`BLOCKED` 或 `LEASE_LOST`，跳过 `finish` |
+| 捕获到其他 `ExecutionInterrupted` | 保存脱敏原因，提交暂停成功后才报告 `PAUSED` |
 | 已确认失租 | 即使 Agent 返回成功也跳过 `finish`，本轮返回 `LEASE_LOST` |
 | 续租或时钟故障 | 主线程抛 `LeaseRenewalError`，通过 `__cause__` 定位原始异常 |
 | 未预料的业务异常 | 先清理线程再原样抛出。清理也报错时，通过 `add_note` 将清理信息附在原异常上 |
@@ -287,7 +299,7 @@ sequenceDiagram
 
 ## 5. 中断后如何决定是否重试
 
-**恢复决策属于新持有人。** 过期只是重新竞争的条件。A 失租退出后，B 必须经过普通的 `next_step → claim → get`。如果 B 核对现场时也失租，同样停止。下面是目标流程，当前代码仍在接管时直接暂停。
+**恢复决策属于新持有人。** 过期只是重新竞争的条件。A 失租退出后，B 必须经过普通的 `next_step → claim → get`。如果 B 核对现场时也失租，同样停止。[恢复决策](execution-journal.md#decisions)只读证据，写操作由持有最终票据的 Worker 发起。
 
 ```mermaid
 flowchart TD
@@ -296,9 +308,9 @@ flowchart TD
     C -->|是| H["启动心跳"]
     H --> R{"首次领取，还是接管或重试？"}
     R -->|首次| B{"仍有尝试预算？"}
-    R -->|接管或重试| K["RecoveryManager 核对历史凭据和工作区"]
+    R -->|接管或重试| K["Worker 读取记录并核实产物，再由 RecoveryManager 决策"]
     K -->|已完成且证据匹配| RESTORE["恢复结果，不调用模型"]
-    K -->|证明可安全重做且已到重试时间| B
+    K -->|没有登记或安全重试已到期| B
     K -->|不可重试或已耗尽预算| BLOCK
     K -->|未知或旧调用仍在运行| HOLD["暂停待核实"]
     B -->|耗尽| BLOCK["记录受阻原因"]
@@ -315,7 +327,11 @@ flowchart TD
     HOLD --> STOP
     BLOCK --> STOP
     STOP -->|失租| LOST
-    STOP -->|有效| SAVE{"短事务内复核并提交"}
+    STOP -->|有效| MODE{"提交方式"}
+    MODE -->|旧成功| ADOPT{"adopt 复核通过？"}
+    ADOPT -->|否| LOST
+    ADOPT -->|是| SAVE
+    MODE -->|其他结果| SAVE{"finish 或失败事务复核并提交"}
     SAVE -->|失效| LOST
     SAVE -->|成功| EXIT
     LOST --> CLEAN["清理心跳并退出，不能改业务状态"]
@@ -339,13 +355,13 @@ flowchart TD
 | `attempt_no / max_attempts` | 每条尝试保存序号，`workflow_steps` 保存上限，默认 3 含首次。累计次数由同一步骤的日志行数得出。续租、核实、直接恢复都不增加尝试次数 |
 | `retries_left` | 已有的工单修复余额。只在验收明确失败并创建下一次修复步骤时扣减。`execute-2` 有自己的技术重试预算 |
 
-第一次、第二次明确可重试的失败可分别等待 5 秒、30 秒。这些数字只是设计示例。由**仍持有有效票据**的一方在同一事务记录失败、清空租约、写入 `next_retry_at`，并把原步骤放回 `PENDING`。工单保持 `EXECUTING`。`next_step` 和 `claim` 都复查等待时间，调度器按原队列竞争。最后一次失败进入 `BLOCKED`，不要生成永远无法领取的待执行步骤。每次等待都释放连接和写锁。
+第一次、第二次明确可重试的失败可分别等待 5 秒、30 秒。这是 `RetryPolicy` 的默认退避时间。由**仍持有有效票据**的一方在同一事务记录失败、清空租约、写入 `next_retry_at`，并把原步骤放回 `PENDING`。工单保持 `EXECUTING`。`next_step` 和 `claim` 都复查等待时间，调度器按原队列竞争。最后一次失败进入 `BLOCKED`，不要生成永远无法领取的待执行步骤。每次等待都释放连接和写锁。
 
 ### 已有表结构与待实现的边界
 
-- [执行日志](../sql/schema.sql) 按 `(run_id, step_id, epoch)` 唯一。每代最多一条尝试，`invocation_id` 全程保留。当前 [begin](../src/agent_workflow/workflow/turn_store.py) 固定登记序号 1，仍拒绝重发。按[五组练习](execution-journal.md)接通失败记录、冷却时间和旧结果采纳后才开放重试。
+- [执行日志](../sql/schema.sql) 按 `(run_id, step_id, epoch)` 唯一。每代最多一条尝试，`invocation_id` 全程保留。[begin](execution-journal.md#retry-begin) 在写锁内重读上次登记。首次使用序号 1，允许重试时取上次 `attempt_no + 1`。只领取未登记的代次不占用尝试次数。
 - 迟到的结果只能追加到**原尝试**的留痕中，核对原代次、调用 ID 和会话，不能覆盖其他尝试或更改任务、绑定、候选、租约与重试余额。数据库不可用时至少保留脱敏进程日志，不能依赖已经失效的 `finish` 来记录错误。
-- 当前 `finish` 要求凭据代次与当前票据一致。恢复旧结果需要专门的核验事务，保留原尝试引用并登记由哪个新代次采纳。不能删掉代次校验，也不能改写旧记录的 `epoch` 来冒充本轮执行。
+- `finish` 只接受本代成功，或已由本代 [adopt](execution-journal.md#adoption) 采纳的旧成功。不能删掉代次校验，也不能改写旧记录的 `epoch` 来冒充本轮执行。
 - 看板要分开展示业务阶段、步骤状态和最后一次尝试。可以显示“租约过期，待核实”“等待重试”“已暂停”和失败原因，避免只显示 `EXECUTING`。过期不能证明 Agent 已经停下。
 - 切换 Harness 放在后续阶段。先确认旧调用终止、工作区及权限边界，再在事务中检查任务版本和执行权，记录交接并让旧票据失效。保留 Workflow 的 `session_id`，按执行配置保存各 SDK 的 `external_session_id`。目标配置的 Worker 重新领取后，恢复自己的会话或新建会话，传入目标、验收条件、已核实的提交和剩余工作。换配置不能绕过未确认的外部写入。
 

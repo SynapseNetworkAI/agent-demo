@@ -171,24 +171,31 @@ flowchart TD
     F2 -->|提交成功| G
     F2 -->|写入失败| H
     F -->|写入失败| H["整批回滚，不执行任务"]
-    G -->|票据有效| I{"本步 epoch 大于 1 吗"}
-    I -->|否| J["事务外调用执行器"]
-    I -->|是| K["当前请求暂停，禁止重发"]
-    J --> S["finish 重新校验票据并尝试提交"]
-    K --> S
+    G -->|票据有效| I{"启动心跳，核查历史与产物"}
+    I -->|首次或安全重试| J["事务外调用执行器"]
+    I -->|不确定或次数耗尽| K["准备暂停或受阻"]
+    I -->|已核实的旧成功| Adopt{"停止心跳，adopt 通过吗"}
+    Adopt -->|通过| S
+    Adopt -->|拒绝| Lost
+    J -->|普通结果| Stop["停止心跳"]
+    K --> Stop
+    Stop --> S["finish 重新校验票据并尝试提交"]
+    J -->|已登记的失败| Fail["停止心跳，提交失败事务"]
+    Fail -->|拒绝| Lost
+    Fail -->|已提交| Done["RETRY_SCHEDULED、BLOCKED 或 PAUSED"]
     G -->|票据失效| Lost["LEASE_LOST"]
     G -->|身份矛盾或步骤丢失| DataError["抛出 WorkflowDataError"]
     S -->|提交被拒绝| Lost
     S -->|已提交| Outcome["COMPLETED、BLOCKED 或 PAUSED"]
 ```
 
-阅读[WorkerOutcome 的六种结果](../workflow-worker.md#outcomes)。这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`。
+阅读[WorkerOutcome 的七种结果](../workflow-worker.md#outcomes)。这里的 `EXECUTING` 是任务阶段，`RUNNING` 是步骤状态。两个 Worker 都可以查到同一候选，只有成功提交领取事务的一方获得执行权。上图展示当前首次执行和过期接管两条路径。现在 [renew](../workflow-recovery.md#renew) 已通过单测，可对照[心跳时序图](../workflow-recovery.md#heartbeat)和[分组测试](../workflow-recovery.md#heartbeat-tests)调试已接入的 `LeaseHeartbeat`。
 
 ### 接着手写执行日志
 
 1. 从 [ExecutionJournal.latest](../execution-journal.md#latest) 开始。用 `LatestTests` 观察接管后如何读到上一代的凭据。
-2. 对照 [503、429 和 401 三组回放](../execution-journal.md#harness-replay)，提取终态，统一失败对象，再写失败事务。先完成暂停与阻塞。
-3. 依据[恢复决策图](../execution-journal.md#decisions)判断能否重做，补齐退避和重排，最后把新分支接入 Worker。具体命令按[七步学习计划](../execution-journal.md#journal-path)执行。
+2. 对照 [503、429 和 401 三组回放](../execution-journal.md#harness-replay)，提取终态并构造失败对象。用 `FailureTests` 验证[失败事务](../execution-journal.md#failure-transaction)的暂停、阻塞和延迟重排。
+3. 依据[恢复决策图](../execution-journal.md#decisions)判断能否重做，验证[到期领取](../execution-journal.md#retry-queue)与[再次登记](../execution-journal.md#retry-begin)，再从 Worker 跟到[旧成功采纳](../execution-journal.md#adoption)。具体命令按[七步学习计划](../execution-journal.md#journal-path)执行。
 
 **面试自测**　同一个 `session.run` 内出现两次 HTTP 请求时，`attempt_no` 是否增加？若旧 Worker 已经创建草稿 PR 但没收到响应，新 Worker 应当先核实什么？
 

@@ -75,8 +75,9 @@ class WorkerStore(Protocol):
               now: int, ttl: int) -> Lease | None:
         """条件领取待执行或已过期的步骤，递增 epoch 并登记持有人和到期毫秒数。
 
-        只有 PENDING 任务首次领取才应用 CLAIMED。接管或领取修复步骤时，
-        不能再次触发这条边。竞争失败返回 None，成功后先提交事务再执行工作。
+        设置了 next_retry_at 的步骤只有到期后才能领取，成功时原子清空等待时间。
+        仅工单首次领取应用 CLAIMED。技术重试、过期接管和领取修复步骤均不重复触发。
+        竞争失败返回 None，成功后先提交事务再执行工作。
         """
         ...
 

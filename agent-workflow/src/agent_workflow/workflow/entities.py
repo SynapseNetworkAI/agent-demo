@@ -6,6 +6,7 @@ SQLite 用东八区文本存到秒，读回后普通时间为整秒，租约通�
 这个模块只依赖 Python 标准库和现有状态机，不依赖 FastAPI 或 SQLite。
 """
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -147,6 +148,20 @@ class AttemptFailure:
     finish_reason: str | None = None  # SDK 提供的结束原因，未收到时为空。
     result_ref: str | None = None  # 可供恢复核查的受控引用。
 
+    def validate(self) -> None:
+        """异常展示和日志写入共用同一组约束。适配器负责提供脱敏文案和可靠证据。"""
+        if self.status is not AttemptStatus.FAILED and self.status is not AttemptStatus.UNKNOWN:
+            raise ValueError("只能登记已确认失败或结果未知的尝试")
+        if not isinstance(self.error_code, AttemptErrorCode) or not isinstance(self.retryable, bool):
+            raise ValueError("失败需要明确的错误分类和布尔型重试标记")
+        message = self.error_message
+        if not isinstance(message, str) or not message.strip() or len(message) > 500:
+            raise ValueError("失败原因须为 1 到 500 字的脱敏说明")
+        # 即便还有预算，失联、超时或权限不足本身也不能授权重放。
+        safe_codes = (AttemptErrorCode.BEFORE_INPUT, AttemptErrorCode.SDK_REJECTED)
+        if self.retryable and (self.status is not AttemptStatus.FAILED or self.error_code not in safe_codes):
+            raise ValueError("只有业务输入未发出或 SDK 明确拒绝且可安全重做时才能重试")
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgentAttempt:
@@ -185,6 +200,20 @@ class Candidate:
     source_branch: str  # 候选所在的源分支，如 agent/17，提交 PR 时由此分支发起。
     diff_ref: str  # 由服务端解析的差异引用，详情接口只返回允许查看的内容。
     created_at: int  # 该候选登记到工作流的时间。
+
+    @property
+    def result_ref(self) -> str:
+        """用不可变的完整提交号标识产物。分支可以移动，模型回答和展示用短 SHA 都不能作证。"""
+        return f"git:{self.candidate_sha}"
+
+    def validate(self, run_id: int, step_id: str) -> None:
+        """首次确认、接管复查和最终入库使用相同的归属与格式约束。真实性由工作区读取器核实。"""
+        if self.run_id != run_id or self.step_id != step_id:
+            raise ValueError("候选不属于当前任务和执行步骤")
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", self.candidate_sha):
+            raise ValueError("候选需要完整的 Git 提交号")
+        if not self.source_branch.strip() or not self.diff_ref.strip():
+            raise ValueError("候选必须包含源分支和差异引用")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

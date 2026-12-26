@@ -30,7 +30,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 [健康检查](docs/workflow-harness.md#health)默认开启。有候选时才在领取前检查，失败保留原队列，打印脱敏原因并以退出码 `1` 结束。`health_check_interval = 60` 表示同一个 Runner 对成功和失败结果均复用 60 秒。重启进程会重新检查。列表可访问不保证推理一定成功。
 
-[Worker 调度结果与异常](docs/workflow-worker.md#outcomes)解释了 `run_once()` 的六种返回值。空队列为 `IDLE`，竞争失败为 `CLAIM_CONFLICT`，失去租约为 `LEASE_LOST`。只有提交成功后才会返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`。这些调度结果均正常退出，具体情况看 `本轮调度结果` 日志。已知系统故障单独报错。
+[Worker 调度结果与异常](docs/workflow-worker.md#outcomes)解释了 `run_once()` 的七种返回值。空队列为 `IDLE`，竞争失败为 `CLAIM_CONFLICT`，失去租约为 `LEASE_LOST`。只有提交成功后才会返回 `COMPLETED`、`BLOCKED`、`PAUSED` 或 `RETRY_SCHEDULED`。这些调度结果均正常退出，具体情况看 `本轮调度结果` 日志。已知系统故障单独报错。
 
 ## 时间格式与旧库迁移
 
@@ -77,7 +77,7 @@ ORDER BY ordinal_position;
 - 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
 - 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。权限预设约束工具操作，单独的目录本身不提供操作系统级隔离。
 - 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
-- `workflow_agent_turns` 按尝试保存调用编号和回执，预留失败分类、脱敏文案和采纳代次。首次调用可用，失败记录、自动重试与接管恢复见[手写练习](docs/execution-journal.md)。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
+- `workflow_agent_turns` 按尝试保存调用编号和回执，记录失败分类、脱敏文案和采纳代次。只有确定可安全重做且有剩余次数时才会延迟重排。[接管恢复](docs/execution-journal.md#adoption)只补交能够独立核实的候选。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
 - 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流根据本库的 SDK 执行凭据核验本轮结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
 
 ## 离线测试
@@ -91,7 +91,7 @@ ORDER BY ordinal_position;
 
 `--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器、续租、心跳和独立验收练习。尚未完成的练习会返回非零退出码。`finish` 已支持登记候选并创建待验收步骤。
 
-**下一步**　[单次续租](tests/workflow/renew_lab.py)已通过测试，[心跳](docs/workflow-recovery.md#heartbeat)已接入 `run_once`，可运行[心跳测试](tests/workflow/heartbeat_lab.py)。接管后仍会请求暂停，后续按[学习计划](docs/next-steps.md)练习执行记录与恢复。
+**下一步**　[单次续租](tests/workflow/renew_lab.py)已通过测试，[心跳](docs/workflow-recovery.md#heartbeat)已接入 `run_once`，可运行[心跳测试](tests/workflow/heartbeat_lab.py)。运行[接管测试](tests/workflow/test_worker_recovery.py)，再按[学习计划](docs/next-steps.md)接入真实的候选读取器。
 
 ## 独立安装
 

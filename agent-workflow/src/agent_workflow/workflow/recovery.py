@@ -1,9 +1,9 @@
-"""EXECUTE 的恢复练习。只描述决策，不持有数据库连接，也不调用外部 SDK。"""
+"""EXECUTE 步骤的退避与恢复决策。只读取传入的事实，不访问数据库或外部 SDK。"""
 
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .entities import AgentAttempt
+from .entities import AgentAttempt, AttemptStatus
 
 
 class RecoveryAction(StrEnum):
@@ -22,6 +22,17 @@ class RetryPolicy:
 
     delays_ms: tuple[int, ...] = (5_000, 30_000)
 
+    @staticmethod
+    def has_attempts_left(attempt_no: int, *, max_attempts: int) -> bool:
+        """失败入队和接管复核共用同一条次数规则。只比较次数，不判断请求是否安全。"""
+        # attempt_no 从 1 开始，首次调用也占一次。单纯接管只增加 epoch，
+        # 验收失败后的修复才涉及 retries_left，这两个字段都不能代替 attempt_no。
+        if type(attempt_no) is not int or attempt_no <= 0:
+            raise ValueError("尝试序号必须是正整数")
+        if type(max_attempts) is not int or max_attempts <= 0:
+            raise ValueError("尝试次数上限必须是正整数")
+        return attempt_no < max_attempts
+
     def next_retry_at(self, attempt_no: int, *, now: int, max_attempts: int) -> int | None:
         """练习 2a。计算最早可再次领取的绝对毫秒时间，不休眠、不读系统时钟。
 
@@ -29,7 +40,16 @@ class RetryPolicy:
         延迟并把 now + 延迟向上对齐到整秒，恰好整秒时保持不变。序号、上限、
         延迟须为正整数，空延迟表或无效参数抛 ValueError。仅对安全失败调用。
         """
-        raise NotImplementedError("练习 2a：退避时间与总尝试次数")
+        # 不接受 0、负数、浮点数或布尔值，避免配置错误导致立即反复领取。
+        if not self.delays_ms or any(type(delay) is not int or delay <= 0 for delay in self.delays_ms):
+            raise ValueError("至少配置一档延迟，且每档延迟必须是正整数")
+        if not self.has_attempts_left(attempt_no, max_attempts=max_attempts):
+            return None
+
+        # 第 1 次失败取下标 0。次数上限大于延迟档数时，继续使用最后一档。
+        delay = self.delays_ms[min(attempt_no, len(self.delays_ms)) - 1]
+        # next_retry_at 只保存整秒。9001 毫秒应存为 10000，恰好 9000 则保持原值。
+        return ((now + delay + 999) // 1000) * 1000
 
 
 class RecoveryManager:
@@ -37,12 +57,47 @@ class RecoveryManager:
 
     def decide(self, latest: AgentAttempt | None, *, max_attempts: int,
                evidence_verified: bool = False) -> RecoveryAction:
-        """练习 2b。先判断证据，再判断是否还能发起新尝试。
+        """根据最近一次登记选择接管动作。只返回建议，不会修改任务或消耗尝试次数。
 
-        调用方必须已核对任务、配置及日志覆盖范围。仅在确认所有业务输入前均会
-        登记时，None 才代表首次执行。STARTED 和 UNKNOWN 都需要暂停核实。
-        COMPLETED 即使次数已满也能恢复，但要求已核实本步骤的受控结果引用、
-        会话和真实产物。FAILED 仅在 retryable 且次数未满时允许重试。
-        本方法不查库，不能代替 claim 的到期检查或 begin 的事务内复核。
+        latest 是同一工单、步骤和执行配置下的最新尝试，由调用方查询并核对。
+        max_attempts 取自当前步骤，包含首次调用。只有发起新尝试才消耗次数。
+        evidence_verified 表示调用方已经独立核实了本轮会话、回执和实际产物，
+        只影响旧成功结果的采纳，不能授权重发结果未知的请求。
+
+        record_failure 负责结束一次已知失败。进程中断可能根本来不及执行它，
+        因此接管时还要区分首次执行、暂停核查、恢复成功、重试和阻塞。
+        本方法不替代 claim 的到期检查或 begin 的事务内复核。
         """
-        raise NotImplementedError("练习 2b：按最后一条尝试判断接管动作")
+        # 1. A 领到步骤，在 begin 前退出。B 虽然是第 2 代持有人，却还没有
+        # 发过第 1 次请求。只有查询成功且确实没有登记时，调用方才可传 None。
+        if latest is None:
+            return RecoveryAction.EXECUTE
+
+        # 2. A 可能在发送前退出，也可能已经调用写工具，只是没来得及记录结果。
+        # STARTED 表示只看到登记，UNKNOWN 表示已经记录了不确定的结果。
+        # 两者都不能靠租约到期、剩余次数或猜测来证明重发安全。
+        if latest.status in (AttemptStatus.STARTED, AttemptStatus.UNKNOWN):
+            return RecoveryAction.PAUSE
+
+        # 3. A 已 complete，但在 finish 前退出。B 应尝试复用成功回执。
+        # 外部核验由调用方完成。这里还要防止旧记录缺少会话、轮次或结果引用。
+        # RESTORE 只补交已核实的结果，不调用 SDK，因此最后一次成功也可以恢复。
+        if latest.status is AttemptStatus.COMPLETED:
+            if not evidence_verified:
+                return RecoveryAction.PAUSE
+            if not latest.sdk_session_id or not latest.turn_id or not latest.result_ref:
+                return RecoveryAction.PAUSE
+            return RecoveryAction.RESTORE
+
+        # 4. 只有明确失败才讨论重试。直接使用 record_failure 保存的 retryable，
+        # 不重新解析 SDK 错误，也不再计算 next_retry_at。后者由领取事务检查。
+        # 即使之前已安排重试，仍要用本次读取的步骤上限核对剩余额度。
+        if latest.status is AttemptStatus.FAILED:
+            if not latest.retryable:
+                return RecoveryAction.BLOCK
+            if not RetryPolicy.has_attempts_left(latest.attempt_no, max_attempts=max_attempts):
+                return RecoveryAction.BLOCK
+            return RecoveryAction.RETRY
+
+        # 状态枚举扩展时显式暴露遗漏，避免把无法识别的日志当成可以再次执行。
+        raise ValueError(f"无法识别的执行尝试状态：{latest.status!r}")

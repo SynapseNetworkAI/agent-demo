@@ -18,13 +18,17 @@ from time import time_ns
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import DeepSeekProfile, get_settings
-from agent_workflow.workflow.entities import StepKind, StepStatus, Verdict, WorkflowStep
+from agent_workflow.workflow.entities import AttemptStatus, StepKind, StepStatus, Verdict, WorkflowStep
 from agent_workflow.workflow.errors import (
     ConfigurationError, ExecutionInterrupted, ExecutorUnavailableError,
     LeaseRenewalError, WorkflowDataError, WorkflowError,
 )
+from agent_workflow.workflow.executor import JournaledExecutor, verified_candidate
 from agent_workflow.workflow.health import HealthMonitor
-from agent_workflow.workflow.runner import AgentExecutor, AgentResult, Verifier, WorkerOutcome, WorkflowRunner
+from agent_workflow.workflow.recovery import RecoveryAction, RecoveryManager
+from agent_workflow.workflow.runner import (
+    AgentExecutor, AgentResult, AttemptInterrupted, Verifier, WorkerOutcome, WorkflowRunner,
+)
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowState, WorkflowEvent
 from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
@@ -57,6 +61,14 @@ class ClaimedStep:
     ticket: Lease  # claim 成功后返回，标明本次持有人与代次。
     snapshot: RunSnapshot  # 领取提交后重新读取，含任务、旧候选和上一次的验证报告。
     step: WorkflowStep  # 从 snapshot.steps 中按 ticket.step_id 精确查找。
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RecoveredResult(StepResult):
+    """候选已经只读核实，尚未提交。带回原调用和产物引用，等心跳停止后再采纳。"""
+
+    invocation_id: str
+    result_ref: str
 
 
 @dataclass(kw_only=True)
@@ -165,7 +177,7 @@ class DefaultWorkflowRunner:
         """一轮最多处理一个步骤，明确区分调度结果和基础设施异常。
 
         空队列或竞争失败都没有票据。拿到票据后必须先停止心跳，再用最新票据提交。
-        只有 finish 真正提交成功，才允许返回 COMPLETED、BLOCKED 或 PAUSED。
+        新失败用日志事务单独提交。旧成功先采纳再 finish。两条路径都只结束一次领取。
         数据库故障、错误配置和代码缺陷向外传播，外层负责退出或退避。
         """
         if self.executor is None:
@@ -183,11 +195,15 @@ class DefaultWorkflowRunner:
                                    policy=self.policy, now_ms=self.now_ms)
         heartbeat.start()
         primary: BaseException | None = None
+        result: StepResult | AttemptInterrupted
         try:
             result = self._process(work)
+        except AttemptInterrupted as exc:
+            # 已有 invocation_id，不能丢掉这次调用的失败证据。先等心跳线程退出，
+            # 否则它可能在失败事务释放租约的同时又尝试续租。
+            result = exc
         except ExecutionInterrupted as exc:
-            # 日志练习 3。以后在这里细分带 invocation_id 的 AttemptInterrupted。
-            # 目前只提交脱敏暂停原因。SDK 可能已经写入外部系统，不直接重放。
+            # 没有可更新的本次登记，例如创建 SDK 会话就失败。只记录步骤级暂停。
             result = StepResult(event=None, error=str(exc))
         except BaseException as exc:
             # 仅暂存并原样抛出，包括调试器中断。不能让随后 stop 的故障覆盖这条堆栈。
@@ -205,8 +221,29 @@ class DefaultWorkflowRunner:
         if ticket is None:
             return WorkerOutcome.LEASE_LOST
 
-        # 日志练习 3。后续 record_failure 与 finish 必须二选一，不能重复提交。
-        # stop 后仍有竞争窗口，finish 用当前时间、版本、持有人与 epoch 做最终判断。
+        if isinstance(result, AttemptInterrupted):
+            if not isinstance(self.executor, JournaledExecutor):
+                raise ConfigurationError("已登记的执行中断需要使用执行器自己的日志") from result
+            # 失败事务已处理步骤、工单、事件和租约。直接返回分流结果，不再 finish，
+            # 也不在当前线程 sleep 或重发。到期后由下一轮按普通流程重新领取。
+            outcome = self.executor.journal.record_failure_outcome(
+                ticket, result.invocation_id, result.failure, clock=self.now_ms,
+            )
+            logger.warning("执行尝试中断 | run_id=%s，步骤=%s，epoch=%s，结果=%s，原因=%s",
+                           ticket.run_id, ticket.step_id, ticket.epoch, outcome, result.failure.error_message)
+            return outcome
+
+        if isinstance(result, RecoveredResult):
+            # 独立核验在心跳保护下完成。adopt 只授权这一代使用旧回执，不能替代 finish。
+            if not isinstance(self.executor, JournaledExecutor):
+                raise ConfigurationError("采纳旧回执需要执行日志")
+            if not self.executor.journal.adopt(ticket, result.invocation_id,
+                                               result_ref=result.result_ref, clock=self.now_ms):
+                logger.warning("旧回执采纳被拒绝 | run_id=%s，步骤=%s，epoch=%s",
+                               ticket.run_id, ticket.step_id, ticket.epoch)
+                return WorkerOutcome.LEASE_LOST
+
+        # stop 或 adopt 后都可能发生接管。用最新票据和当前时间做最后一次数据库复核。
         if not self.store.finish(ticket, now=self.now_ms(), result=result):
             logger.warning("提交被拒绝 | run_id=%s，步骤=%s，epoch=%s",
                            ticket.run_id, ticket.step_id, ticket.epoch)
@@ -294,38 +331,58 @@ class DefaultWorkflowRunner:
         这里只产出事实，不调用 transition、finish 或下一步。未支持的类型
         应明确拒绝，禁止把未知步骤当成 EXECUTE 交给模型。
         """
-        # 手写 A · 先运行 tests.workflow.process_lab.ProcessTests。
-        # 1. 分派只看 work.step.kind（StepKind，定义在 entities.py）。run.kind 是看板分类，
-        #    step.status 是 RUNNING，两者都不能告诉你应该执行还是验收。
-        # 2. 首次执行与验收各选择一个处理方法，传入原来的 work，原样返回其 StepResult。
-        #    不要在执行产生候选后顺手验收，verify-1 要等下次领取。练习用 ValueError 拒绝其他类型。
-        # 3. 在调用处理方法前检查是否接管旧步骤。epoch > 1 表示这一步曾被领取，
-        #    不等于修复轮。尚无恢复证据时先暂停，event 留空，error 说明待核实的原因。
-        #    流程图和分阶段自测见 docs/workflow-process.md。
-        snapshot: RunSnapshot = work.snapshot
-        if snapshot.run.status not in (
-                WorkflowState.EXECUTING,
-                WorkflowState.VERIFYING,
-        ):
+        if work.snapshot.run.status not in (WorkflowState.EXECUTING, WorkflowState.VERIFYING):
             raise ValueError("当前任务阶段不允许执行")
-        # 日志练习 5。仅对 EXECUTE 接入 latest + RecoveryManager.decide。
-        # 新代次可能只需采纳旧结果，不能仅凭 epoch 或租约到期判断是否重发。
-        # 尚未接入时保留下面的暂停保护，其他步骤也不能绕过各自的核验规则。
-        if work.ticket.epoch > 1:
-            return StepResult(
-                event=None,
-                error="步骤被重新领取，需要核实上次执行结果"
-            )
         if work.step.status is not StepStatus.RUNNING:
             raise ValueError("该状态不可以执行", work.step.run_id, work.step.status)
 
-        if work.step.kind == StepKind.EXECUTE:
-            # 执行 _execute
+        if work.step.kind is StepKind.EXECUTE:
+            # 同一执行器既负责 begin，也提供接管时的日志和产物读取器。
+            # 没有登记约定的第三方执行器，不能用“没有查到日志”推断未曾发送。
+            if isinstance(self.executor, JournaledExecutor):
+                return self._recover_or_execute(work, self.executor)
+            if work.ticket.epoch > 1:
+                return StepResult(event=None, error="执行器没有提供日志，需要核实上次执行结果")
             return self._execute(work)
-        elif work.step.kind == StepKind.VERIFY:
+        if work.step.kind is StepKind.VERIFY:
+            if work.ticket.epoch > 1:
+                return StepResult(event=None, error="验收步骤被重新领取，需要核实验收结果")
             return self._verify(work)
-        else:
-            raise ValueError(f"不支持的步骤类型：{work.step.kind}")
+        raise ValueError(f"不支持的步骤类型：{work.step.kind}")
+
+    def _recover_or_execute(self, work: ClaimedStep, executor: JournaledExecutor) -> StepResult:
+        """先查事实再决定是否允许发送。这里不持有写锁，也不提前结束心跳。"""
+        run, step = work.snapshot.run, work.step
+        latest = executor.journal.latest(run.run_id, step.step_id)
+        candidate = None
+        if latest is not None:
+            # 首次成功前工单可以尚未绑定。已有绑定则必须一致，不能跨配置或跨会话重放。
+            if (latest.epoch >= work.ticket.epoch or latest.harness_profile != run.harness_profile
+                    or run.external_session_id not in (None, latest.sdk_session_id)):
+                return StepResult(event=None, error="上次调用的代次、执行配置或会话不匹配，需核查")
+
+            # 仅 COMPLETED 有可能恢复。无引用时即使当前分支有提交，也不能证明由本次调用产生。
+            if (latest.status is AttemptStatus.COMPLETED and latest.result_ref and latest.turn_id
+                    and run.external_session_id == latest.sdk_session_id):
+                candidate = verified_candidate(executor.candidates, run, step)
+                if candidate is not None and candidate.result_ref != latest.result_ref:
+                    candidate = None
+
+        action = RecoveryManager().decide(latest, max_attempts=step.max_attempts,
+                                          evidence_verified=candidate is not None)
+        logger.info("执行恢复决策 | run_id=%s，步骤=%s，epoch=%s，动作=%s",
+                    run.run_id, step.step_id, work.ticket.epoch, action)
+        if action in (RecoveryAction.EXECUTE, RecoveryAction.RETRY):
+            # 前一代可能在 begin 前就退出了。只有真的准备发送时才由 begin 锁内复查并计次。
+            return self._execute(work)
+        if action is RecoveryAction.RESTORE:
+            if latest is None or not latest.result_ref or candidate is None:
+                raise WorkflowDataError("恢复决策缺少已核实的成功凭据")
+            return RecoveredResult(event=WorkflowEvent.PATCH_READY, candidate=candidate, turn_id=latest.turn_id,
+                                   invocation_id=latest.invocation_id, result_ref=latest.result_ref)
+        if action is RecoveryAction.BLOCK:
+            return StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="上次执行不可重试或次数已用尽")
+        return StepResult(event=None, error="上次调用结果不确定或缺少匹配的候选提交，需要人工核实")
 
     def _build_prompt(self, work: ClaimedStep) -> str:
         """首轮使用标题、验收条件和受控目标。修复轮再加入当前候选的失败断言。
@@ -339,6 +396,7 @@ class DefaultWorkflowRunner:
             "请完成以下研发任务。",
             f"任务名称：{run.title}",
             f"目标仓库：{run.repository}",
+            "源分支:master",
             f"目标分支：{run.target_branch}",
             f"验收条件：{run.criteria}",
         ]
@@ -515,7 +573,7 @@ def _run_command(args: argparse.Namespace) -> None:
             print(result.message)
             return
 
-        store = SQLiteWorkerStore(settings.database, profile=profile.name)
+        store = SQLiteWorkerStore(settings.database, profile=profile.name, clock=now_ms)
         # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
         policy = LeasePolicy()
         if isinstance(profile, DeepSeekProfile):

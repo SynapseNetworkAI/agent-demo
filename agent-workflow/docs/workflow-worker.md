@@ -55,15 +55,25 @@ flowchart TD
     G -->|快照或身份异常| Bad["抛出 WorkflowDataError"]
     G -->|票据失效| Lost["LEASE_LOST"]
     G -->|有效| S["返回 ClaimedStep，启动心跳"]
-    S --> P{"_process · 本步是否被接管"}
-    P -->|是| Hold["请求暂停，禁止重发"]
-    P -->|否| Exec["首次执行该步骤"]
-    Exec -->|取得 StepResult| Stop
-    Exec -->|ExecutionInterrupted| Hold
+    S --> P{"_process · 根据最新登记决定"}
+    P -->|初次或安全重试| Exec["执行一次 Agent"]
+    P -->|未知、证据不足或次数用尽| Hold["准备暂停或受阻"]
+    P -->|旧成功且产物吻合| Recover["准备补交原轮次"]
+    Exec -->|取得结果或中断| Stop
+    Recover --> Stop
     Hold --> Stop["停止心跳，等待线程退出"]
     Stop -->|时钟或续租异常| Broken["抛出 LeaseRenewalError"]
     Stop -->|无有效票据| Lost
-    Stop -->|取得最后一张票据| F{"finish 是否成功提交？"}
+    Stop -->|最新票据| Route{"本次提交方式"}
+    Route -->|已登记的失败| Fail["record_failure_outcome"]
+    Fail -->|失效| Lost
+    Fail -->|明确可重试且有余额| Retry["RETRY_SCHEDULED"]
+    Fail -->|结果未知| Paused
+    Fail -->|永久失败或耗尽| Blocked
+    Route -->|旧成功| Adopt{"adopt 成功？"}
+    Adopt -->|否| Lost
+    Adopt -->|是| F
+    Route -->|普通结果| F{"finish 是否成功提交？"}
     F -->|否| Lost
     F -->|是| OK{"本次提交的事件"}
     OK -->|PATCH_READY| Completed["COMPLETED"]
@@ -90,9 +100,10 @@ flowchart TD
 | `LEASE_LOST` | 是 | 否 | 快照已过期、续租返回空票据或最终提交被拒绝 |
 | `COMPLETED` | 是 | 是 | 可信候选已落库，任务进入 `VERIFYING`，仍需验收 |
 | `BLOCKED` | 是 | 是 | 有回答但无可验收提交，已写 `EXECUTION_BLOCKED` |
-| `PAUSED` | 是 | 是 | 结果不确定或接管旧步骤，已写 `STEP_PAUSED`。任务阶段保持原值 |
+| `PAUSED` | 是 | 是 | 结果不确定或缺少恢复证据，已写 `STEP_PAUSED`。任务阶段保持原值 |
+| `RETRY_SCHEDULED` | 是 | 是 | 安全失败且有剩余尝试，步骤回到 `PENDING`，到期后重新竞争 |
 
-`WorkerOutcome` 是字符串枚举。六个成员在 Python 条件表达式中都是真值，旧的 `if runner.run_once(...)` 会把空闲也当成成功。调用方应显式比较枚举，测试使用 `assertIs`。
+`WorkerOutcome` 是字符串枚举。七个成员在 Python 条件表达式中都是真值，旧的 `if runner.run_once(...)` 会把空闲也当成成功。调用方应显式比较枚举，测试使用 `assertIs`。
 
 ```python
 from agent_workflow.workflow.runner import WorkerOutcome
@@ -112,11 +123,12 @@ elif outcome is WorkerOutcome.PAUSED:
 | `ExecutorUnavailableError` | `ensure_ready` 发现检查失败，含命中失败缓存 | 跳过领取，单次命令退出 1。常驻模式只对可恢复的探测错误等待重查 |
 | `WorkflowDataError` | 已有票据，却找不到任务、步骤或身份不匹配 | 停止，禁止用可疑票据写入。领取事务可能已提交，需核对现场 |
 | `LeaseRenewalError` | 心跳线程出现数据库异常或停止时读时钟出错 | `join` 后在主线程抛出，保留原始原因，禁止 `finish` |
-| `ExecutionInterrupted` | SDK 会话错配、超时、终态异常或执行凭据冲突 | 转为带脱敏原因的暂停请求。有效票据提交后才返回 `PAUSED` |
+| `AttemptInterrupted` | 已登记的业务输入缺少可信回执或有明确失败证据 | 终止心跳后提交失败事务，按是否确定可重做及剩余次数分流 |
+| 其他 `ExecutionInterrupted` | 创建会话失败或执行凭据冲突 | 转为带脱敏原因的暂停请求。有效票据提交后才返回 `PAUSED` |
 | `sqlite3.Error` | 查询、领取或提交失败 | 原事务回滚。单次命令报告错误类型和 SQLite 代码。常驻模式仅对锁竞争退避 |
 | 其他错误 | 处理逻辑的类型错误、未完成的方法等 | 停止心跳后原样传播。若清理也失败，将清理信息附在原异常的 `__notes__` 中 |
 
-**同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。正常提交后步骤显示 `FAILED`，时间线是 `STEP_PAUSED`，任务保留 `EXECUTING`。`workflow_agent_turns` 仍可能是 `STARTED`，留待[执行日志练习](execution-journal.md#latest)核实。不能据此自动重发。
+**同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。正常提交后步骤显示 `FAILED`，时间线是 `STEP_PAUSED`，任务保留 `EXECUTING`。尝试更新为 `UNKNOWN`。若在提交失败前失租，[执行日志](execution-journal.md#latest)可能仍是 `STARTED`。不能据此自动重发。
 
 单次命令正常返回任一枚举时退出码为 `0`，查看日志中的 `本轮调度结果` 区分业务结果。健康检查失败或已知系统故障退出 `1`。非法命令行参数由 argparse 返回 `2`。用[命令级测试](../tests/workflow/test_worker_outcomes.py)对比同一临时库中空队列与缺少密钥两种结果。
 
@@ -202,7 +214,7 @@ flowchart LR
 | `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
 | `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
 | `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
-| `run_once` | `WorkerOutcome` | 区分六种调度结果。检查、数据、续租和数据库故障向外抛出 |
+| `run_once` | `WorkerOutcome` | 区分七种调度结果。检查、数据、续租和数据库故障向外抛出 |
 
 ```mermaid
 classDiagram
@@ -258,13 +270,13 @@ classDiagram
 
 ## 3. 一次轮询到底做几件事
 
-[PollingWorker](../src/agent_workflow/workflow/worker.py) 已实现串行轮询。命令行入口仍只执行一次 `run_once`。常驻宿主须先初始化执行器，循环退出后在 `finally` 中关闭。当前仅开放 `EXECUTE`。对未核实的接管仍提交暂停，业务重试留给执行日志练习。
+[PollingWorker](../src/agent_workflow/workflow/worker.py) 已实现串行轮询。命令行入口仍只执行一次 `run_once`。常驻宿主须先初始化执行器，循环退出后在 `finally` 中关闭。当前仅开放 `EXECUTE`。重试时间保存在队列中。[已核实的旧成功](execution-journal.md#adoption)只补交候选，证据不足时暂停。
 
 ```mermaid
 flowchart TD
     A{"收到停止信号？"} -->|是| End["退出循环，宿主释放资源"]
     A -->|否| B["run_once 从队列查找一个步骤"]
-    B -->|COMPLETED 或 BLOCKED 或 PAUSED| A
+    B -->|COMPLETED 或 BLOCKED 或 PAUSED 或 RETRY_SCHEDULED| A
     B -->|IDLE 或 CLAIM_CONFLICT 或 LEASE_LOST| Idle["等待 idle_wait_ms 或停止信号"]
     B -->|ExecutorUnavailableError| Temp{"探测可重试？"}
     B -->|SQLite 操作异常| Busy{"SQLITE_BUSY 或 SQLITE_LOCKED？"}
@@ -283,7 +295,7 @@ flowchart TD
 
 | 结果 | 外层行为 | 原因 |
 | --- | --- | --- |
-| `COMPLETED / BLOCKED / PAUSED` | 立即重新查队列 | 上一步的处理结果已提交，不直接重放 SDK 调用 |
+| `COMPLETED / BLOCKED / PAUSED / RETRY_SCHEDULED` | 立即重新查队列 | 上一步的处理结果已提交，不直接重放 SDK 调用 |
 | `IDLE / CLAIM_CONFLICT / LEASE_LOST` | 默认等 1 秒 | 避免空转或在失去执行权后立即争抢 |
 | 可恢复的模型探测失败或 SQLite 锁竞争 | 默认等 5 秒再调度 | 每次从队列重新开始。健康检查缓存另有期限，未到期时不会重复探测 |
 | `NotImplementedError`、非法事件、配置错误 | 明确暴露问题并停止调试 | 先修复实现，避免循环掩盖错误 |
@@ -349,8 +361,8 @@ sequenceDiagram
     E-->>K: EngineResult
     K->>H: 校验引擎返回的 turn_id，正常退出并保存
     K-->>A: RunResult
-    A->>J: 原子确认 COMPLETED 与首次绑定 external_session_id
     A->>A: 从受控工作区核对候选
+    A->>J: 原子确认 COMPLETED、可用引用与首次会话绑定
     A-->>W: AgentResult
     W->>S: finish 提交票据和 StepResult
     rect rgb(235, 246, 237)

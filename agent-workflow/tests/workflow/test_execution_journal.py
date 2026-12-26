@@ -1,16 +1,20 @@
-"""执行日志的回归测试。只验证现有登记、成功确认和数据库约束，重试练习另见 journal_lab。"""
+"""执行日志的回归测试。覆盖登记、读取、成功确认、失败事务与数据库约束。"""
 
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from agent_workflow.database import open_database
 from agent_workflow.db_time import db_time
+from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus
+from agent_workflow.workflow.recovery import RetryPolicy
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.state import WorkflowState
 from agent_workflow.workflow.turn_store import ExecutionConflict, ExecutionJournal
 from tests.sqlite_fixture import prepare_database
 from tests.workflow.test_workflow_lease import submit_task
@@ -45,6 +49,237 @@ class JournalFixture(unittest.TestCase):
                     error_code='BEFORE_INPUT', error_message='请求没有发出'
                 WHERE run_id=? AND step_id='execute-1' AND attempt_no=1
             """, (status, retryable, db_time(4_000), self.run_id))
+
+
+class LatestReadTests(JournalFixture):
+    def test_reader_sees_only_committed_evidence_during_another_write(self):
+        # 另一个连接正在写入诊断，尚未提交。latest 不应抢写锁，也不应读到未提交的值。
+        invocation = self.begin()
+        with self.db:
+            self.db.execute("""
+                UPDATE workflow_agent_turns
+                SET status='UNKNOWN', completed_at=?, error_code='TIMEOUT', error_message='未收到回执'
+                WHERE invocation_id=?
+            """, (db_time(4_000), invocation))
+            last = self.journal.latest(self.run_id, self.step.step_id)
+            self.assertIs(last.status, AttemptStatus.STARTED)
+            self.assertIsNone(last.error_code)
+            self.assertIs(last.retryable, False)
+        # 每次调用都读取新快照，提交后才看到最新证据。
+        updated = self.journal.latest(self.run_id, self.step.step_id)
+        self.assertIs(updated.status, AttemptStatus.UNKNOWN)
+        self.assertIs(updated.error_code, AttemptErrorCode.TIMEOUT)
+
+    def test_invalid_error_code_is_not_treated_as_no_attempt(self):
+        self.begin()
+        self.seed_failure()
+        with self.db:
+            self.db.execute("UPDATE workflow_agent_turns SET error_code='UNRECOGNIZED'")
+        # 读不懂既有记录时必须暴露错误，避免被恢复逻辑当成可以首次执行。
+        with self.assertRaises(ValueError):
+            self.journal.latest(self.run_id, self.step.step_id)
+
+
+class FailureWriteTests(JournalFixture):
+    failure = AttemptFailure(status=AttemptStatus.FAILED, error_code=AttemptErrorCode.BEFORE_INPUT,
+                             error_message="业务输入未发出", retryable=True)
+
+    def test_technical_retry_uses_attempt_number_even_without_repair_budget(self):
+        # 工单没有验收修复机会，仍允许对本步骤的临时故障安排技术重试。
+        # 模拟中间两代只做核查。epoch=4 时实际只登记过两次，不能按代次算次数。
+        self.begin()
+        self.seed_failure()
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET retries_left=0")
+            self.db.execute("UPDATE workflow_steps SET epoch=4")
+            self.db.execute("""
+                INSERT INTO workflow_agent_turns
+                    (run_id, step_id, epoch, attempt_no, invocation_id, status, started_at,
+                     prompt_chars, worker_id, harness_profile, sdk_session_id)
+                SELECT run_id, step_id, 4, 2, 'second', 'STARTED', ?, 3, worker_id,
+                       harness_profile, sdk_session_id FROM workflow_agent_turns
+            """, (db_time(5_000),))
+        failure = replace(self.failure, finish_reason="error", result_ref="evidence-2")
+        self.assertTrue(self.journal.record_failure(
+            replace(self.ticket, epoch=4), "second", failure, clock=lambda: 6_001,
+            policy=RetryPolicy(delays_ms=(1_000, 3_000)),
+        ))
+        snapshot = self.store.get(self.run_id)
+        self.assertEqual((snapshot.run.status, snapshot.run.retries_left), (WorkflowState.EXECUTING, 0))
+        step = snapshot.steps[0]
+        self.assertEqual((step.status, step.next_retry_at, step.error),
+                         (StepStatus.PENDING, 10_000, failure.error_message))
+        # 这次失败更新第二条日志。第一次错误仍可追溯，也没有提前创建第三次尝试。
+        self.assertEqual(self.db.execute("""
+            SELECT attempt_no, error_message, finish_reason, result_ref
+            FROM workflow_agent_turns ORDER BY attempt_no
+        """).fetchall(), [(1, "请求没有发出", None, None), (2, failure.error_message, "error", "evidence-2")])
+
+    def test_bad_evidence_cannot_change_the_running_attempt(self):
+        invocation = self.begin()
+        for invalid in (replace(self.failure, status=AttemptStatus.COMPLETED),
+                        replace(self.failure, status=AttemptStatus.UNKNOWN),
+                        replace(self.failure, error_code=AttemptErrorCode.TIMEOUT),
+                        replace(self.failure, error_code=AttemptErrorCode.PERMISSION_DENIED),
+                        replace(self.failure, error_message="   "),
+                        replace(self.failure, error_message="错" * 501)):
+            with self.subTest(failure=invalid), self.assertRaises(ValueError):
+                self.journal.record_failure(self.ticket, invocation, invalid, clock=lambda: 4_000)
+        self.assertEqual(self.store.get(self.run_id), self.snapshot)
+        self.assertIs(self.journal.latest(self.run_id, self.step.step_id).status, AttemptStatus.STARTED)
+
+    def test_wrong_profile_version_or_millisecond_does_not_close_attempt(self):
+        invocation = self.begin()
+        for journal, ticket in (
+            (ExecutionJournal(self.path, profile="ds_v1"), self.ticket),
+            (self.journal, replace(self.ticket, run_version=self.ticket.run_version + 1)),
+            (self.journal, replace(self.ticket, lease_until=self.ticket.lease_until + 1)),
+        ):
+            self.assertFalse(journal.record_failure(ticket, invocation, self.failure, clock=lambda: 4_000))
+        self.assertEqual(self.store.get(self.run_id), self.snapshot)
+        self.assertIs(self.journal.latest(self.run_id, self.step.step_id).status, AttemptStatus.STARTED)
+
+    def test_late_failure_cannot_overwrite_confirmed_success(self):
+        invocation = self.begin()
+        self.complete(invocation)
+        before = self.store.get(self.run_id)
+        self.assertFalse(self.journal.record_failure(self.ticket, invocation, self.failure, clock=lambda: 5_000))
+        self.assertEqual(self.store.get(self.run_id), before)
+        self.assertIs(self.journal.latest(self.run_id, self.step.step_id).status, AttemptStatus.COMPLETED)
+
+    def test_two_connections_cannot_schedule_the_same_retry_twice(self):
+        invocation = self.begin()
+        barrier = Barrier(2)
+
+        def submit():
+            barrier.wait(timeout=5)
+            return self.journal.record_failure(self.ticket, invocation, self.failure, clock=lambda: 4_000)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit) for _ in range(2)]
+            self.assertCountEqual([f.result() for f in futures], [True, False])
+        events = self.store.events(self.run_id, after_seq=self.snapshot.last_seq, limit=10)
+        self.assertEqual([event.event_type for event in events], ["STEP_RETRY_SCHEDULED"])
+
+
+class BeginRetryTests(JournalFixture):
+    """用真实的失败事务和到期领取准备新票据。整个过程不调用模型，不等待真实时钟。"""
+
+    def fail_and_reclaim(self):
+        # 第 1 次已确认业务输入没有发出。4 秒记录失败，等待 5 秒后由 B 重领。
+        failure = AttemptFailure(status=AttemptStatus.FAILED, error_code=AttemptErrorCode.BEFORE_INPUT,
+                                 error_message="业务输入未发出", retryable=True)
+        self.assertTrue(self.journal.record_failure(self.ticket, self.begin(), failure, clock=lambda: 4_000))
+        ticket = self.store.claim(self.run_id, self.step.step_id, "B", now=9_000, ttl=8_000)
+        self.assertEqual(ticket.epoch, 2)
+        return self.store.get(self.run_id)
+
+    def test_first_registration_starts_at_one_after_takeover(self):
+        # A 没有登记过业务输入，B 虽然持有第 2 代票据，仍然从第 1 次尝试开始。
+        self.store.claim(self.run_id, self.step.step_id, "B", now=10_000, ttl=8_000)
+        current = self.store.get(self.run_id)
+        self.journal.begin(current.run, current.steps[0], "sdk-B", "首次执行", lambda: 10_001)
+        latest = self.journal.latest(self.run_id, self.step.step_id)
+        self.assertEqual((latest.epoch, latest.attempt_no, latest.status), (2, 1, AttemptStatus.STARTED))
+
+    def test_skipped_epoch_does_not_consume_an_attempt(self):
+        self.fail_and_reclaim()
+        # B 在 begin 之前退出。17 秒时 C 接管，领取了 3 次，实际只登记过 1 次。
+        ticket = self.store.claim(self.run_id, self.step.step_id, "C", now=17_000, ttl=8_000)
+        self.assertEqual(ticket.epoch, 3)
+        current = self.store.get(self.run_id)
+        first = self.journal.latest(self.run_id, self.step.step_id)
+        invocation = self.journal.begin(current.run, current.steps[0], "sdk-C", "重试", lambda: 17_001)
+        self.assertNotEqual(first.invocation_id, invocation)
+        self.assertEqual(self.db.execute("""
+            SELECT attempt_no, epoch, status, invocation_id FROM workflow_agent_turns ORDER BY attempt_no
+        """).fetchall(), [(1, 1, "FAILED", first.invocation_id), (2, 3, "STARTED", invocation)])
+
+    def test_two_connections_cannot_register_the_same_retry_epoch_twice(self):
+        current = self.fail_and_reclaim()
+        ready = Barrier(2, timeout=5)
+
+        def compete():
+            # 两个连接拿到的是同一张有效票据。先提交者留下 STARTED，后者必须停止。
+            journal = ExecutionJournal(self.path)
+            ready.wait()
+            try:
+                return journal.begin(current.run, current.steps[0], "sdk-B", "重试", lambda: 9_001)
+            except ExecutionConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(compete) for _ in range(2)]
+            results = [future.result() for future in futures]
+        self.assertEqual(results.count(None), 1)
+        winner = next(result for result in results if result is not None)
+        self.assertEqual(self.db.execute("""
+            SELECT epoch, attempt_no, invocation_id FROM workflow_agent_turns WHERE status='STARTED'
+        """).fetchall(), [(2, 2, winner)])
+
+    def test_begin_rechecks_budget_under_write_lock(self):
+        current = self.fail_and_reclaim()
+        # 模拟领取后、登记前上限从 3 调低到 1。旧的步骤快照不能授权第二次调用。
+        with self.db:
+            self.db.execute("UPDATE workflow_steps SET max_attempts=1")
+        self.assertEqual(current.steps[0].max_attempts, 3)
+        with self.assertRaises(ExecutionConflict):
+            self.journal.begin(current.run, current.steps[0], "sdk-B", "重试", lambda: 9_001)
+        self.assertEqual(self.db.execute("SELECT attempt_no, status FROM workflow_agent_turns").fetchall(),
+                         [(1, "FAILED")])
+
+    def test_takeover_after_complete_cannot_send_again(self):
+        # A 已保存成功回执，却没有执行 finish。B 必须先核实结果，不能重新调用 SDK。
+        self.complete(self.begin())
+        self.store.claim(self.run_id, self.step.step_id, "B", now=10_000, ttl=8_000)
+        current = self.store.get(self.run_id)
+        with self.assertRaises(ExecutionConflict):
+            self.journal.begin(current.run, current.steps[0], "sdk-A", "重复调用", lambda: 10_001)
+        self.assertEqual(self.db.execute("SELECT attempt_no, status FROM workflow_agent_turns").fetchall(),
+                         [(1, "COMPLETED")])
+
+    def test_insert_error_does_not_consume_number_or_hide_database_failure(self):
+        current = self.fail_and_reclaim()
+        with self.db:
+            self.db.execute("""
+                CREATE TRIGGER reject_begin BEFORE INSERT ON workflow_agent_turns
+                BEGIN SELECT RAISE(ABORT, '登记失败'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "登记失败"):
+            self.journal.begin(current.run, current.steps[0], "sdk-B", "重试", lambda: 9_001)
+        # 数据库写入失败时还没有发出业务输入。同代再次登记仍应使用序号 2。
+        with self.db:
+            self.db.execute("DROP TRIGGER reject_begin")
+        self.journal.begin(current.run, current.steps[0], "sdk-B", "重试", lambda: 9_002)
+        self.assertEqual(self.db.execute("""
+            SELECT attempt_no, status FROM workflow_agent_turns ORDER BY attempt_no
+        """).fetchall(), [(1, "FAILED"), (2, "STARTED")])
+
+    def test_new_epoch_alone_cannot_authorize_retry(self):
+        current = self.fail_and_reclaim()
+        # 模拟接管时看到了不同的上次结论。即使当前租约有效，仍不能重放这些输入。
+        for status, retryable, profile in (("UNKNOWN", 0, "local_v1"), ("FAILED", 0, "local_v1"),
+                                           ("FAILED", 1, "ds_v1")):
+            with self.subTest(status=status, retryable=retryable, profile=profile):
+                with self.db:
+                    self.db.execute("""
+                        UPDATE workflow_agent_turns SET status=?, retryable=?, harness_profile=?
+                        WHERE attempt_no=1
+                    """, (status, retryable, profile))
+                with self.assertRaises(ExecutionConflict):
+                    self.journal.begin(current.run, current.steps[0], "sdk-B", "重试", lambda: 9_001)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone(), (1,))
+
+    def test_gap_in_attempt_numbers_requires_investigation(self):
+        self.fail_and_reclaim()
+        # 库中只留下序号 2，无法证明缺少的第 1 次有没有成功。不能接着写第 3 次。
+        with self.db:
+            self.db.execute("UPDATE workflow_agent_turns SET epoch=2, attempt_no=2")
+        self.store.claim(self.run_id, self.step.step_id, "C", now=17_000, ttl=8_000)
+        current = self.store.get(self.run_id)
+        with self.assertRaises(ExecutionConflict):
+            self.journal.begin(current.run, current.steps[0], "sdk-C", "重试", lambda: 17_001)
+        self.assertEqual(self.db.execute("SELECT attempt_no FROM workflow_agent_turns").fetchall(), [(2,)])
 
 
 class JournalSchemaTests(JournalFixture):

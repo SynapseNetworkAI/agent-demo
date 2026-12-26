@@ -27,19 +27,26 @@
 flowchart TD
     A["run_once 交入 ClaimedStep"] --> B{"_process 支持该类型？"}
     B -->|DELIVER 或 RECONCILE| X["拒绝 · ValueError"]
-    B -->|EXECUTE 或 VERIFY| C{"接管且无恢复证据？"}
-    C -->|是| P["暂停并记录原因"]
-    C -->|否| D{"work.step.kind"}
-    D -->|EXECUTE| E["_execute 调用执行器"]
-    D -->|VERIFY| V["_verify 独立验收"]
-    E --> R["把 StepResult 交回 run_once"]
-    V --> R
-    P --> R
-    R --> F["store.finish 核验并提交"]
+    B -->|VERIFY 首次领取| V["_verify 独立验收"]
+    B -->|EXECUTE| C{"最近一次尝试和独立证据"}
+    C -->|首次或允许重试| E["_execute 调用执行器"]
+    C -->|旧成功且核验通过| R["准备补交旧结果"]
+    C -->|证据不足或禁止重试| P["暂停或受阻"]
+    V --> S
+    E --> S
+    P --> S
+    R --> S["run_once 停止心跳并取最新票据"]
+    S -->|票据失效| G
+    S -->|新失败| J["失败事务独立提交"]
+    J --> G
+    S -->|旧成功| A1{"adopt 成功？"}
+    A1 -->|拒绝| G
+    A1 -->|通过| F
+    S -->|普通结果| F["store.finish 核验并提交"]
     F --> G["本次调度结束"]
 ```
 
-**先分清接管和修复。** 下面是练习采用的保守处理方式，等有了可核实的恢复记录，再扩展接管逻辑。
+**先分清接管和修复。** 接管时先看[执行日志与实际产物](execution-journal.md#adoption)。
 
 | 领取结果 | 发生了什么 | 这次怎么处理 |
 | --- | --- | --- |
@@ -48,7 +55,7 @@ flowchart TD
 | `execute-2 / epoch=1` | 验收失败后批准了一次新的修复 | 允许执行。即便 `retries_left=0`，本次修复机会也已经分配 |
 | `verify-1 / epoch=1` | 等待验证第一次执行产出的版本 | 调用一次 `_verify`，无需再次启动模型 |
 
-`event=None` 仍有一个结果对象，可以提交暂停原因。未支持的步骤则约定抛出 `ValueError`，让配置错误暴露出来。`_process` 不查询数据库，不调用 `transition`，也不自己领取下一步。
+`event=None` 仍有一个结果对象，可以提交暂停原因。未支持的步骤则约定抛出 `ValueError`，让配置错误暴露出来。`_process` 通过执行日志读取证据，不调用 `transition`，也不自己领取下一步。
 
 ## B · _build_prompt 只拼本次需要交代的内容
 
@@ -196,8 +203,9 @@ sequenceDiagram
     H->>H: validate_turn(t2, session.snapshot(start))
     H->>D: 保存完整轮次
     H-->>A: RunResult，含 sdk-90 和 t2
-    A->>J: complete，确认轮次与会话绑定
-    A->>A: 读取候选并返回 AgentResult
+    A->>A: 读取并核实候选
+    A->>J: complete，确认轮次、产物引用与会话绑定
+    A->>A: 构造 AgentResult
 ```
 
 ### 一次修复的消息示例
@@ -254,6 +262,6 @@ sequenceDiagram
 
 后续依次完成以下工作，再用独立练习库测试整条链路。
 
-1. 用[调试测试](next-steps.md)观察 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) 的结果提交和下一步入队。后续补齐续租与失租处理，自研执行器默认 30 秒的租约可能早于模型调用结束。
+1. 用[调试测试](next-steps.md)观察 [SQLiteWorkerStore.finish](../src/agent_workflow/workflow/sqlite_worker.py) 的结果提交和下一步入队。对照[心跳与失租处理](workflow-recovery.md#heartbeat)查看耗时调用怎样续租。
 2. 注入独立验收器。`SQLiteWorkerStore.__init__` 目前只接受 `EXECUTE`，`_find_candidate` 只放行 `PENDING / EXECUTING`。开放验收时，要把 `VERIFY` 与 `VERIFYING` 配对，覆盖首次领取和过期接管。`claim` 也会复用这段查询。
 3. `_claim_one` 现在只接受 `EXECUTING` 快照。以后要按步骤类型核验相应的任务阶段，保留原有版本、持有人、代次、状态和期限检查。验收领取不能重复触发 `CLAIMED`。最后测试第一次调度提交候选、第二次调度验收、验收通过后等待人工批准。

@@ -4,8 +4,8 @@
 任务级状态在 workflow_runs，单步执行权在 workflow_steps，时间线在 workflow_outbox。
 设计、字段示例和故障推演见 docs/workflow-worker.md。
 """
-import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -33,6 +33,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
     def __init__(self, path: Path, *,
                  profile: str = "local_v1",
+                 clock: Callable[[], int] | None = None,
                  supported_kinds: tuple[StepKind, ...] = (StepKind.EXECUTE,)) -> None:
         """初始化父类的数据库路径，保存本进程能处理的步骤类型。
 
@@ -45,13 +46,14 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         if not supported_kinds or any(kind is not StepKind.EXECUTE for kind in supported_kinds):
             raise ValueError("当前 Worker 只支持 StepKind.EXECUTE，支持列表不能为空")
         self.supported_kinds = supported_kinds
+        self.clock = clock
 
     def next_step(self, *, now: int) -> WorkflowStep | None:
         """只读查找一个候选。没有可做的工作时返回 None，不在这里等待或休眠。
 
         先按 supported_kinds、任务阶段、步骤状态和同任务互斥条件过滤，再按
-        创建时间与稳定的主键顺序选取。可领取的包括待执行步骤以及已到期的
-        RUNNING 步骤。接口使用 Unix 毫秒，SQL 按东八区时间文本和毫秒尾数比较，含等号。
+        创建时间与稳定的主键顺序选取。PENDING 要等到最早重试时间，未设置则立即可领。
+        RUNNING 要等到原租约失效。两个时间边界都包含等号。
         这里得到的只是某一时刻的快照。即使只有一个 Worker，仍要经过 claim。
         """
         # 断点 3。只读事务结束后，其他 Worker 仍可能先领走这一步。
@@ -63,7 +65,15 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         """next_step 找队首，claim 在持有写锁的同一连接上复查指定的复合主键。"""
         # 每个问号绑定一个值。只拼接占位符和固定 SQL 片段，业务数据单独传入。
         placeholders = ", ".join("?" for _ in self.supported_kinds)
-        params: list[object] = [*self.supported_kinds, self.profile, *lease_parts(now)]
+        # 接口传 Unix 毫秒，库中保存固定东八区的日期文本。两个时间条件用同一个 now。
+        # next_retry_at 写入前已向上取整到秒，只比较整秒。租约还要比较三位毫秒尾数。
+        # 例如重试时间是 09 秒，8_999 毫秒仍是 08 秒，9_000 毫秒才允许领取。
+        timestamp, fraction = lease_parts(now)
+        params: list[object] = [
+            *self.supported_kinds, self.profile,
+            timestamp,            # PENDING 的 next_retry_at
+            timestamp, fraction,  # RUNNING 的 lease_until 和 lease_fraction
+        ]
         # next_step 不限定任务。只有 claim 复查已选中的步骤时才传入复合主键。
         target_filter = ""
         if target is not None:
@@ -82,9 +92,9 @@ class SQLiteWorkerStore(SQLiteTaskStore):
               AND r.harness_profile = ?
               AND r.status IN ('PENDING', 'EXECUTING')
               AND (
-                  -- 日志练习 4。当前不领取退避中的步骤。实现时还要允许已到期的
-                  -- next_retry_at，并在 claim 写入 RUNNING 的同一条 UPDATE 中清空它。
-                  (s.status = 'PENDING' AND s.next_retry_at IS NULL)
+                  -- 首次执行和新修复步骤通常没有等待时间。技术重试到期后重新参与排序。
+                  -- 在 LIMIT 之前过滤，避免尚未到期的队首挡住其他工单。
+                  (s.status = 'PENDING' AND (s.next_retry_at IS NULL OR s.next_retry_at <= ?))
                   OR (r.status = 'EXECUTING' AND s.status = 'RUNNING'
                       AND (s.lease_until, s.lease_fraction) <= (?, ?))
               )
@@ -106,8 +116,8 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
         使用父类的写事务。取得写锁后在同一条连接内重读任务与步骤，核对类型、
         状态、过期条件及同任务的其他租约。登记 owner、递增 epoch、设置截止时间。
-        仅首次从 PENDING 领取执行步骤时向 transition 提交 CLAIMED。接管过期
-        步骤、领取修复或验收步骤均不得重复提交 CLAIMED。
+        仅工单首次从 PENDING 进入 EXECUTING 时向 transition 提交 CLAIMED。
+        重试时回到 PENDING 的是步骤，工单仍为 EXECUTING，不能重复触发状态迁移。
 
         同时更新任务版本并追加事件。票据中的 run_version 必须是提交后的版本。
         任一条件写入失败都要撤销整个事务。不要在写事务内调用另开连接的 get。
@@ -118,6 +128,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         try:
             # 断点 4。父类先执行 BEGIN IMMEDIATE，再检查当前数据库中的状态。
             # 两名 Worker 可以读到同一候选，后获得锁的一方会看到前者已提交的租约。
+            # 直接传入主键也要经过 _find_candidate，防止绕过退避或沿用已失效的查询结果。
             with self._transaction(write=True) as db:
                 step = self._find_candidate(db, now=now, target=(run_id, step_id))
                 if step is None:
@@ -136,22 +147,27 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 elif step.status is StepStatus.RUNNING:
                     event_type = "STEP_RECLAIMED"  # 接管过期步骤，保持 EXECUTING。
                 else:
-                    event_type = "STEP_CLAIMED"  # 领取修复步骤，修复次数已经扣过。
+                    # 领取新修复步骤或到期的技术重试。两者都没有正在持有的旧租约。
+                    event_type = "STEP_CLAIMED"
 
                 # 同一个事务内写入三份事实。epoch 区分同一步的新旧持有人，
                 # version 区分任务快照。两次 UPDATE 都必须恰好命中一行。
+                # 表约束只允许 PENDING 保留 next_retry_at，必须在切换 RUNNING 时一起清空。
+                # 这里只领取执行权。attempt_no 等 begin 登记时才增加，验收修复预算保持不变。
                 deadline = now + ttl
                 timestamp, fraction = lease_parts(now)
                 updated_step = db.execute("""
                     UPDATE workflow_steps
                     SET status = 'RUNNING', owner = ?, epoch = epoch + 1,
-                        lease_until = ?, lease_fraction = ?, updated_at = ?
+                        lease_until = ?, lease_fraction = ?, next_retry_at = NULL, updated_at = ?
                     WHERE run_id = ? AND step_id = ? AND epoch = ? AND status = ?
-                      AND (status = 'PENDING' OR (status = 'RUNNING'
-                           AND (lease_until, lease_fraction) <= (?, ?)))
+                      AND (
+                          (status = 'PENDING' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+                          OR (status = 'RUNNING' AND (lease_until, lease_fraction) <= (?, ?))
+                      )
                     RETURNING epoch
                 """, (worker, *lease_parts(deadline), timestamp, run_id, step_id,
-                      step.epoch, step.status, timestamp, fraction)).fetchone()
+                      step.epoch, step.status, timestamp, timestamp, fraction)).fetchone()
                 if updated_step is None:
                     raise _ClaimConflict
 
@@ -302,18 +318,25 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         # 1. 到期瞬间票据已经失效。数据库保存到秒，租约还要核对三位毫秒尾数。
         if ticket.lease_until <= now:
             return False
-        timestamp = db_time(now)
         with self._transaction(write=True) as db:
             # BEGIN IMMEDIATE 已经取得写锁。重新读任务和步骤，不能沿用执行前的快照。
+            # 常驻 Worker 会传入时钟。等锁时即便刚好到期，也不能提交上一代的结果。
+            if self.clock is not None:
+                now = max(now, self.clock())
+                if now >= ticket.lease_until:
+                    return False
+            timestamp = db_time(now)
             # LEFT JOIN 允许执行中断时没有已确认的轮次；成功提交候选则必须能匹配到它。
-            # 日志练习 5。恢复成功时只额外接受明确由本代采纳、配置和会话均匹配的
-            # COMPLETED。保留原本的票据检查，禁止直接去掉 t.epoch 的限制。
+            # 新执行认原 epoch。旧结果必须由当前代次明确采纳，下一代不能继承上次的批准。
             run = db.execute("""
-                SELECT r.status, r.retries_left, r.candidate_sha, t.turn_id AS confirmed_turn_id
+                SELECT r.status, r.retries_left, r.candidate_sha, t.turn_id AS confirmed_turn_id,
+                       t.result_ref, t.adopted_epoch
                 FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id
                 LEFT JOIN workflow_agent_turns t
-                  ON t.run_id = s.run_id AND t.step_id = s.step_id AND t.epoch = s.epoch
+                  ON t.run_id = s.run_id AND t.step_id = s.step_id AND t.harness_profile = r.harness_profile
                  AND t.sdk_session_id = r.external_session_id AND t.status = 'COMPLETED'
+                 AND (t.epoch = s.epoch OR (t.epoch < s.epoch AND t.adopted_epoch = s.epoch
+                                            AND length(trim(t.result_ref)) > 0))
                 WHERE s.run_id = ? AND s.step_id = ? AND s.kind = 'EXECUTE' AND s.status = 'RUNNING'
                   AND s.owner = ? AND s.epoch = ? AND (s.lease_until, s.lease_fraction) = (?, ?)
                   AND r.version = ? AND r.status = 'EXECUTING' AND r.harness_profile = ?
@@ -327,12 +350,18 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 raise ValueError("执行步骤不能携带验收报告或交付凭据")
             if result.turn_id is not None and result.turn_id != run["confirmed_turn_id"]:
                 raise ValueError("找不到本次执行的轮次凭据")
+            if run["adopted_epoch"] is not None and result.event is not WorkflowEvent.PATCH_READY:
+                raise ValueError("已采纳的成功回执只能补交候选")
 
             current = WorkflowState(run["status"])
             candidate_sha = run["candidate_sha"]  # 修复受阻时保留上一版候选，不能清空。
             if result.event is WorkflowEvent.PATCH_READY:
                 if not result.turn_id or result.candidate is None or result.error is not None:
                     raise ValueError("PATCH_READY 需要已确认的轮次和候选，不能同时携带错误")
+                # 适配器保存的 Git 引用必须仍指向本次提交，防止核验后被替换成其他候选。
+                ref = run["result_ref"]
+                if ref and ref.startswith("git:") and ref != result.candidate.result_ref:
+                    raise ValueError("候选提交与已确认的结果引用不一致")
                 # 先登记候选，workflow_runs.candidate_sha 的外键才能指向该提交。
                 self._save_candidate(db, ticket, result.candidate)
                 candidate_sha = result.candidate.candidate_sha
@@ -390,12 +419,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
     @staticmethod
     def _save_candidate(db: sqlite3.Connection, ticket: Lease, candidate: Candidate) -> None:
         """复用 finish 的连接。只接受本次执行产生的候选，不覆盖旧版本的记录。"""
-        if candidate.run_id != ticket.run_id or candidate.step_id != ticket.step_id:
-            raise ValueError("候选不属于当前任务和执行步骤")
-        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate.candidate_sha):
-            raise ValueError("候选需要完整的 Git 提交号")
-        if not candidate.source_branch.strip() or not candidate.diff_ref.strip():
-            raise ValueError("候选必须包含源分支和差异引用")
+        candidate.validate(ticket.run_id, ticket.step_id)
         db.execute("""
             INSERT INTO workflow_candidates
                 (run_id, candidate_sha, step_id, source_branch, diff_ref, created_at)

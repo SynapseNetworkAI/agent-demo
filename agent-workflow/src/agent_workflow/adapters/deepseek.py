@@ -11,22 +11,23 @@ from deepseek_harness.errors import HarnessError
 from deepseek_harness_runtime import resolve_bundled_launch_args
 
 from ..config import DeepSeekProfile, PermissionMode
-from ..workflow.entities import WorkflowRun, WorkflowStep
+from ..workflow.entities import AttemptErrorCode, WorkflowRun, WorkflowStep
 from ..workflow.errors import ConfigurationError, HarnessFailure
-from ..workflow.executor import CandidateReader
+from ..workflow.executor import CandidateReader, confirm_result, interrupted_input
 from ..workflow.health import check_model_service
-from ..workflow.runner import AgentResult, HealthCheckResult
+from ..workflow.runner import AgentResult, AttemptInterrupted, HealthCheckResult
 from ..workflow.turn_store import ExecutionJournal
 
 
-def _failure_reason(result: RunResult) -> str:
+def _failure_reason(result: RunResult) -> tuple[str, str]:
     """只读取最终 turn/end 的安全字段。中途重试的错误不能代表最后结果。
 
     返回值会出现在看板和日志中。禁止拼接模型正文、错误原文、请求头或整个事件。
     此处只解释原因，不修改执行日志或推断本次输入能否重发。
     """
     allowed = ("error", "cancelled", "canceled", "interrupted", "timeout", "failed", "max_steps")
-    reason = result.finish_reason if result.finish_reason in allowed else "unknown"
+    finish_reason = result.finish_reason if result.finish_reason in allowed else "unknown"
+    reason = finish_reason
     for event in reversed(result.events):
         if event.get("type") != "turn/end":
             continue
@@ -40,7 +41,7 @@ def _failure_reason(result: RunResult) -> str:
             if type(status) is int and 400 <= status <= 599:
                 reason += f"，HTTP {status}"
         break
-    return reason
+    return finish_reason, reason
 
 
 def _task_dir(root: Path, session_id: str) -> Path:
@@ -131,21 +132,24 @@ class DeepSeekHarnessExecutor:
             # 先登记，再复核执行权。权限已在初始化时设置，新会话与恢复会话共用这一条路径。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
             self.journal.check_before_input(run, step, self.now_ms)
-            # 日志练习 3。区分发送前的失租和发送后未取得回执，保留本次 invocation。
-            result = session.run(prompt)
+            # 只捕获提交业务输入时的 SDK 故障。失租、数据库错误或后续核验失败
+            # 不代表 Agent 执行失败，不能把已经确认的成功改写成可重试失败。
+            try:
+                result = session.run(prompt)
+            except (HarnessError, TimeoutError, OSError) as exc:
+                raise interrupted_input(invocation, "DeepSeek", exc) from exc
             # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
             if result.session_id != session.id:
-                raise HarnessFailure("DeepSeek 返回的会话编号与当前句柄不符")
+                raise AttemptInterrupted.unknown(invocation, "DeepSeek 返回的会话编号与当前句柄不符")
             if result.finish_reason != "completed":
-                raise HarnessFailure(f"DeepSeek 未完成，结束原因={_failure_reason(result)}")
+                finish_reason, reason = _failure_reason(result)
+                # 单个模型请求失败不能排除本轮先前已经调用写工具。没有明确证明就暂停。
+                code = AttemptErrorCode.TIMEOUT if finish_reason == "timeout" else AttemptErrorCode.INTERRUPTED
+                raise AttemptInterrupted.unknown(invocation, f"DeepSeek 未完成，结束原因={reason}",
+                                                 code=code, finish_reason=finish_reason)
             if not result.final_response or not result.final_response.strip():
-                raise HarnessFailure("DeepSeek 最终回答为空")
-            # 只有业务输入成功才确认本轮和 SDK 会话。
-            turn_id = self.journal.complete(
-                run, step, invocation, session_id=result.session_id, answer=result.final_response,
+                raise AttemptInterrupted.unknown(invocation, "DeepSeek 最终回答为空")
+            return confirm_result(
+                self, run, step, invocation, session_id=result.session_id, answer=result.final_response,
                 external_turn=_external_turn(result), clock=self.now_ms,
             )
-
-        # 文本不能证明已经修改代码。未接入受控 Git 读取器时只返回对话，候选始终为空。
-        candidate = self.candidates.find(run, step) if self.candidates is not None else None
-        return AgentResult(turn_id=turn_id, answer=result.final_response, candidate=candidate)

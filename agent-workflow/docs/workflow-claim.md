@@ -58,7 +58,7 @@ Lease
 ```mermaid
 flowchart TD
     Q["用 run_id 关联步骤与任务"] --> K["只保留支持的步骤类型<br/>和允许的任务阶段"]
-    K --> P["待领取集合<br/>PENDING"]
+    K --> P["待领取集合<br/>PENDING 且 next_retry_at 为空或已到期"]
     K --> R["可接管集合<br/>RUNNING 且已到期"]
     P --> M["合并两个集合"]
     R --> M
@@ -74,6 +74,7 @@ flowchart TD
 | PENDING | 首个 EXECUTE，PENDING | 可以首次领取 | 是，发送 `WorkflowEvent.CLAIMED` |
 | EXECUTING | EXECUTE，RUNNING 未到期 | 跳过 | 无 |
 | EXECUTING | EXECUTE，RUNNING 已到期 | 只允许接管这条原步骤 | 否，任务已在执行阶段 |
+| EXECUTING | 重试原步骤 EXECUTE，PENDING | 到达 `next_retry_at` 后可领，同时清空等待时间 | 否，只更新领取代次和工单版本 |
 | EXECUTING | 新的修复步骤 EXECUTE，PENDING | 上一轮结束且无其他运行步骤时可领 | 否，`TEST_FAILED` 已让任务回到执行阶段 |
 | VERIFYING | VERIFY，PENDING 或 RUNNING 已到期 | 第一版跳过，接好验收器后再开放 | 否 |
 | 其他阶段 | 残留步骤或其他类型 | 第一版跳过 | 无 |
@@ -94,10 +95,10 @@ flowchart TD
     B -->|取得写权限| C["同一连接重读任务、目标步骤<br/>和其他运行步骤"]
     C --> D{"仍可领取吗？"}
     D -->|否，尚未写入| N["结束事务，返回 None"]
-    D -->|是| G{"首次从 PENDING 领取？"}
+    D -->|是| G{"工单首次从 PENDING 领取？"}
     G -->|是| H["调用 transition，得到 EXECUTING"]
-    G -->|否| I["修复或接管<br/>保持当前任务阶段"]
-    H --> J["条件更新步骤<br/>登记持有人、代次和期限"]
+    G -->|否| I["修复、重试或接管<br/>保持当前任务阶段"]
+    H --> J["条件更新步骤，清空 next_retry_at<br/>登记持有人、代次和期限"]
     I --> J
     J -->|恰好更新一行| K["按旧版本更新任务，version 加一"]
     K -->|恰好更新一行| L["追加时间线事件<br/>记录新版本"]
@@ -119,11 +120,11 @@ flowchart TD
 
 | 顺序 | 条件要核对什么 | 要写入什么 | 失败时怎么办 |
 | --- | --- | --- | --- |
-| ① 步骤 | 复合主键、原代次、允许的步骤状态。接管还要确认原租约已到期 | `RUNNING`、新 `owner`、原 `epoch + 1`、`lease_until = now + ttl`、更新时间 | 未命中不能继续。单行更新应恰好命中 1 行 |
+| ① 步骤 | 复合主键、原代次、允许的步骤状态。重试检查等待时间，接管检查旧租约 | `RUNNING`、新 `owner`、原 `epoch + 1`、`lease_until = now + ttl`、`next_retry_at = NULL`、更新时间 | 未命中不能继续。单行更新应恰好命中 1 行 |
 | ② 任务 | 相同 `run_id`、事务内读到的原 `version` 和原阶段 | 目标阶段、原 `version + 1`、更新时间。修复余额不变 | 若未命中，必须撤销第 ① 步 |
 | ③ 时间线 | 在同一写事务中确定本任务的下一个 `seq` 和唯一 `event_id` | 写入 `workflow_outbox`，包含事件类型、新任务版本、脱敏说明和时间 | 若插入失败，第 ①、② 步一起回滚 |
 
-首次领取可记录 `CLAIMED`，修复领取和过期接管可分别用 `STEP_CLAIMED`、`STEP_RECLAIMED` 作为时间线名称。后两个是建议的记录名称，不属于 `WorkflowEvent`。票据中的 `run_version` 和 `epoch` 都用更新后的值。
+首次领取记录 `CLAIMED`，领取修复步骤或[到期的技术重试](execution-journal.md#retry-queue)记录 `STEP_CLAIMED`，过期租约接管记录 `STEP_RECLAIMED`。后两个是时间线事件，不属于 `WorkflowEvent`。票据中的 `run_version` 和 `epoch` 都用更新后的值。
 
 **最容易写错的地方是提前返回。** 父类用 SQLite 连接的上下文管理器提交或回滚。还没有任何写入时，可以在发现竞争失败后返回 `None`。如果步骤已经写入而任务更新失败，在事务内部直接 `return None` 会正常退出，可能提交半份结果。应让异常离开事务触发回滚，再在事务外把明确的并发冲突转为 `None`。真实数据库错误继续交给外层处理。参见 [Python sqlite3 连接上下文管理器](https://docs.python.org/zh-cn/3.12/library/sqlite3.html#how-to-use-the-connection-context-manager)。
 
@@ -187,7 +188,7 @@ sequenceDiagram
 
 ## 6. 自己手写时怎样验证
 
-[test_workflow_lease.py](../tests/workflow/test_workflow_lease.py) 包含 `WorkerStoreInitTests`、`NextStepTests` 和 `ClaimTests`。用 [prepare_database](../../agent-harness/tests/sqlite_fixture.py) 初始化临时测试文件，两条连接指向同一个文件，使用真实提交返回的 `run_id`，文中的 17 只是示例。
+[test_workflow_lease.py](../tests/workflow/test_workflow_lease.py) 包含 `WorkerStoreInitTests`、`NextStepTests` 和 `ClaimTests`。[RetryClaimTests](../tests/workflow/test_retry_claim.py) 用实际失败事务验证到期重领。测试用 [prepare_database](../tests/sqlite_fixture.py) 初始化临时文件，两条连接指向同一个文件，使用真实提交返回的 `run_id`，文中的 17 只是示例。
 
 | 实现到哪一步 | 先写的测试 | 观察什么 |
 | --- | --- | --- |

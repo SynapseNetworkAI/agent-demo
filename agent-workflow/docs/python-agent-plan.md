@@ -2,7 +2,7 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**第 06 题从 [ExecutionJournal.latest](execution-journal.md#latest) 继续。** 心跳、首次登记与成功确认已接入。对照[三组 SDK 故障回放](execution-journal.md#harness-replay)，先让 Workflow 记录准确的失败事实，再决定能否重试。按[七步手写顺序](execution-journal.md#journal-path)逐项调试。
+**第 06 题的 [Worker 接管与重试](execution-journal.md#adoption) 已接通。** 用[恢复测试](../tests/workflow/test_worker_recovery.py)复盘失租、失败重排、采纳成功。接下来按[学习路线](next-steps.md)实现受控工作区的 `CandidateReader.find`，给真实任务提供独立的候选证据。
 
 <a id="worker-path"></a>
 
@@ -25,10 +25,10 @@
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
 | 11a | [ExecutionJournal.latest](execution-journal.md#latest) | 仅按工单和步骤查最近的尝试。两条 `LatestTests` 通过，能解释空行与空字段的区别 |
 | 11b | [解析 DeepSeek 事件](execution-journal.md#harness-replay) → [统一失败对象](execution-journal.md#failure-evidence) | 能识别中途失败后成功的 429 和终止本轮的 401。模型内部重试不增加 Workflow 尝试数 |
-| 11c | [ExecutionJournal.record_failure](execution-journal.md#failure-transaction) | 先验证暂停、阻塞、票据和回滚。延迟重排留到 12b |
+| 11c | [ExecutionJournal.record_failure](execution-journal.md#failure-transaction) | 验证暂停、阻塞、延迟重排、过期票据与事务回滚。能解释为何不扣 `retries_left` |
 | 12a | [RecoveryManager.decide](execution-journal.md#decisions) | 用执行凭据和预算区分首次执行、采纳、暂停、阻塞与可重试，无需询问模型 |
-| 12b | [RetryPolicy.next_retry_at](execution-journal.md#retry-clock) | 完成退避时间计算和 11c 的重排分支。`PolicyTests` 和 `FailureTests` 两组通过 |
-| 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 先验证重领和成功采纳，再接通 `run_once`。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
+| 12b | [RetryPolicy.next_retry_at](execution-journal.md#retry-clock) | 观察 11c 如何按尝试序号计算下次可领取时间，验证整秒边界 |
+| 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 从 `run_once` 验证重领和成功采纳。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
 | 13 | `PollingWorker.run_forever` | 已实现串行调度，运行 [PollingWorkerTests](../tests/workflow/test_worker_outcomes.py) 观察停止信号、空闲等待和故障退避 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
 | 15 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
@@ -56,7 +56,7 @@
 
 ## 一张图串起两个循环
 
-下图是目标流程，展示自研 SDK 作为内层循环的情况。当前接管后先暂停。心跳、恢复和延迟重试的并发细节见[第 06 题](workflow-recovery.md#recovery)。
+下图是目标流程，展示自研 SDK 作为内层循环的情况。当前已接通执行恢复，接管后先核对最近一次尝试。心跳、恢复和延迟重试的并发细节见[第 06 题](workflow-recovery.md#recovery)。
 
 ```mermaid
 flowchart TD
@@ -70,7 +70,11 @@ flowchart TD
     W -->|领取并核对成功| Lease["启动心跳"]
     Lease -->|首次领取| Budget{"还有执行尝试预算吗"}
     Lease -->|接管或重试| Recover{"核对上次尝试"}
-    Recover -->|已完成且证据匹配| N
+    Recover -->|已完成且证据匹配| Adopt{"停止心跳，adopt 通过吗"}
+    Adopt -->|是| Submit["finish 复核票据并补交候选"]
+    Adopt -->|否| Lost
+    Submit -->|成功| V
+    Submit -->|失租| Lost
     Recover -->|可以安全重做| Budget
     Recover -->|结果不明| Pause["准备暂停"]
     Budget -->|否| Block["准备受阻"]
@@ -86,7 +90,7 @@ flowchart TD
         C -->|Answer| F["追加最终回答，返回 EngineResult"]
     end
     F --> L["SDK 核对并保存本轮，返回 RunResult"]
-    L --> Receipt["确认本轮，首次绑定 SDK 返回的会话号"]
+    L --> Receipt["核实本步产物，保存回执与会话绑定"]
     Receipt --> N{"查到本步可信候选吗"}
     K -->|调用结果不明| Pause
     K -->|已证实可安全重试且有余额| Retry["准备延迟重试"]

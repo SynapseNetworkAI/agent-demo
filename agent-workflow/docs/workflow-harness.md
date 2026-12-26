@@ -115,18 +115,19 @@ sequenceDiagram
     S-->>A: session.id = sdk-90
     A->>J: begin，校验配置和租约，登记 STARTED
     Note over J: 首轮的 external_session_id 仍为空
-    opt DeepSeek 适配器
-        A->>J: check_before_input 再次复核租约
-    end
+    A->>J: check_before_input 再次复核租约
     A->>S: session.run(prompt)
     alt 得到匹配的完整回答
         S-->>A: RunResult
+        A->>A: 在写事务外核验本步候选提交
         A->>J: complete，重新检查执行权和句柄编号
-        Note over J: 同一事务写 COMPLETED，首次绑定 sdk-90
-        A->>A: 读取本步候选提交
+        Note over J: 同一事务写 COMPLETED 和可用引用，首次绑定 sdk-90
         A-->>W: AgentResult
         W->>W: 核对候选并提交步骤结果
-    else 异常、会话号错误、未完成或失租
+    else 已登记，输入后未取得可信回执
+        A-->>W: AttemptInterrupted
+        W->>J: 用最终有效票据提交失败证据
+    else 登记冲突或失租
         A-->>W: ExecutionInterrupted
         Note over W,J: 不覆盖正式绑定，不自动重放
     end
@@ -268,6 +269,6 @@ ORDER BY t.step_id, t.attempt_no;
 ```
 
 - SDK 已保存、日志尚为 STARTED 时，按 `sdk_session_id` 和原工作目录核实上次调用。会话库和工作流库不共享事务，不能把缺少回执当成没有执行。
-- 已有 COMPLETED 而步骤尚未提交时，保留绑定与凭据。Worker 对过期接管先暂停，不会自动重发。恢复策略仍需人工核对。
+- 已有 COMPLETED 而步骤尚未提交时，保留绑定与凭据。Worker 通过[采纳旧回执](execution-journal.md#adoption)补交已独立核实的结果，证据不足时暂停，不自动重发。
 - 旧文本时间库在停止 API 和 Worker 后运行 `../.venv/bin/python infra/init_db.py`，先备份再升级执行日志。未绑定任务不会自动重发。见[离线升级与恢复步骤](execution-journal.md)。
 - 练习入口见[下一步](next-steps.md)。[本地两轮测试](../tests/workflow/executor_lab.py) 在临时库构造修复步骤。[官方 SDK 回放](../tests/workflow/runtime_lab.py) 另启进程恢复会话。自动创建修复步骤、受控 Git 写入和 PR 交付仍需实现。

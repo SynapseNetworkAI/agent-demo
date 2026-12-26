@@ -158,12 +158,17 @@ class PollingWorkerTests(unittest.TestCase):
         self.stop = Mock(spec=Event)
 
     def test_only_idle_or_conflict_or_lost_waits(self):
-        outcomes = list(WorkerOutcome)
-        self.stop.is_set.side_effect = [False] * len(outcomes) + [True]
-        self.runner.run_once.side_effect = outcomes
-        self.worker.run_forever(self.stop)
-        self.assertEqual(self.runner.run_once.call_count, 6)
-        self.assertEqual(self.stop.wait.call_args_list, [call(0.25)] * 3)
+        # 分开断言每种结果。重试时间已写入队列，Worker 应立即寻找其他可做的步骤。
+        waiting = {WorkerOutcome.IDLE, WorkerOutcome.CLAIM_CONFLICT, WorkerOutcome.LEASE_LOST}
+        for outcome in WorkerOutcome:
+            with self.subTest(outcome=outcome):
+                self.runner.reset_mock()
+                self.stop.reset_mock()
+                self.stop.is_set.side_effect = [False, True]
+                self.runner.run_once.return_value = outcome
+                self.worker.run_forever(self.stop)
+                self.runner.run_once.assert_called_once_with("A")
+                self.assertEqual(self.stop.wait.call_args_list, [call(0.25)] if outcome in waiting else [])
 
     def test_invalid_wait_time_or_legacy_return_cannot_spin(self):
         for value in (0, -1, True, 0.1):

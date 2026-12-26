@@ -5,7 +5,7 @@
 | [权限和会话恢复](../src/agent_workflow/adapters/deepseek.py) | [workflow/test_harness.py](workflow/test_harness.py)、[workflow/runtime_lab.py](workflow/runtime_lab.py) | 创建及恢复权限、发送前复核、单次业务输入、真实 SDK 本地回放 |
 ## 第 06 题怎样测试执行日志
 
-在 `agent-workflow/` 下先运行默认回归中的[执行日志约束](workflow/test_execution_journal.py)，再按[手写顺序](../docs/execution-journal.md)运行 [journal_lab](workflow/journal_lab.py)。后者包含 15 个练习用例，尚未写完时预期失败，默认回归不执行它们。测试只使用临时数据库，不调用模型。
+在 `agent-workflow/` 下先运行默认回归中的[执行日志约束](workflow/test_execution_journal.py)，再按[手写顺序](../docs/execution-journal.md)运行 [journal_lab](workflow/journal_lab.py)。后者包含 15 个练习用例，需单独运行。默认回归包含[接管和失败分流](workflow/test_worker_recovery.py)及[跨 Worker 补交旧回执](workflow/test_harness.py)。测试只使用临时数据库，不调用模型。
 
 ```sh
 ../.venv/bin/python -m unittest tests.workflow.test_execution_journal tests.test_init_db -v

@@ -4,8 +4,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from .entities import AttemptFailure, Candidate, DeliveryOperation, VerificationReport, WorkflowRun, WorkflowStep
-from .errors import ExecutionInterrupted, ExecutorUnavailableError
+from .entities import (
+    AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, DeliveryOperation,
+    VerificationReport, WorkflowRun, WorkflowStep,
+)
+from .errors import ExecutionInterrupted, ExecutorUnavailableError, HarnessFailure
 
 
 class WorkerOutcome(StrEnum):
@@ -21,10 +24,11 @@ class WorkerOutcome(StrEnum):
     COMPLETED = "COMPLETED"            # 本步骤的成功结果已落库。
     BLOCKED = "BLOCKED"                # 已提交明确的受阻事件，例如缺少 Git 候选。
     PAUSED = "PAUSED"                  # 已记录暂停，需要核实是否有外部副作用。
+    RETRY_SCHEDULED = "RETRY_SCHEDULED"  # 已释放租约，等待 next_retry_at 到期后重新竞争。
 
 
-class AttemptInterrupted(ExecutionInterrupted):
-    """练习 3。已登记的尝试中断。适配器只描述事实，最终调度由持票的 Worker 决定。"""
+class AttemptInterrupted(HarnessFailure):
+    """已登记的尝试中断。适配器只描述事实，最终调度由持票的 Worker 决定。"""
 
     invocation_id: str  # begin 的返回值，不能用会话编号或正在处理的步骤编号替代。
     failure: AttemptFailure  # 仅携带可公开的分类和短句，不带 SDK 原始异常对象。
@@ -35,7 +39,20 @@ class AttemptInterrupted(ExecutionInterrupted):
         适配器尚未取得调用编号、失租或已有 COMPLETED 时不创建这个异常。
         run_once 须先捕获本子类，再捕获通用 ExecutionInterrupted。
         """
-        raise NotImplementedError("练习 3：携带本次调用编号和脱敏的失败事实")
+        failure.validate()
+        # Worker 用这两个字段定位本次登记。str(exc) 只给看板展示安全短句。
+        self.invocation_id = invocation_id
+        self.failure = failure
+        super().__init__(failure.error_message)
+
+    @classmethod
+    def unknown(cls, invocation_id: str, message: str, *,
+                code: AttemptErrorCode = AttemptErrorCode.INVALID_RECEIPT,
+                finish_reason: str | None = None) -> "AttemptInterrupted":
+        """业务输入可能已被处理。只带回已脱敏的事实，等待 Worker 停止心跳后再落库。"""
+        return cls(invocation_id, AttemptFailure(
+            status=AttemptStatus.UNKNOWN, error_code=code, error_message=message, finish_reason=finish_reason,
+        ))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -116,7 +133,7 @@ class WorkflowRunner(Protocol):
     """单个后台 Worker 的入口。先练习执行一步，无需在线程里编写无限循环。"""
 
     def run_once(self, worker: str) -> WorkerOutcome:
-        """尝试领取并处理一个步骤。区分空闲、竞争失败、失租和三种已提交结果。
+        """尝试领取并处理一个步骤。区分空闲、竞争失败、失租和四种已提交结果。
 
         用 WorkerStore 查任务与租约，按已开放的步骤类型选择执行器或验收器，
         再用 finish 提交证据。首轮 prompt 来自标题和验收条件，修复轮追加失败

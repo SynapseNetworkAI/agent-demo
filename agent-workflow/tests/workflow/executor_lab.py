@@ -12,7 +12,7 @@ from agent_harness.config import load_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.session.sqllite import SQLiteSessionStore
 from agent_workflow.workflow.executor import CandidateReader, EngineAgentExecutor
-from agent_workflow.workflow.runner import AgentResult, ExecutionInterrupted
+from agent_workflow.workflow.runner import AgentResult, ExecutionInterrupted, WorkerOutcome
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent
 from agent_workflow.workflow.turn_store import ExecutionConflict, ExecutionJournal
@@ -196,6 +196,29 @@ class EngineExecutorTests(ExecutorCase):
 
 
 class ProcessEngineTests(ExecutorCase):
+    def test_local_receipt_can_be_adopted_without_running_the_engine_twice(self):
+        # 真实引擎已保存两条消息，但 A 在提交工作流结果前退出。B 只读核对同一个 SHA。
+        self.model.decide.return_value = Answer("完成")
+        self.reader.find.return_value = replace(CANDIDATE, run_id=self.run_id)
+        first = self.runner._process(self.work)
+        runner_b = replace(self.runner, now_ms=lambda: self.work.ticket.lease_until)
+        self.assertIs(runner_b.run_once("B"), WorkerOutcome.COMPLETED)
+        self.assertEqual(self.store.get(self.run_id).steps[0].turn_id, first.turn_id)
+        self.assertEqual(self.reader.find.call_count, 2)
+        self.model.decide.assert_called_once()
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_git_read_failure_keeps_sdk_receipt_without_approval_to_replay(self):
+        self.model.decide.return_value = Answer("已完成")
+        self.reader.find.side_effect = OSError("无法读取工作区")
+        with self.assertRaisesRegex(OSError, "无法读取工作区"):
+            self.runner._process(self.work)
+        attempt = self.executor.journal.latest(self.run_id, self.step.step_id)
+        self.assertEqual((attempt.status, attempt.result_ref), ("COMPLETED", None))
+        runner_b = replace(self.runner, now_ms=lambda: self.work.ticket.lease_until)
+        self.assertIs(runner_b.run_once("B"), WorkerOutcome.PAUSED)
+        self.model.decide.assert_called_once()
+
     def test_answer_without_a_patch_blocks_the_step_but_keeps_the_turn(self):
         self.model.decide.return_value = Answer("已经修好了")
         self.reader.find.return_value = None

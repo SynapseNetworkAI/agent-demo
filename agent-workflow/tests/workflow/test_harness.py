@@ -126,6 +126,45 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual((verify.step_id, verify.status), ("verify-1", StepStatus.PENDING))
         reader.find.assert_called_once()
 
+    def test_crash_after_complete_recovers_same_candidate_without_resending_prompt(self):
+        run_id = submit_task(self.worker, "recover", now=1)
+        reader = Mock(spec=CandidateReader)
+        reader.find.return_value = Candidate(
+            run_id=run_id, step_id="execute-1", candidate_sha="a" * 40,
+            source_branch="agent/test", diff_ref="diff-1", created_at=50,
+        )
+        runner = replace(self.runner, executor=replace(self.executor, candidates=reader))
+        # A 的 SDK 成功回执已经提交，但进程在进入 finish 的写事务前退出。
+        with patch.object(self.worker, "finish", side_effect=RuntimeError("模拟进程退出")):
+            with self.assertRaisesRegex(RuntimeError, "模拟进程退出"):
+                runner.run_once("A")
+        first = self.executor.journal.latest(run_id, "execute-1")
+        self.assertEqual((first.finish_reason, first.result_ref), ("completed", "git:" + "a" * 40))
+        self.clock.return_value = self.worker.get(run_id).steps[0].lease_until
+        self.assertIs(runner.run_once("B"), WorkerOutcome.COMPLETED)
+        self.session.run.assert_called_once()
+        self.assertEqual(reader.find.call_count, 2)
+        self.assertEqual(self.executor.journal.latest(run_id, "execute-1"), replace(first, adopted_epoch=2))
+        snapshot = self.worker.get(run_id)
+        self.assertIs(snapshot.run.status, WorkflowState.VERIFYING)
+        self.assertEqual([s.step_id for s in snapshot.steps], ["execute-1", "verify-1"])
+        self.assertEqual(snapshot.steps[0].turn_id, first.turn_id)
+
+    def test_changed_candidate_pauses_without_adopting_or_calling_sdk_again(self):
+        work = self.claim()
+        reader = Mock(spec=CandidateReader)
+        original = Candidate(run_id=work.step.run_id, step_id=work.step.step_id, candidate_sha="a" * 40,
+                             source_branch="agent/test", diff_ref="diff-1", created_at=50)
+        reader.find.side_effect = [original, replace(original, candidate_sha="b" * 40)]
+        executor = replace(self.executor, candidates=reader)
+        executor.execute(work.snapshot.run, work.step, prompt="修复")
+        self.clock.return_value = work.ticket.lease_until
+        self.assertIs(replace(self.runner, executor=executor).run_once("B"), WorkerOutcome.PAUSED)
+        self.session.run.assert_called_once()
+        self.assertEqual(reader.find.call_count, 2)
+        self.assertIsNone(self.executor.journal.latest(work.step.run_id, work.step.step_id).adopted_epoch)
+        self.assertIsNone(self.worker.get(work.step.run_id).candidate)
+
     def test_followup_restores_same_session_instead_of_starting_another(self):
         work = self.claim()
         # 模拟一张已经绑定外部会话的卡。恢复时强制只读，不额外创建会话。
@@ -191,8 +230,20 @@ class ExecutorTests(unittest.TestCase):
             self.assertIn("HTTP 401", message)
             self.assertNotIn("429", message)
             self.assertNotIn("敏感", message)
-        # 本轮只接入步骤级暂停。ExecutionJournal.record_failure 仍由后续手写练习实现。
-        self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+        # 终态错误没有证明整轮工具都未执行。记录可排查的脱敏原因，不能盲目重试。
+        self.assertEqual(self.db.execute(
+            "SELECT status, retryable, error_message, finish_reason FROM workflow_agent_turns"
+        ).fetchone(), ("UNKNOWN", 0, step.error, "error"))
+
+    def test_transport_timeout_after_input_pauses_and_redacts_sensitive_data(self):
+        run_id = submit_task(self.worker, "timeout", now=1)
+        self.session.run.side_effect = TimeoutError("敏感请求原文")
+        self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
+        attempt = self.executor.journal.latest(run_id, "execute-1")
+        self.assertEqual((attempt.status, attempt.error_code, attempt.retryable), ("UNKNOWN", "TIMEOUT", False))
+        self.assertNotIn("敏感请求原文", attempt.error_message)
+        self.assertIs(self.runner.run_once("B"), WorkerOutcome.IDLE)
+        self.session.run.assert_called_once()
 
     def test_empty_text_has_its_own_failure_reason(self):
         work = self.claim()
