@@ -6,6 +6,7 @@
 
 import json
 import os
+import shutil
 import sqlite3
 import unittest
 from contextlib import closing
@@ -205,6 +206,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_official_runtime_writes_code_then_tests_in_separate_checkouts(self):
         """HTTP 受理后连续调度两步，模型端回放工具指令，其余使用真实 SDK、工作区和 Git。"""
+        zstd = shutil.which("zstd")
         http, run_id, requests, db, profile, _ = self.start_board(edit_files=True)
         origin = db.parent / "example"
         origin.mkdir()
@@ -224,3 +226,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(git(cache, "ls-tree", "--name-only", sha).splitlines(), ["calc.py", "test_calc.py"])
         self.assertFalse((origin / "calc.py").exists())
         self.assertFalse(list((profile.workspace_root / "runs").rglob("calc.py")))
+        if zstd:
+            # 在临时检出目录回收后查询真实 SDK 归档。两轮都从 1 开始，必须用各自的会话 ID。
+            before = requests.copy()
+            for index, step in enumerate(second["steps"][:2]):
+                turn = step["turn_id"]
+                with patch.dict(os.environ, {"PATH": str(Path(zstd).parent) + os.pathsep + os.defpath}):
+                    response = http.get(f"/api/tasks/{run_id}/turns/{turn}/messages")
+                self.assertEqual(response.status_code, 200)
+                lines = response.json()
+                self.assertEqual([m["role"] for m in lines], ["user", "assistant", "tool", "assistant"])
+                self.assertEqual("独立测试 Agent" in lines[0]["text"], index == 1)
+                self.assertEqual(lines[1]["call_id"], lines[2]["call_id"])
+                self.assertEqual(lines[1]["tool_name"], "write")
+                self.assertEqual(lines[-1]["text"], "OK")
+                self.assertNotIn("file_path", response.text)
+            self.assertEqual(requests, before)

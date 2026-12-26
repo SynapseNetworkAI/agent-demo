@@ -36,9 +36,13 @@ class TaskBoard(Protocol):
         """读取指定任务的增量时间线，只公开经过筛选的事件摘要。"""
         ...
 
+    def messages(self, run_id: int, turn_id: str, *, actor: str) -> list[MessageView]:
+        """先核实轮次属于当前用户的任务，再读该次 SDK 调用的脱敏消息。"""
+        ...
+
 
 class TaskService(TaskBoard, Protocol):
-    """工作流接入以后再实现审批、核对和会话脱敏，不强迫看板提前实现这些方法。"""
+    """审批与手动核对接口仍待接入。"""
 
     def decide(self, run_id: int, command: DecideTask, *, actor: str) -> TaskReceipt:
         """从 actor 确定审批人。交给仓储做原子核对，旧版本或旧候选应返回冲突。"""
@@ -46,8 +50,4 @@ class TaskService(TaskBoard, Protocol):
 
     def reconcile(self, run_id: int, command: ReconcileTask, *, actor: str) -> TaskReceipt:
         """登记一次对原交付的只读核对请求，远端查询交给后台步骤。"""
-        ...
-
-    def messages(self, run_id: int, turn_id: str, *, actor: str) -> list[MessageView]:
-        """先核对 turn_id 属于此任务的步骤，再用服务端查到的 session_id 读本轮原文并脱敏。"""
         ...

@@ -345,6 +345,8 @@ details > small {
 }
 .trace p {
   font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .draft {
   margin: 20px 0 0;

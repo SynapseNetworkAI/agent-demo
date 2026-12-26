@@ -1,28 +1,36 @@
 """看板应用服务。提交和重试均只入队，执行权始终由 Worker 领取。"""
 
+import logging
 from collections.abc import Callable
 from time import time_ns
 
 from fastapi import HTTPException
 
-from ..workflow.entities import TaskSpec, WorkflowRun, WorkflowStep
+from ..adapters.messages import TranscriptUnavailable, VisibleMessage
+from ..workflow.diagnostics import exception_trace
+from ..workflow.entities import TaskSpec, TurnReference, WorkflowRun, WorkflowStep
 from ..workflow.repository import Repository
 from ..workflow.recovery import RetryEvidence, manual_retry_allowed
 from ..workflow.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
 from ..workflow.state import WorkflowState
 from ..workflow.store import RunSnapshot
 from .schemas import (
-    CreateTask, DeliveryView, EventView, ReportView, RetryTask, StepView, TaskCard,
+    CreateTask, DeliveryView, EventView, MessageView, ReportView, RetryTask, StepView, TaskCard,
     TaskDetail, TaskPage, TaskReceipt,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class LocalTaskBoard:
     """本机单用户看板。注入存储实例，测试时可以安全指向独立数据库。"""
 
     def __init__(self, store: SQLiteTaskStore, *, repositories: tuple[str, ...] = (),
+                 read_turn: Callable[[TurnReference], list[VisibleMessage]] | None = None,
                  verify_paused: Callable[[RunSnapshot], RetryEvidence | None] = lambda _: None) -> None:
         self.store = store
+        self.read_turn = read_turn
         self.repositories = repositories
         self.verify_paused = verify_paused
 
@@ -101,3 +109,19 @@ class LocalTaskBoard:
         self._snapshot(run_id, actor)
         events = self.store.events(run_id, after_seq=after_seq, limit=limit)
         return [EventView.model_validate(event, from_attributes=True) for event in events]
+
+    def messages(self, run_id: int, turn_id: str, *, actor: str) -> list[MessageView]:
+        # 不接受前端传入的会话 ID 或文件路径，错配轮次与不存在的任务统一返回 404。
+        ref = self.store.find_turn(run_id, turn_id, actor=actor)
+        if ref is None:
+            raise HTTPException(404, "未找到可查看的执行轮次")
+        if self.read_turn is None:
+            raise HTTPException(503, "尚未配置会话读取器")
+        try:
+            # 此时任务库的读事务已经结束，读取其他存储不会占用工作流数据库的锁。
+            messages = self.read_turn(ref)
+        except TranscriptUnavailable as exc:
+            logger.error("读取会话失败 | run_id=%s，step_id=%s\n%s",
+                         run_id, ref.step_id, exception_trace(exc))
+            raise HTTPException(503, "无法读取本轮消息，请检查会话归档与服务端配置") from exc
+        return [MessageView.model_validate(message, from_attributes=True) for message in messages]

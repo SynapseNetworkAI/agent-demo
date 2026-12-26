@@ -20,11 +20,11 @@ class SessionConflictError(RuntimeError):
 class SQLiteSessionStore(SessionStore, AbstractContextManager["SQLiteSessionStore"]):
     """单连接存储。每次 save_turn 只为一轮问答开启写事务。"""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, read_only: bool = False) -> None:
         # 引擎传入已解析的路径。单独使用存储类时也遵循统一配置。
         if db_path is None:
             db_path = load_settings().session.database
-        self._db = open_database(db_path)
+        self._db = open_database(db_path, read_only=read_only)
 
     def has_turn(self, session_id: str, turn_id: str) -> bool:
         """通过 unique_turn_question 索引确认轮次已落库，无需加载整段对话。"""
@@ -32,6 +32,18 @@ class SQLiteSessionStore(SessionStore, AbstractContextManager["SQLiteSessionStor
             "SELECT 1 FROM messages WHERE session_id=? AND turn_id=? AND role='user'",
             (session_id, turn_id),
         ).fetchone() is not None
+
+    def read_turn(self, session_id: str, turn_id: str) -> tuple[tuple[int, Message], ...]:
+        """只查指定会话的一轮，保留全局位置，不加载回放用的 raw_message 和工具数据。"""
+        rows = self._db.execute("""
+            SELECT position, role,
+                   CASE WHEN role='tool' OR call_id IS NOT NULL THEN '' ELSE text END,
+                   call_id, tool_name
+            FROM messages WHERE session_id=? AND turn_id=? AND role <> 'system'
+            ORDER BY position
+        """, (session_id, turn_id))
+        return tuple((pos, Message(role, text, call_id, name, turn_id=turn_id))
+                     for pos, role, text, call_id, name in rows)
 
     def save_turn(self, session_id: str, turn_id: str, messages: tuple[Message, ...],
                   *, expected_position: int | None = None) -> None:

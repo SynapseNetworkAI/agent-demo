@@ -91,7 +91,7 @@ classDiagram
 | `POST /api/tasks/{run_id}/retry` | 已接通。原命令重发复用请求编号，后端核实后仅重新排队 |
 | `POST /api/tasks/{run_id}/decisions` | 待手写，目前返回 501 |
 | `POST /api/tasks/{run_id}/reconcile` | 待手写，目前返回 501 |
-| `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 待手写消息授权与脱敏，目前返回 501 |
+| `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 按步骤的轮次号查询脱敏消息。无可展示原文时显示空状态，读取失败时可重新查询 |
 
 状态名只在 [contracts.ts](../src/contracts.ts) 声明，卡片与详情复用 [domain.ts](../src/domain.ts) 中一份映射。列表每 15 秒重读，详情每 8 秒重读，事件序号变化后重新读取时间线。弹窗关闭时取消未完成的读取。表单失败后原样保留，修改输入后才换请求编号。
 

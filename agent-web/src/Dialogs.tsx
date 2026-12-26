@@ -328,6 +328,9 @@ function Messages({ id, turn }: { id: number; turn: string }) {
   const load = useCallback((signal: AbortSignal) => taskApi.turn(id, turn, signal), [id, turn])
   const { data, error, refresh } = useResource(load)
   if (!data || error) return <LoadState error={error} refresh={refresh} />
+  if (data.length === 0) {
+    return <p>未找到本轮可展示的会话原文。执行结果仍可在任务动态中查看。</p>
+  }
   return data.map((message) => (
     <div className="trace" key={message.position}>
       <b>

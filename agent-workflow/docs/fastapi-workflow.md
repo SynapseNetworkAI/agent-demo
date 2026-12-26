@@ -159,6 +159,28 @@ sequenceDiagram
 
 `422` 表示格式校验不通过。后续实现时，无权限返回 `403`，目标不存在返回 `404`，版本过期、候选改变、请求编号被不同内容复用返回 `409`。请求编号、操作编号和报告编号使用字母、数字、下划线或连字符。仓库使用预先登记的逻辑别名，实际分支也需由服务端校验。
 
+<a id="turn-messages"></a>
+
+### 从执行记录查看本轮消息
+
+打开看板中的「执行记录」，展开某个开发、写测试或修复步骤的「查看本轮消息」。浏览器从任务详情的 `steps[].turn_id` 取值，调用 [GET 消息接口](../src/agent_workflow/api/main.py)。查询过程不会启动 Worker，不会向模型发送请求，也不会修改执行状态。
+
+1. [find_turn](../src/agent_workflow/workflow/sqlite_tasks.py) 在同一条 SQL 中关联工单、执行步骤和已完成的调用。核对提交人、轮次、配置和代次。若旧成功已被新 Worker 采纳，用 `adopted_epoch` 核对步骤，仍按原 `epoch` 查找工作区来源。
+2. [消息读取器](../src/agent_workflow/adapters/messages.py) 按这次执行的 `harness_profile` 选取存储。开发和写测试可能各自从第 1 轮开始，必须使用对应记录的 `sdk_session_id`。工单最新的 `external_session_id` 无法代表过往的每个步骤。
+3. `local_v1` 通过 [AgentHarness.read_turn](../../agent-harness/src/agent_harness/harness/sdk.py) 只读查询自研会话库，保留原始消息位置。`ds_v1` 从 [DeepSeek v4 归档](../src/agent_workflow/adapters/deepseek_archive.py) 按 `external_turn` 定位完整的 `turn/start` 和 `turn/end`，以归档中的顺序作为位置。过滤后的序号可以不连续。
+4. 响应只展示用户输入、助手文本摘要和工具往返。工具请求与返回通过 `call_id` 配对。系统提醒、推理块、工具参数和原始工具输出不发送到浏览器。文本按常见凭据与本机路径规则遮盖，每条最多预览 2,000 个字符。
+
+| 返回值 | 含义 |
+| --- | --- |
+| `200` 和消息数组 | 正常读取，响应禁止缓存 |
+| `200 []` | 有执行记录，但找不到可展示的原文或缺少可定位的外部轮次。工作流库中的字符数无法还原对话 |
+| `404` | 任务或轮次不存在、不属于当前用户或未被步骤确认 |
+| `503` | 会话库不可用、归档损坏、超过大小限制、目录校验失败或缺少读取依赖。可查服务端脱敏堆栈 |
+
+DeepSeek 模式要求 API 能读取 Worker 的 `home_root` 并可执行 `zstd`。归档和解压后的内容均限制为 16 MiB。隔离代码目录可以回收，需要查阅历史时请保留任务的会话归档。自研模式需要安装 `local` 可选依赖，API 和 Worker 应使用同一份自研会话配置。
+
+在 `agent-workflow/` 执行 `../.venv/bin/python -m unittest tests.api.test_turn_messages -v`，可验证跨任务隔离、采纳旧结果、消息配对、脱敏和缺失归档等行为。
+
 ### 可粘贴到 Swagger 的创建请求
 
 ```json

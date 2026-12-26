@@ -1,0 +1,179 @@
+"""FastAPI 读取执行消息。任务库、SDK 会话与压缩归档都使用临时数据。"""
+
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from unittest import skipUnless
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from agent_workflow.api.main import app, database_path, local_actor
+from agent_workflow.config import load_settings
+from agent_workflow.workflow.state import WorkflowEvent
+from agent_workflow.workflow.store import StepResult
+from tests.workflow.test_execution_journal import JournalFixture
+
+
+class TurnFixture(JournalFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(app.dependency_overrides, {
+            database_path: lambda: self.path, local_actor: lambda: "tester",
+        }))
+        self.http = self.enterContext(TestClient(app))
+
+    def finish(self, sdk="sdk-A", *, external=None):
+        invocation = self.journal.begin(self.snapshot.run, self.step, sdk, "查磁盘", lambda: 3_000)
+        turn = self.journal.complete(self.snapshot.run, self.step, invocation,
+                                     session_id=sdk, turn_id=None if external else "sdk-turn",
+                                     external_turn=external, answer="完成", clock=lambda: 4_000)
+        # 即使没有可验收的提交，也能查看已经成功返回的 Agent 对话。
+        result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, turn_id=turn, error="未提交")
+        self.assertTrue(self.store.finish(self.ticket, result=result, now=5_000))
+        self.url = f"/api/tasks/{self.run_id}/turns/{turn}/messages"
+
+
+class MessageAccessTests(TurnFixture):
+    def test_forbidden_wrong_task_or_turn_does_not_read_storage(self):
+        self.finish()
+        with patch("agent_workflow.api.main.read_messages") as read:
+            for url in (self.url.replace("sdk-turn", "invalid"), self.url.replace("/1/", "/999/")):
+                self.assertEqual(self.http.get(url).status_code, 404)
+            app.dependency_overrides[local_actor] = lambda: "stranger"
+            self.assertEqual(self.http.get(self.url).status_code, 404)
+            read.assert_not_called()
+
+    def test_completed_invocation_not_yet_accepted_is_private(self):
+        turn = self.complete(self.begin())
+        self.assertEqual(self.http.get(f"/api/tasks/{self.run_id}/turns/{turn}/messages").status_code, 404)
+
+    def test_only_a_verified_adoption_may_link_an_older_epoch(self):
+        self.finish()
+        with self.db:
+            self.db.execute("UPDATE workflow_steps SET epoch=2")
+        with patch("agent_workflow.api.main.read_messages", return_value=[]) as read:
+            self.assertEqual(self.http.get(self.url).status_code, 404)
+            read.assert_not_called()
+            with self.db:
+                self.db.execute("UPDATE workflow_agent_turns SET adopted_epoch=2")
+            self.assertEqual(self.http.get(self.url).status_code, 200)
+            self.assertEqual(read.call_args.args[1].epoch, 1)
+
+    def test_local_reads_only_saved_turn_without_raw_data(self):
+        from agent_harness import AgentHarness
+        from agent_harness.config import load_settings as local_settings
+        from agent_harness.contracts import Message
+        from agent_harness.session.sqllite import SQLiteSessionStore
+        from tests.config_fixture import prepare_session_database
+
+        self.finish()
+        db = self.path.with_name("conversation.sqlite3")
+        prepare_session_database(db)
+        with SQLiteSessionStore(db) as store:
+            store.save_turn("sdk-A", "old", (Message("user", "旧问题", turn_id="old"),
+                                            Message("assistant", "旧回答", turn_id="old")))
+            store.save_turn("sdk-A", "sdk-turn", (
+                Message("user", "查磁盘\nDEEPSEEK_API_KEY=private", turn_id="sdk-turn"),
+                Message("assistant", "private", "c1", "disk", raw_message="private", turn_id="sdk-turn"),
+                Message("tool", "private", "c1", "disk", turn_id="sdk-turn"),
+                Message("assistant", "完成 /Users/private/src", raw_message="private", turn_id="sdk-turn"),
+            ))
+        settings = local_settings()
+        sdk = AgentHarness(settings=replace(settings, session=replace(settings.session, database=db)))
+        # 模拟任务已切换到其他 SDK 会话，详情仍须使用原步骤保存的 sdk_session_id。
+        with self.db:
+            self.db.execute("UPDATE workflow_runs SET external_session_id='newer'")
+        with patch("agent_harness.AgentHarness", return_value=sdk):
+            response = self.http.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        data = response.json()
+        self.assertEqual([m["position"] for m in data], [2, 3, 4, 5])
+        self.assertEqual([m["role"] for m in data], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual([m["call_id"] for m in data], [None, "c1", "c1", None])
+        self.assertIn("查磁盘", data[0]["text"])
+        self.assertIn("完成", data[-1]["text"])
+        for hidden in ("private", "旧问题", "旧回答", "raw_message", "sdk-A"):
+            self.assertNotIn(hidden, response.text)
+
+
+@skipUnless(shutil.which("zstd"), "DeepSeek 归档测试使用本地 zstd")
+class DeepSeekMessagesTests(TurnFixture):
+    def setUp(self):
+        super().setUp()
+        root = self.path.resolve().parent
+        settings = load_settings()
+        profile = replace(settings.profile("ds_v1"), home_root=root/"homes", workspace_root=root/"work")
+        self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=replace(
+            settings, default_profile="local_v1", profiles={profile.name: profile})))
+        sid, sdk = self.snapshot.run.session_id, "session-" + "b"*32
+        self.finish(sdk, external=2)
+        with self.db:
+            for table in ("workflow_runs", "workflow_agent_turns"):
+                self.db.execute(f"UPDATE {table} SET harness_profile=?", (profile.name,))
+        self.file = profile.home_root/sid/"sessions"/"project"/sdk/"session.v4.jsonl.zstd"
+        self.file.parent.mkdir(parents=True)
+        self.header = dict(type="session", version=4, id=sdk, isSeeded=False,
+                           cwd=str(profile.workspace_root/"runs"/sid/"execute-1-e1-xyz"/"source"))
+        self.events = [
+            dict(type="turn/start", data=dict(turn=1)),
+            dict(type="user/message", data=dict(source=dict(kind="user"), content=[dict(type="text", text="旧问题")])),
+            dict(type="turn/end", data=dict(turn=1, reason=dict(kind="completed"))),
+            dict(type="turn/start", data=dict(turn=2)),
+            dict(type="user/message", data=dict(source=dict(kind="user"), content=[dict(type="text", text="查磁盘")])),
+            dict(type="user/message", data=dict(source=dict(kind="runtime-context"),
+                                               content=[dict(type="text", text="private")])),
+            dict(type="assistant/message", data=dict(turn=2, message=dict(content=[
+                dict(type="reasoning", text="private"), dict(type="tool-call", arguments="private")]))),
+            dict(type="tool/call", data=dict(turn=2, callId="c1", name="disk", arguments="private")),
+            dict(type="tool/result", data=dict(turn=2, message=dict(toolCallId="c1", content="private"))),
+            dict(type="assistant/message", data=dict(turn=2, message=dict(content=[
+                dict(type="text", text="完成\nAuthorization: Bearer private")]))),
+            dict(type="turn/end", data=dict(turn=2, reason=dict(kind="completed"))),
+        ]
+
+    def write(self):
+        data = "\n".join(json.dumps(event) for event in [self.header, *self.events])
+        self.file.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data.encode()))
+
+    def test_only_requested_turn_and_no_private_blocks(self):
+        self.write()
+        before = self.store.get(self.run_id)
+        response = self.http.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual([m["role"] for m in data], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual([m["call_id"] for m in data], [None, "c1", "c1", None])
+        self.assertEqual([m["position"] for m in data], [4, 7, 8, 9])
+        self.assertNotIn("旧问题", response.text)
+        self.assertNotIn("private", response.text)
+        self.assertIn("完成", response.text)
+        self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_missing_history_does_not_fabricate_messages(self):
+        response = self.http.get(self.url)
+        self.assertEqual((response.status_code, response.json()), (200, []))
+
+    def test_mismatched_corrupt_or_unfinished_archive_never_leaks_partial_messages(self):
+        with self.assertLogs("agent_workflow.api.board", level="ERROR") as logs:
+            self.file.write_bytes(b"private")
+            self.assertEqual(self.http.get(self.url).status_code, 503)
+            for key in ("id", "cwd"):
+                old = self.header[key]
+                self.header[key] = "private"
+                self.write()
+                self.assertEqual(self.http.get(self.url).status_code, 503)
+                self.header[key] = old
+            self.events.pop()
+            self.write()
+            self.assertEqual(self.http.get(self.url).status_code, 503)
+        self.assertNotIn("private", str(logs.output).replace("/private/", "/"))
+
+    def test_symlink_to_other_file_is_rejected(self):
+        self.write()
+        other = self.file.rename(self.path.with_name("other.zstd"))
+        self.file.symlink_to(other)
+        with self.assertLogs("agent_workflow.api.board", level="ERROR"):
+            self.assertEqual(self.http.get(self.url).status_code, 503)

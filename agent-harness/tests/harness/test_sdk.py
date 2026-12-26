@@ -5,12 +5,33 @@ from inspect import signature
 from unittest.mock import Mock
 
 from agent_harness.config import load_settings
-from agent_harness.contracts import Model
+from agent_harness.contracts import Message, Model
 from agent_harness import AgentHarness, FinishReason, Harness, RunResult
+from agent_harness.session.sqllite import SQLiteSessionStore
 from tests.config_fixture import ConfigTestCase
+from tests.sqlite_fixture import prepare_database
 
 
 class HarnessContractTests(ConfigTestCase):
+    def test_read_turn_keeps_session_positions_and_omits_tool_payloads(self):
+        prepare_database(self.db)
+        with SQLiteSessionStore(self.db) as store:
+            store.save_turn("a", "first", (Message("user", "问题", turn_id="first"),
+                                           Message("assistant", "回答", turn_id="first")))
+            store.save_turn("a", "second", (
+                Message("user", "查磁盘", turn_id="second"),
+                Message("assistant", "参数", "c", "disk", raw_message="协议原文", turn_id="second"),
+                Message("tool", "详细结果", "c", "disk", turn_id="second"),
+                Message("assistant", "完成", turn_id="second"),
+            ))
+        sdk = AgentHarness(settings=load_settings(self.path))
+        self.assertEqual(sdk.read_turn("b", "second"), ())
+        lines = sdk.read_turn("a", "second")
+        self.assertEqual([p for p, _ in lines], [2, 3, 4, 5])
+        self.assertEqual([m.text for _, m in lines], ["查磁盘", "", "", "完成"])
+        self.assertTrue(all(m.raw_message is None for _, m in lines))
+        self.sdk.assert_not_called()
+
     def test_result_is_an_immutable_conversation_snapshot(self):
         result = RunResult(session_id="s17", turn_id="t2", final_response="检查完毕",
                            finish_reason=FinishReason.COMPLETED)

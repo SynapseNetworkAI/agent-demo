@@ -14,7 +14,7 @@ from ..db_time import TIME_COLUMNS, db_time, unix_ms
 from .entities import (
     AgentAttempt, AttemptErrorCode, AttemptStatus, Approval, Candidate, CheckResult, Decision, DeliveryOperation, DeliveryStatus,
     OutboxEvent, StepKind, StepPurpose, StepStatus, TaskSpec, VerificationReport, Verdict, WorkflowRun,
-    WorkflowStep,
+    TurnReference, WorkflowStep,
 )
 from .errors import WorkflowDataError
 from .recovery import RetryEvidence, manual_retry_allowed
@@ -227,6 +227,27 @@ class SQLiteTaskStore:
             failed = self._latest(db, run_id, steps[-1].step_id)
         return RunSnapshot(run=run, steps=steps, candidate=candidate, report=report,
                            approval=approval, operation=operation, last_seq=last_seq, failed_attempt=failed)
+
+    def find_turn(self, run_id: int, turn_id: str, *, actor: str) -> TurnReference | None:
+        """一次查询同时核对任务归属、步骤和回执，避免用别人的 turn_id 读取会话。
+
+        开发、写测试和修复可能各自创建 SDK 会话，不能用工单上最新的 external_session_id。
+        只允许读取已被步骤采纳的结果。接管时日志保留原 epoch，另记 adopted_epoch。
+        """
+        with self._transaction() as db:
+            row = db.execute("""
+                SELECT r.session_id, t.step_id, t.epoch, t.turn_id, t.harness_profile,
+                       t.sdk_session_id, t.external_turn
+                FROM workflow_runs r
+                JOIN workflow_steps s ON s.run_id = r.run_id
+                JOIN workflow_agent_turns t ON t.run_id = s.run_id AND t.step_id = s.step_id
+                     AND t.turn_id = s.turn_id AND coalesce(t.adopted_epoch, t.epoch) = s.epoch
+                WHERE r.run_id = ? AND r.submitted_by = ? AND s.turn_id = ?
+                  AND s.kind = 'EXECUTE' AND s.status IN ('SUCCEEDED', 'FAILED')
+                  AND t.status = 'COMPLETED' AND t.harness_profile = r.harness_profile
+                  AND t.sdk_session_id IS NOT NULL
+            """, (run_id, actor, turn_id)).fetchone()
+        return TurnReference(**row) if row else None
 
     def events(self, run_id: int, *, after_seq: int, limit: int) -> tuple[OutboxEvent, ...]:
         """只读取时间线，不投递、不标记已消费。"""

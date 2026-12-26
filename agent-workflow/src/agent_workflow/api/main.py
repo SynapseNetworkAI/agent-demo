@@ -9,10 +9,11 @@ import sqlite3
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from ..adapters.deepseek_archive import verify_paused
+from ..adapters.messages import read_messages
 from ..config import get_settings
 from ..workflow.diagnostics import exception_trace
 from ..workflow.sqlite_tasks import SQLiteTaskStore
@@ -52,6 +53,7 @@ def database_path() -> Path:
 def get_board(path: Annotated[Path, Depends(database_path)]) -> TaskBoard:
     settings = get_settings()
     return LocalTaskBoard(SQLiteTaskStore(path, profile=settings.default_profile),
+                          read_turn=lambda ref: read_messages(settings, ref),
                           repositories=settings.slugs, verify_paused=lambda snapshot: verify_paused(snapshot, settings))
 
 
@@ -140,10 +142,13 @@ def task_events(
 
 
 @router.get("/{run_id}/turns/{turn_id}/messages", response_model=list[MessageView],
-            responses=NOT_FOUND | PENDING, summary="查看一次 Agent Loop 的消息")
-def turn_messages(run_id: RunId, turn_id: Identifier) -> list[MessageView]:
-    """只展示指定轮次的脱敏消息，按 position 排序，用 call_id 关联工具请求和结果。"""
-    raise HTTPException(501, "待接入 TaskService.messages")
+            responses=NOT_FOUND | {503: {"description": "会话存储或归档暂不可读"}},
+            summary="查看一次 Agent Loop 的消息")
+def turn_messages(run_id: RunId, turn_id: Identifier, board: Board, actor: Actor,
+                  response: Response) -> list[MessageView]:
+    """返回此轮的脱敏消息，按 position 排序，call_id 关联工具往返。无可用历史时返回空数组。"""
+    response.headers["Cache-Control"] = "no-store"
+    return board.messages(run_id, turn_id, actor=actor)
 
 
 # 先定义完所有路由再挂载，确保 OpenAPI 中包含完整的接口清单。

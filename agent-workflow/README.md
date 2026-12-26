@@ -41,6 +41,8 @@ gh auth status --hostname github.com
 
 **模型配置与重试**　`ds_v1.model` 使用 `GET /models` 返回的精确 ID，例如 `deepseek-flash`。领取前检查失败，修正配置后再次运行 Worker 即可。已被明确拒绝的步骤，按[手动重试流程](docs/execution-journal.md#manual-retry)在原任务弹窗确认。重试保留已有调用记录，不会自动启动 Worker。
 
+**查看本轮消息**　在任务详情中展开「执行记录」。DeepSeek 模式需要 API 能访问 Worker 保存的 `home_root` 归档，并安装 `zstd`。自研模式由 SDK 只读查询会话库。详见[消息查询与脱敏](docs/fastapi-workflow.md#turn-messages)。
+
 排查故障时看 [PyCharm 中的异常堆栈](docs/workflow-worker.md#traceback)。本地日志显示文件、行号和函数名。任务看板和数据库只保留脱敏原因。
 
 [执行器配置](config/application.toml)中的 `ds_v1` 使用 `workspace-write`，工具编辑本次检出的副本，由 Worker 生成提交。`local_v1` 当前缺少文件编辑工具，适合验证 SDK 和对话。自定义配置省略权限时仍使用只读模式。

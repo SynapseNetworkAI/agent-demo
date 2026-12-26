@@ -183,6 +183,19 @@ class AttemptFailure:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class TurnReference:
+    """只读消息所需的关联键。由服务端从已确认的执行记录中取得。"""
+
+    session_id: str         # 工单会话，限定 DeepSeek 归档目录。
+    step_id: str            # 用于校验当时执行的工作区。
+    epoch: int              # 原执行代次。接管后仍从原执行的会话读取。
+    turn_id: str            # 前端使用的轮次编号，自研 SDK 也按它查询。
+    harness_profile: str    # 执行时的配置，不能改用当前默认配置。
+    sdk_session_id: str     # 每个步骤可使用不同的 SDK 会话。
+    external_turn: int | None  # DeepSeek 同一 SDK 会话内的轮次序号。
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AgentAttempt:
     """workflow_agent_turns 的一行。按任务、步骤和登记代次定位，时间对外用毫秒。"""
 
