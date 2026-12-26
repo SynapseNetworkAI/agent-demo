@@ -141,6 +141,17 @@ dialog.task-modal {
 .task-modal .meta > span {
   min-width: 0;
 }
+.detail .failure-reason {
+  margin-top: 16px;
+  border-left: 3px solid #f3b56c;
+  overflow-wrap: anywhere;
+}
+.detail .failure-reason strong {
+  color: #f3c182;
+}
+.detail .failure-reason p {
+  margin: 6px 0 0;
+}
 .dialog-top,
 footer,
 .confirm {
@@ -368,22 +379,33 @@ details > small {
 .help p {
   margin-top: 16px;
 }
-@media (max-width: 1210px) {
+/* 桌面保持五列，窄屏先压缩间距，再切换到双列或单列。 */
+@media (min-width: 1021px) and (max-width: 1300px) {
   .shell {
     padding-inline: 24px;
-  }
-  .board {
-    gap: 12px;
   }
   .column {
     padding-inline: 8px;
   }
-  .task {
+  .column .task {
     padding: 14px 12px;
   }
+  .column .time svg {
+    display: none;
+  }
+  .column .meta {
+    font-size: 11px;
+    gap: 5px;
+  }
+  .column .agent {
+    gap: 4px;
+  }
+}
+@media (max-width: 1210px) {
   .list .task {
     grid-template-columns: 85px minmax(135px, 1fr) 145px 97px 212px;
     gap: 9px;
+    padding: 14px 12px;
   }
   .list .labels {
     gap: 5px;

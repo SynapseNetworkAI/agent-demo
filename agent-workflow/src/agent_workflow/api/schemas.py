@@ -18,7 +18,7 @@ RunId = Annotated[int, Field(gt=0, description="任务编号，对应看板 Task
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
 CommitSha = Annotated[str, Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$",
                                  description="完整的小写提交 SHA，不能只传展示用的缩写")]
-Action = Literal["APPROVE", "REJECT", "RECONCILE"]
+Action = Literal["APPROVE", "REJECT", "RECONCILE", "RETRY"]
 
 
 class Command(BaseModel):
@@ -46,6 +46,10 @@ class VersionedCommand(Command):
     """用户看见的快照可能已经过期。写入时必须使用带版本条件的更新。"""
 
     expected_version: int = Field(gt=0, strict=True, description="最近一次读取详情时的 version")
+
+
+class RetryTask(VersionedCommand):
+    """重试当前失败的执行步骤。步骤、尝试、权限和配置均由服务端从快照恢复。"""
 
 
 class DecideTask(VersionedCommand):
@@ -84,6 +88,7 @@ class TaskCard(BaseModel):
     version: int
     updated_at: int = Field(description="最近更新的 UTC Unix 毫秒")
     step: str | None = None
+    step_status: StepStatus | None = None
     error: str | None = None
 
 

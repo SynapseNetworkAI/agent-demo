@@ -11,37 +11,13 @@ from deepseek_harness.errors import HarnessError
 from deepseek_harness_runtime import resolve_bundled_launch_args
 
 from ..config import DeepSeekProfile, PermissionMode
-from ..workflow.entities import AttemptErrorCode, WorkflowRun, WorkflowStep
+from ..workflow.entities import WorkflowRun, WorkflowStep
 from ..workflow.errors import ConfigurationError, HarnessFailure
 from ..workflow.executor import CandidateReader, confirm_result, interrupted_input
 from ..workflow.health import check_model_service
 from ..workflow.runner import AgentResult, AttemptInterrupted, HealthCheckResult
 from ..workflow.turn_store import ExecutionJournal
-
-
-def _failure_reason(result: RunResult) -> tuple[str, str]:
-    """只读取最终 turn/end 的安全字段。中途重试的错误不能代表最后结果。
-
-    返回值会出现在看板和日志中。禁止拼接模型正文、错误原文、请求头或整个事件。
-    此处只解释原因，不修改执行日志或推断本次输入能否重发。
-    """
-    allowed = ("error", "cancelled", "canceled", "interrupted", "timeout", "failed", "max_steps")
-    finish_reason = result.finish_reason if result.finish_reason in allowed else "unknown"
-    reason = finish_reason
-    for event in reversed(result.events):
-        if event.get("type") != "turn/end":
-            continue
-        data = event.get("data")
-        terminal = data.get("reason") if isinstance(data, dict) else None
-        error = terminal.get("error") if isinstance(terminal, dict) else None
-        if isinstance(error, dict):
-            code, status = error.get("code"), error.get("status")
-            if code in ("AUTH", "RATE_LIMIT", "TIMEOUT", "NETWORK", "PERMISSION_DENIED"):
-                reason += f"，错误码={code}"
-            if type(status) is int and 400 <= status <= 599:
-                reason += f"，HTTP {status}"
-        break
-    return finish_reason, reason
+from .deepseek_failure import describe_failure
 
 
 def _task_dir(root: Path, session_id: str) -> Path:
@@ -142,11 +118,8 @@ class DeepSeekHarnessExecutor:
             if result.session_id != session.id:
                 raise AttemptInterrupted.unknown(invocation, "DeepSeek 返回的会话编号与当前句柄不符")
             if result.finish_reason != "completed":
-                finish_reason, reason = _failure_reason(result)
-                # 单个模型请求失败不能排除本轮先前已经调用写工具。没有明确证明就暂停。
-                code = AttemptErrorCode.TIMEOUT if finish_reason == "timeout" else AttemptErrorCode.INTERRUPTED
-                raise AttemptInterrupted.unknown(invocation, f"DeepSeek 未完成，结束原因={reason}",
-                                                 code=code, finish_reason=finish_reason)
+                failure = describe_failure(result.events, result.finish_reason, self.profile.model)
+                raise AttemptInterrupted(invocation, failure)
             if not result.final_response or not result.final_response.strip():
                 raise AttemptInterrupted.unknown(invocation, "DeepSeek 最终回答为空")
             return confirm_result(

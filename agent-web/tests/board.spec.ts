@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
 import { receipt, WorkflowState } from '../src/contracts'
 
 async function screenshot(page: Page, name: string) {
@@ -49,6 +50,48 @@ async function submit(page: Page, form: Locator) {
 test.beforeEach(async ({ page }) => {
   await page.goto('/')
   await expect(page.getByText('本地服务')).toBeVisible()
+})
+
+test('修正配置后从失败详情手动重试，同一任务只重新排队一次', async ({ page }) => {
+  const title = '核实失败后重试'
+  const { created, dialog } = await submit(page, await openForm(page, title, '保留执行历史'))
+  await dialog.getByText('关闭详情').click()
+  execFileSync('../.venv/bin/python', ['-B', '-m', 'tests.reject_board_task', String(created.run_id)], {
+    cwd: '../agent-workflow',
+  })
+  await page.reload()
+  const failed = page.getByRole('region', { name: '失败', exact: true })
+  const waiting = page.getByRole('region', { name: '待执行' })
+  const card = page.getByRole('button', { name: `AG-${created.run_id} ${title}`, exact: true })
+  await expect(failed).toContainText(title)
+  await expect(page.getByRole('region', { name: '执行中' })).not.toContainText(title)
+  await expect(page.locator('.board > .column')).toHaveCount(5)
+  await expect(page.getByRole('region', { name: '待验收' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '需要审批' })).toHaveCount(0)
+  await expect(failed).toContainText('HTTP 400')
+  await screenshot(page, 'failed')
+  await card.click()
+  await expect(dialog.locator('.labels')).toContainText('失败')
+  await expect(dialog.locator('.failure-reason')).toContainText('HTTP 400')
+  await page.setViewportSize({ width: 390, height: 844 })
+  const retry = dialog.getByRole('button', { name: '手动重试' })
+  await retry.click()
+  await centered(page, dialog)
+  await expect(dialog.getByText(/确认已修正配置/)).toBeVisible()
+  const posted = page.waitForResponse((r) => r.url().endsWith(`/api/tasks/${created.run_id}/retry`))
+  await dialog.getByRole('button', { name: '确认', exact: true }).click()
+  const accepted = await posted
+  expect(accepted.status()).toBe(202)
+  expect(receipt.parse(await accepted.json()).session_id).toBe(created.session_id)
+  await expect(dialog.getByText(/手动重试已提交/)).toHaveCount(1)
+  await expect(dialog.locator('.labels')).toContainText('等待领取')
+  await expect(retry).toHaveCount(0)
+  await expect(dialog.locator('.events')).toContainText('HTTP 400')
+  await expect(dialog.locator('.failure-reason')).toHaveCount(0)
+  await dialog.getByText('关闭详情').click()
+  await expect(waiting).toContainText(title)
+  await expect(failed).not.toContainText(title)
+  await expect(card).toHaveCount(1)
 })
 
 test('拖选验收条件时在遮罩上松开鼠标，仍能继续填写', async ({ page }) => {

@@ -4,6 +4,8 @@
 
 任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness（默认只读，权限可配置）和使用独立会话库的自研 SDK。
 
+**从开发到草稿 PR**　先看[目标架构与流程图](docs/automated-development.md)，再做[本地 Git 工作区实验](docs/git-workspace-lab.md)。实验用真实 Git 和单元测试演练开发提交、补充测试、失败修复和复验，完全在临时目录内运行。
+
 ## 本地启动
 
 以下命令在 `agent-workflow/` 运行。首次同步会下载官方 Python 包和对应平台的运行时。可用 `AGENT_WORKFLOW_PYTHON` 指定已有环境中解释器的绝对路径。
@@ -30,6 +32,8 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ```
 
 正常启动 Worker 会在初始化执行器之前自动做一次[数据库预检](docs/workflow-worker.md#database-check)。预检失败时打印实际库路径及原因，进程以 `1` 退出。检查不会改表或自动升级。`--check-db` 和 `--check` 分别诊断数据库和模型，二者不能同时使用。
+
+**模型配置与重试**　`ds_v1.model` 使用 `GET /models` 返回的精确 ID，例如 `deepseek-flash`。领取前检查失败，修正配置后再次运行 Worker 即可。已被明确拒绝的步骤，按[手动重试流程](docs/execution-journal.md#manual-retry)在原任务弹窗确认。重试保留已有调用记录，不会自动启动 Worker。
 
 排查故障时看 [PyCharm 中的异常堆栈](docs/workflow-worker.md#traceback)。本地日志显示文件、行号和函数名。任务看板和数据库只保留脱敏原因。
 

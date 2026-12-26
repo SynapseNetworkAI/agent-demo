@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .entities import (
-    Approval, Candidate, DeliveryOperation, OutboxEvent, TaskSpec,
+    AgentAttempt, Approval, Candidate, DeliveryOperation, OutboxEvent, TaskSpec,
     VerificationReport, WorkflowRun, WorkflowStep,
 )
 from .state import WorkflowEvent, WorkflowState
@@ -37,6 +37,7 @@ class RunSnapshot:
     approval: Approval | None  # 当前候选的人工决定，未审批时为空。
     operation: DeliveryOperation | None  # 当前候选的交付记录，尚未登记交付意图时为空。
     last_seq: int  # 看板从这个位置之后拉取增量事件。
+    failed_attempt: AgentAttempt | None = None  # 末步失败时同一快照内的最新尝试，不直接暴露给浏览器。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

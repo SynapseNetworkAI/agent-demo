@@ -282,7 +282,10 @@ class DefaultWorkflowRunner:
 
         # 此处读事务已结束。检查失败抛 ExecutorUnavailableError，尚未修改任务或消耗尝试。
         # 其他 Worker 可能在检查期间抢到同一步，必须让 claim 重新读取时间并复查。
-        self.health.ensure_ready(self.executor)
+        # 人工重试沿用原步骤，曾经领取过且没有自动退避时间。此时即使刚刚探测过，
+        # 也要重新检查修正后的模型配置，不能凭上一次的缓存消耗新的尝试。
+        manual = step.status is StepStatus.PENDING and step.epoch > 0 and step.next_retry_at is None
+        self.health.ensure_ready(self.executor, force=manual)
         logger.info("_claim_one | claim 申请领取 run_id=%s，step_id=%s", step.run_id, step.step_id)
         ticket = self.store.claim(step.run_id, step.step_id, worker,
                                   now=self.now_ms(), ttl=self.policy.ttl_ms)

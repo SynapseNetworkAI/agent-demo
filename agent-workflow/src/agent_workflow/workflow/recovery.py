@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .entities import AgentAttempt, AttemptStatus
+from .entities import AgentAttempt, AttemptErrorCode, AttemptFailure, AttemptStatus, StepKind, StepStatus
+from .state import WorkflowState
+from .store import RunSnapshot
 
 
 class RecoveryAction(StrEnum):
@@ -50,6 +52,38 @@ class RetryPolicy:
         delay = self.delays_ms[min(attempt_no, len(self.delays_ms)) - 1]
         # next_retry_at 只保存整秒。9001 毫秒应存为 10000，恰好 9000 则保持原值。
         return ((now + delay + 999) // 1000) * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class RetryEvidence:
+    """旧记录核实后的新证据。绑定完整旧尝试，避免将别的调用的结论用于当前重试。"""
+
+    original: AgentAttempt
+    failure: AttemptFailure
+
+
+def manual_retry_allowed(snapshot: RunSnapshot, evidence: RetryEvidence | None = None) -> bool:
+    """详情页和写事务使用同一条规则。人工确认也不能越过次数限制、未知副作用或审批流程。"""
+    run, last = snapshot.run, snapshot.failed_attempt
+    if not snapshot.steps or last is None:
+        return False
+    step = snapshot.steps[-1]
+    if (step.kind is not StepKind.EXECUTE or step.status is not StepStatus.FAILED
+            or step.turn_id is not None or step.owner is not None or step.lease_until is not None
+            or any(s.status in (StepStatus.PENDING, StepStatus.RUNNING) for s in snapshot.steps)
+            or (last.run_id, last.step_id, last.epoch) != (run.run_id, step.step_id, step.epoch)
+            or last.harness_profile != run.harness_profile or last.retryable
+            or run.external_session_id not in (None, last.sdk_session_id)
+            or last.result_ref is not None or last.turn_id is not None
+            or not RetryPolicy.has_attempts_left(last.attempt_no, max_attempts=step.max_attempts)):
+        return False
+    if run.status is WorkflowState.BLOCKED and last.status is AttemptStatus.FAILED:
+        return last.error_code in (AttemptErrorCode.BEFORE_INPUT, AttemptErrorCode.SDK_REJECTED)
+    # 只有适配器从旧会话独立核实了首次拒绝，才允许将原来的 UNKNOWN 更正为 FAILED。
+    return (run.status is WorkflowState.EXECUTING and last.status is AttemptStatus.UNKNOWN
+            and last.error_code is AttemptErrorCode.INTERRUPTED and evidence is not None
+            and evidence.original == last and evidence.failure.status is AttemptStatus.FAILED
+            and evidence.failure.error_code is AttemptErrorCode.SDK_REJECTED)
 
 
 class RecoveryManager:

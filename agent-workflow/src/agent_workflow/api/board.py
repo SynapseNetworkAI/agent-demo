@@ -1,15 +1,17 @@
-"""看板应用服务。仅实现登记和读取，保持工作流的执行权与审批权在后端。"""
+"""看板应用服务。提交和重试均只入队，执行权始终由 Worker 领取。"""
 
+from collections.abc import Callable
 from time import time_ns
 
 from fastapi import HTTPException
 
-from ..workflow.entities import TaskSpec, WorkflowRun
-from ..workflow.sqlite_tasks import SQLiteTaskStore, SubmissionConflict
+from ..workflow.entities import TaskSpec, WorkflowRun, WorkflowStep
+from ..workflow.recovery import RetryEvidence, manual_retry_allowed
+from ..workflow.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
 from ..workflow.state import WorkflowState
 from ..workflow.store import RunSnapshot
 from .schemas import (
-    CreateTask, DeliveryView, EventView, ReportView, StepView, TaskCard,
+    CreateTask, DeliveryView, EventView, ReportView, RetryTask, StepView, TaskCard,
     TaskDetail, TaskPage, TaskReceipt,
 )
 
@@ -17,8 +19,10 @@ from .schemas import (
 class LocalTaskBoard:
     """本机单用户看板。注入存储实例，测试时可以安全指向独立数据库。"""
 
-    def __init__(self, store: SQLiteTaskStore) -> None:
+    def __init__(self, store: SQLiteTaskStore, *,
+                 verify_paused: Callable[[RunSnapshot], RetryEvidence | None] = lambda _: None) -> None:
         self.store = store
+        self.verify_paused = verify_paused
 
     def submit(self, command: CreateTask, *, actor: str) -> TaskReceipt:
         # 当前仅登记本项目。目标分支只作为任务输入保存，执行时仍需独立核对权限。
@@ -33,15 +37,18 @@ class LocalTaskBoard:
         return TaskReceipt.model_validate(run, from_attributes=True)
 
     @staticmethod
-    def _card(run: WorkflowRun) -> TaskCard:
+    def _card(run: WorkflowRun, step: WorkflowStep | None) -> TaskCard:
         # 显式按响应模型投影。列表不会包含会话、审批人、验收正文和工作区路径。
-        return TaskCard.model_validate(run, from_attributes=True)
+        card = TaskCard.model_validate(run, from_attributes=True)
+        if step:
+            card.step, card.step_status, card.error = step.step_id, step.status, step.error
+        return card
 
     def list_tasks(self, *, actor: str, status: WorkflowState | None, q: str | None,
                    offset: int, limit: int) -> TaskPage:
-        runs = self.store.list_runs(submitted_by=actor, status=status, q=q,
-                                    offset=offset, limit=limit + 1)
-        return TaskPage(items=[self._card(run) for run in runs[:limit]],
+        runs = self.store.list_cards(submitted_by=actor, status=status, q=q,
+                                     offset=offset, limit=limit + 1)
+        return TaskPage(items=[self._card(run, step) for run, step in runs[:limit]],
                         next_offset=offset + limit if len(runs) > limit else None)
 
     def _snapshot(self, run_id: int, actor: str) -> RunSnapshot:
@@ -54,10 +61,11 @@ class LocalTaskBoard:
         snapshot = self._snapshot(run_id, actor)
         run = snapshot.run
         steps = [StepView.model_validate(step, from_attributes=True) for step in snapshot.steps]
-        card = self._card(run)
-        if steps:
-            card.step = steps[-1].step_id
-            card.error = steps[-1].error
+        card = self._card(run, snapshot.steps[-1] if steps else None)
+        evidence = self.verify_paused(snapshot)
+        if evidence and steps:
+            # GET 只展示补充核实的结果，不改变历史数据。确认重试时再核实一次。
+            steps[-1].error = card.error = evidence.failure.error_message
         return TaskDetail(
             **card.model_dump(), session_id=run.session_id, criteria=run.criteria,
             repository=run.repository, target_branch=run.target_branch,
@@ -69,8 +77,22 @@ class LocalTaskBoard:
             delivery=DeliveryView.model_validate(snapshot.operation, from_attributes=True)
             if snapshot.operation else None,
             # diff_ref 是内部引用。工作区读取和人工授权尚待手写，先不开放任何交付动作。
-            diff=None, allowed_actions=[], last_seq=snapshot.last_seq,
+            diff=None, allowed_actions=["RETRY"] if manual_retry_allowed(snapshot, evidence) else [],
+            last_seq=snapshot.last_seq,
         )
+
+    def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:
+        snapshot = self._snapshot(run_id, actor)
+        # 取证可能涉及磁盘读取。只有提交人能触发，取证时不占用数据库写锁。
+        evidence = self.verify_paused(snapshot) if snapshot.run.version == command.expected_version else None
+        try:
+            version = self.store.retry(run_id, actor=actor, request_id=command.request_id,
+                                       expected_version=command.expected_version,
+                                       now=time_ns() // 1_000_000, evidence=evidence)
+        except RetryConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return TaskReceipt(run_id=run_id, session_id=snapshot.run.session_id,
+                           status=WorkflowState.EXECUTING, version=version)
 
     def events(self, run_id: int, *, actor: str, after_seq: int, limit: int) -> list[EventView]:
         self._snapshot(run_id, actor)

@@ -1,6 +1,6 @@
 """任务看板的 FastAPI 入口。运行 uv run uvicorn agent_workflow.api.main:app 后打开 /docs。
 
-本机单用户版开放任务提交和查询。审批、远端核对与消息脱敏接口留作手写练习。
+本机单用户版开放任务提交、查询和安全重试。审批、远端核对与消息脱敏接口留作手写练习。
 导入该模块不会连接数据库、启动 Worker、读取模型配置或执行建表脚本。
 """
 
@@ -12,6 +12,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from ..adapters.deepseek_archive import verify_paused
 from ..config import get_settings
 from ..workflow.diagnostics import exception_trace
 from ..workflow.sqlite_tasks import SQLiteTaskStore
@@ -20,7 +21,7 @@ from .board import LocalTaskBoard
 from .service import TaskBoard
 from .schemas import (
     CreateTask, DecideTask, EventView, Identifier, MessageView, ReconcileTask,
-    RunId, TaskDetail, TaskPage, TaskReceipt,
+    RetryTask, RunId, TaskDetail, TaskPage, TaskReceipt,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,9 @@ def database_path() -> Path:
 
 
 def get_board(path: Annotated[Path, Depends(database_path)]) -> TaskBoard:
-    return LocalTaskBoard(SQLiteTaskStore(path, profile=get_settings().default_profile))
+    settings = get_settings()
+    return LocalTaskBoard(SQLiteTaskStore(path, profile=settings.default_profile),
+                          verify_paused=lambda snapshot: verify_paused(snapshot, settings))
 
 
 def local_actor() -> str:
@@ -87,7 +90,7 @@ def list_tasks(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> TaskPage:
-    """只列出可见任务。状态筛选使用工作流枚举，前端再把九种状态分到四列。"""
+    """只列出可见任务。按工单阶段筛选，前端结合末步状态将卡片分列。"""
     return board.list_tasks(actor=actor, status=status, q=q, offset=offset, limit=limit)
 
 
@@ -96,6 +99,13 @@ def list_tasks(
 def task_detail(run_id: RunId, board: Board, actor: Actor) -> TaskDetail:
     """返回同一版本的步骤、差异、报告、操作权限与交付状态。"""
     return board.detail(run_id, actor=actor)
+
+
+@router.post("/{run_id}/retry", response_model=TaskReceipt, status_code=202,
+             responses=NOT_FOUND | CONFLICT, summary="修正配置后重新排队失败的执行步骤")
+def retry_task(run_id: RunId, command: RetryTask, board: Board, actor: Actor) -> TaskReceipt:
+    """提交人确认重试。由 Worker 重新执行模型预检，202 仅表示已成功排队。"""
+    return board.retry(run_id, command, actor=actor)
 
 
 @router.post("/{run_id}/decisions", response_model=TaskReceipt,

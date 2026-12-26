@@ -30,6 +30,25 @@ def response(text="完成", reason="completed", session_id="remote-17"):
                      events=[{"type": "turn/end", "data": {"turn": 7}}], notifications=[])
 
 
+def rejected_input(model: str, *, after_tool: bool = False) -> RunResult:
+    """回放官方 SDK 的首次请求拒绝。只改一处时序就应失去重放资格。"""
+    error = {"status": 400, "code": "INVALID_REQUEST", "message":
+             f"The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed {model}."}
+    result = response("不能公开的回答", "error")
+    stream = [{"type": "chunk", "chunk": {"type": "finish", "reason": {"kind": "error", "failure": error}}}]
+    result.events[:] = [
+        {"type": "turn/start", "data": {"turn": 1}},
+        {"type": "step/start", "data": {"turn": 1, "step": 1}},
+        {"type": "request/context", "data": {"model": model}},
+        {"type": "assistant/attempt", "data": {"turn": 1, "step": 1, "stream": stream}},
+        {"type": "step/end", "data": {"turn": 1, "step": 1}},
+        {"type": "turn/end", "data": {"turn": 1, "reason": {"kind": "error", "error": error}}},
+    ]
+    if after_tool:
+        result.events.insert(2, {"type": "tool/start", "data": {}})
+    return result
+
+
 class ExecutorTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -208,6 +227,30 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_called_once_with("修复")
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
+
+    def test_first_request_rejection_blocks_until_manual_retry(self):
+        run_id = submit_task(self.worker, "model", now=1)
+        self.session.run.return_value = rejected_input(self.profile.model)
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING"):
+            self.assertIs(self.runner.run_once("A"), WorkerOutcome.BLOCKED)
+        attempt = self.executor.journal.latest(run_id, "execute-1")
+        self.assertEqual((attempt.status, attempt.error_code, attempt.retryable),
+                         ("FAILED", "SDK_REJECTED", False))
+        self.assertIsNone(self.worker.next_step(now=9999999))
+        self.assertEqual(self.worker.get(run_id).steps[0].error, attempt.error_message)
+        self.assertEqual(self.worker.events(run_id, after_seq=2, limit=1)[0].detail, attempt.error_message)
+        for field in ("INVALID_REQUEST", "HTTP 400", self.profile.model, "模型"):
+            self.assertIn(field, attempt.error_message)
+        self.assertNotIn("不能公开", attempt.error_message)
+
+    def test_same_rejection_after_a_tool_is_uncertain(self):
+        run_id = submit_task(self.worker, "after-tool", now=1)
+        self.session.run.return_value = rejected_input(self.profile.model, after_tool=True)
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING"):
+            self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
+        attempt = self.executor.journal.latest(run_id, "execute-1")
+        self.assertEqual(attempt.status, "UNKNOWN")
+        self.assertIn("INVALID_REQUEST", attempt.error_message)
 
     def test_terminal_error_is_paused_without_exposing_raw_diagnostics(self):
         # SDK 内部可能先遇到 429，最后才遇到 401。只采用最后的终态，绝不写入原文。

@@ -3,6 +3,8 @@ import {
   AgentRole,
   DeliveryStatus,
   Priority,
+  StepKind,
+  StepStatus,
   TaskKind,
   Verdict,
   WorkflowState,
@@ -12,6 +14,7 @@ import {
   type TaskInput,
   type DecideTask,
   type ReconcileTask,
+  type RetryTask,
 } from './contracts'
 
 export const repository = 'agent-demo'
@@ -29,12 +32,19 @@ export const blank: TaskInput = {
 }
 
 export enum Lane {
-  Pending,
-  Working,
-  Review,
-  Done,
+  Pending = 'pending',
+  Working = 'working',
+  Failed = 'failed',
+  Review = 'review',
+  Done = 'done',
 }
-export const columns = ['待执行', '执行中', '待验收', '已完成'] as const
+export const columns: Record<Lane, string> = {
+  [Lane.Pending]: '待执行',
+  [Lane.Working]: '执行中',
+  [Lane.Failed]: '失败',
+  [Lane.Review]: '待验收',
+  [Lane.Done]: '已完成',
+}
 enum Phase {
   Submitted,
   Execute,
@@ -43,7 +53,7 @@ enum Phase {
   Deliver,
   Complete,
 }
-export const phases = ['提交', '执行', '验证', '验收', '草稿 PR'] as const
+export const phases = ['提交', '执行', '验收', '审批', '草稿 PR'] as const
 interface Presentation {
   lane: Lane
   label: string
@@ -54,11 +64,11 @@ interface Presentation {
 const states: Record<WorkflowState, Presentation> = {
   [WorkflowState.Pending]: { lane: Lane.Pending, label: '待执行', phase: Phase.Submitted },
   [WorkflowState.Executing]: { lane: Lane.Working, label: '执行中', phase: Phase.Execute },
-  [WorkflowState.Verifying]: { lane: Lane.Working, label: '自动验证', phase: Phase.Verify },
-  [WorkflowState.WaitingApproval]: { lane: Lane.Review, label: '待验收', phase: Phase.Review },
+  [WorkflowState.Verifying]: { lane: Lane.Review, label: '待验收', phase: Phase.Verify },
+  [WorkflowState.WaitingApproval]: { lane: Lane.Review, label: '待审批', phase: Phase.Review },
   [WorkflowState.Delivering]: { lane: Lane.Working, label: '创建草稿', phase: Phase.Deliver },
   [WorkflowState.Unknown]: { lane: Lane.Review, label: '待核对', phase: Phase.Deliver },
-  [WorkflowState.Blocked]: { lane: Lane.Review, label: '已阻塞', phase: null },
+  [WorkflowState.Blocked]: { lane: Lane.Failed, label: columns[Lane.Failed], phase: null },
   [WorkflowState.Ready]: { lane: Lane.Done, label: '已完成', phase: Phase.Complete },
   [WorkflowState.Cancelled]: { lane: Lane.Done, label: '已拒绝', phase: Phase.Review },
 }
@@ -74,8 +84,23 @@ export class Task<T extends CardData = CardData> {
   get code() {
     return Task.codeOf(this.id)
   }
-  get state() {
-    return states[this.data.status]
+  get state(): Presentation {
+    // 活动阶段可能保留原状态，但末步已经失败。核对中的远端操作和终态仍以工单为准。
+    const { status, step_status } = this.data
+    if (
+      step_status === StepStatus.Failed &&
+      (status === WorkflowState.Executing ||
+        status === WorkflowState.Verifying ||
+        status === WorkflowState.Delivering)
+    )
+      return states[WorkflowState.Blocked]
+    // 自动和手动重试共用 PENDING。旧错误仍可能保留，不能按 error 是否为空来分列。
+    if (status === WorkflowState.Executing && step_status === StepStatus.Pending)
+      return { lane: Lane.Pending, label: '等待领取', phase: Phase.Submitted }
+    return states[status]
+  }
+  get inReviewCenter() {
+    return this.state.lane === Lane.Review
   }
   get cancelled() {
     return this.data.status === WorkflowState.Cancelled
@@ -100,7 +125,14 @@ export class Task<T extends CardData = CardData> {
   }
 }
 
-export type Command = DecideTask | ReconcileTask
+export type Command = DecideTask | ReconcileTask | RetryTask
+
+// 三类命令的字段互斥。统一在这里确定弹窗文案和 API 路由需要的动作。
+export function commandAction(command: Command): Action {
+  if ('decision' in command) return command.decision
+  if ('operation_id' in command) return Action.Reconcile
+  return Action.Retry
+}
 
 export class TaskDetail extends Task<DetailData> {
   // 以此新建只复用表单内容，绝不复制旧任务的会话、状态、审批证据和请求编号。
@@ -112,6 +144,17 @@ export class TaskDetail extends Task<DetailData> {
   allows(action: Action) {
     const t = this.data
     if (!t.allowed_actions.includes(action)) return false
+    if (action === Action.Retry) {
+      // 失败列涵盖多个阶段。当前重试接口只能重排执行步骤，不能重发交付请求。
+      const step = t.steps.at(-1)
+      return (
+        (t.status === WorkflowState.Blocked || t.status === WorkflowState.Executing) &&
+        step?.kind === StepKind.Execute &&
+        step.status === StepStatus.Failed &&
+        step.step_id === t.step &&
+        t.step_status === StepStatus.Failed
+      )
+    }
     if (action === Action.Reconcile) {
       return t.status === WorkflowState.Unknown && t.delivery?.status === DeliveryStatus.Unknown
     }
@@ -129,6 +172,7 @@ export class TaskDetail extends Task<DetailData> {
   command(action: Action): Command {
     if (!this.allows(action)) throw new Error('当前任务不允许此操作')
     const base = { request_id: crypto.randomUUID(), expected_version: this.data.version }
+    if (action === Action.Retry) return base
     if (action === Action.Reconcile) {
       return { ...base, operation_id: this.data.delivery!.operation_id }
     }

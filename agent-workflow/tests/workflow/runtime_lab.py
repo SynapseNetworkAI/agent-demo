@@ -36,7 +36,7 @@ class LocalMessages(BaseHTTPRequestHandler):
         if self.path != "/models" or self.headers.get("Authorization") != "Bearer offline-test":
             self.send_error(403)
             return
-        body = json.dumps({"object": "list", "data": [{"id": "DeepSeek-V4.1-Flash-1214"}]}).encode()
+        body = json.dumps({"object": "list", "data": [{"id": "deepseek-flash"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -70,7 +70,7 @@ class LocalMessages(BaseHTTPRequestHandler):
 
 
 class RuntimeTests(unittest.TestCase):
-    def test_http_submit_run_once_and_resume_after_restart(self):
+    def start_board(self, *, reject_first: bool = False):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         # 仅记录方法和路径，区分领取前的 GET 与运行时自己的推理请求。
         requests: list[tuple[str, str]] = []
@@ -82,6 +82,16 @@ class RuntimeTests(unittest.TestCase):
 
             def do_POST(self):
                 requests.append(("POST", self.path))
+                # 先让列表预检通过，再模拟网关拒绝首个推理请求。确认重试后恢复正常。
+                if reject_first and requests.count(("POST", self.path)) == 1:
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"type": "error", "error": {
+                        "type": "invalid_request_error", "message": "private-diagnostics",
+                    }}).encode())
+                    return
                 super().do_POST()
 
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), RecordingMessages))
@@ -96,7 +106,7 @@ class RuntimeTests(unittest.TestCase):
         settings = load_settings()
         db = root / "test.sqlite3"
         prepare_database(db)
-        profile = replace(settings.profile("ds_v1"), home_root=root / "home",
+        profile = replace(settings.profile("ds_v1"), model="deepseek-flash", home_root=root / "home",
                           workspace_root=root / "work", request_timeout_seconds=15,
                           permission_mode=PermissionMode.READ_ONLY, health_check_enabled=True)
         settings = replace(settings, database=db, default_profile=profile.name, profiles={profile.name: profile})
@@ -111,6 +121,33 @@ class RuntimeTests(unittest.TestCase):
         })
         self.assertEqual(submitted.status_code, 202)
         run_id = submitted.json()["run_id"]
+        return http, run_id, requests, db, profile, endpoint
+
+    def test_first_rejection_manual_retry_and_fresh_claim(self):
+        http, run_id, requests, db, _, _ = self.start_board(reject_first=True)
+        url = f"/api/tasks/{run_id}"
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
+            main([])
+        detail = http.get(url).json()
+        self.assertEqual(detail["allowed_actions"], ["RETRY"])
+        self.assertIn("INVALID_REQUEST", detail["error"])
+        self.assertNotIn("private-diagnostics", str(detail) + str(logs.output))
+        command = {"request_id": "retry-1", "expected_version": detail["version"]}
+        self.assertEqual(http.post(url + "/retry", json=command).status_code, 202)
+        self.assertEqual(http.post(url + "/retry", json=command).status_code, 202)
+        self.assertEqual(requests.count(("POST", "/v1/messages")), 1)
+        main([])
+        self.assertEqual(requests.count(("POST", "/v1/messages")), 2)
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute("""
+                SELECT epoch, attempt_no, status FROM workflow_agent_turns ORDER BY attempt_no
+            """).fetchall()
+        self.assertEqual(rows, [(1, 1, "FAILED"), (2, 2, "COMPLETED")])
+        # SDK 已完成，当前练习没有 Git 候选。即便卡片同为 BLOCKED，也绝不能再发一次。
+        self.assertEqual(http.get(url).json()["allowed_actions"], [])
+
+    def test_http_submit_run_once_and_resume_after_restart(self):
+        http, run_id, requests, db, profile, endpoint = self.start_board()
         main([])  # 正常的队列查询和领取，不指定任务号。
         self.assertEqual(requests[0], ("GET", "/models"))
         # 本例不调用工具且模型一次成功。其他任务的 SDK 内部模型请求数可能更多。

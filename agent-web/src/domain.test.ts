@@ -4,6 +4,8 @@ import {
   AgentRole,
   Priority,
   TaskKind,
+  StepKind,
+  StepStatus,
   WorkflowState,
   receipt,
   taskInput,
@@ -22,6 +24,45 @@ it('每个后端状态都有对应列，未确认记录保留在验收中心', (
     expect(columns[task.state.lane]).toBeTruthy()
     if (status === WorkflowState.Unknown) expect(task.state.lane).toBe(Lane.Review)
   }
+})
+it('同一执行阶段根据步骤快照分列，旧的错误文案不会让重试中的任务留在失败列', () => {
+  const task = (step_status: StepStatus) =>
+    new Task({ ...card, status: WorkflowState.Executing, step_status, error: '上次失败' })
+  expect(task(StepStatus.Failed).state.lane).toBe(Lane.Failed)
+  expect(task(StepStatus.Failed).state.label).toBe('失败')
+  expect(task(StepStatus.Failed).inReviewCenter).toBe(false)
+  expect(task(StepStatus.Pending).state.lane).toBe(Lane.Pending)
+  expect(task(StepStatus.Running).state.lane).toBe(Lane.Working)
+  expect(new Task({ ...card, status: WorkflowState.Blocked }).state.lane).toBe(Lane.Failed)
+})
+it.each([WorkflowState.Executing, WorkflowState.Verifying, WorkflowState.Delivering])(
+  '%s 阶段的末步失败时，统一进入失败列',
+  (status) => {
+    const task = new Task({ ...card, status, step_status: StepStatus.Failed })
+    expect(task.state).toMatchObject({ lane: Lane.Failed, label: '失败' })
+    expect(task.inReviewCenter).toBe(false)
+  },
+)
+it('验收完成但修复次数耗尽时，即使验收步骤成功运行，任务仍失败', () => {
+  const blocked = new Task({ ...card, status: WorkflowState.Blocked, step_status: StepStatus.Succeeded })
+  expect(blocked.state.lane).toBe(Lane.Failed)
+  expect(blocked.state.label).toBe('失败')
+})
+it('等待核对、已交付和已拒绝有独立含义，不能仅凭上一步的失败判定任务失败', () => {
+  const task = (status: WorkflowState) => new Task({ ...card, status, step_status: StepStatus.Failed })
+  expect(task(WorkflowState.Unknown).state.label).toBe('待核对')
+  expect(task(WorkflowState.Ready).state.lane).toBe(Lane.Done)
+  expect(task(WorkflowState.Cancelled).state.label).toBe('已拒绝')
+})
+it('验收和人工审批共用一列，保留可搜索的审批标记', () => {
+  const verify = new Task({ ...card, status: WorkflowState.Verifying })
+  const approve = new Task({ ...card, status: WorkflowState.WaitingApproval })
+  expect(Object.values(columns)).toEqual(['待执行', '执行中', '失败', '待验收', '已完成'])
+  expect(verify.state.lane).toBe(Lane.Review)
+  expect(approve.state.lane).toBe(Lane.Review)
+  expect(approve.matches('待审批')).toBe(true)
+  expect(verify.inReviewCenter && approve.inReviewCenter).toBe(true)
+  expect(new Task({ ...card, status: WorkflowState.Unknown }).inReviewCenter).toBe(true)
 })
 it('编号和搜索复用任务对象', () => {
   const task = new Task({ ...card, status: WorkflowState.Pending })
@@ -90,4 +131,35 @@ it('只有服务端授权且当前候选与通过报告匹配，才能构造审�
     { report: null },
   ])
     expect(new TaskDetail({ ...row, ...update }).allows(Action.Approve)).toBe(false)
+})
+
+it('重试只接受后端授权的失败执行步骤，不复制会话或模型参数', () => {
+  const row = detail.parse({
+    ...card, status: WorkflowState.Blocked, session_id: 's1', retries_left: 1,
+    step: 'execute-1', step_status: StepStatus.Failed,
+    steps: [{ step_id: 'execute-1', status: StepStatus.Failed, kind: StepKind.Execute,
+              error: '模型 ID 不受支持', turn_id: null }],
+    candidate_sha: null, source_branch: null, diff: null, report: null, decision: null,
+    delivery: null, allowed_actions: [Action.Retry], last_seq: 3,
+  })
+  const task = new TaskDetail(row)
+  expect(task.command(Action.Retry)).toEqual({ expected_version: 1, request_id: expect.any(String) })
+  expect(task.state.label).toBe('失败')
+  expect(new TaskDetail({ ...row, status: WorkflowState.Executing }).allows(Action.Retry)).toBe(true)
+  for (const change of [
+    { allowed_actions: [] },
+    { steps: [] },
+    { status: WorkflowState.Ready },
+    { status: WorkflowState.Verifying },
+    { status: WorkflowState.Delivering },
+    { steps: [{ ...row.steps[0], kind: StepKind.Verify }] },
+    { steps: [{ ...row.steps[0], kind: StepKind.Reconcile }] },
+    { steps: [{ ...row.steps[0], kind: StepKind.Deliver }] },
+    { steps: [{ ...row.steps[0], status: StepStatus.Running }] },
+  ]) {
+    expect(() => new TaskDetail({ ...row, ...change }).command(Action.Retry)).toThrow()
+  }
+  const queued = new Task({ ...row, status: WorkflowState.Executing, step_status: StepStatus.Pending })
+  expect(queued.state.label).toBe('等待领取')
+  expect(queued.state.lane).toBe(Lane.Pending)
 })

@@ -2,7 +2,7 @@
 
 [学习计划](python-agent-plan.md#worker-path) · [心跳与接管](workflow-recovery.md#recovery) · [建表 SQL](../sql/schema.sql) · [回归用例](../tests/workflow/test_execution_journal.py) · [手写练习](../tests/workflow/journal_lab.py)
 
-[手写顺序](#journal-path) · [直接开始 latest](#latest) · [三层重试](#retry-layers) · [503、429、401 回放](#harness-replay) · [重试判断图](#decisions)
+[模型预检与手动重试](#manual-retry) · [手写顺序](#journal-path) · [直接开始 latest](#latest) · [三层重试](#retry-layers) · [503、429、401 回放](#harness-replay) · [重试判断图](#decisions)
 
 **一张工单可以有多个步骤，一个执行步骤可以有多次尝试。** 遇到中断时先问“上一次请求有没有可能已经生效”。只有确认失败且安全重做，才需要判断还剩几次机会。
 
@@ -11,6 +11,80 @@
 | 已可运行 | `begin` 支持首次和[重试登记](#retry-begin)。仓储测试已覆盖 `record_failure`、退避、[到期重领](#retry-queue)、再次登记和次数耗尽 |
 | 已接通 | [run_once](../src/agent_workflow/workflow/worker.py) 停止心跳后，用最新票据提交失败、[采纳旧成功](#adoption)或提交普通结果 |
 | 默认保护 | 两个 SDK 适配器在发送后超时、断连或缺少可信回执时记录 `UNKNOWN`。命令行暂未装配真实 Git 读取器，无法核实旧产物时暂停 |
+
+<a id="manual-retry"></a>
+
+## 模型配置错误时，什么时候点「手动重试」
+
+假设 AG-17 使用 `ds_v1`。先看失败发生在领取之前还是之后。**领取前检查失败，只需修正配置并再次启动 Worker。只有已结束的失败步骤才需要重新排队。**
+
+| 看见的现象 | 数据库里的事实 | 下一步 |
+| --- | --- | --- |
+| `GET /models` 成功，配置的名称没有精确匹配 `data[].id` | 还没取得租约，版本、代次和尝试数都不变 | 在 [application.toml](../config/application.toml) 使用实际模型 ID，例如 `deepseek-flash`。运行 `--check` 后再启动 Worker |
+| 首次请求被明确拒绝，且能证明没有调用工具 | 工单 `BLOCKED`，步骤 `FAILED`，尝试 `FAILED / SDK_REJECTED`，`retryable=0` | 修正配置，打开原卡片，点「手动重试」并确认 |
+| 发出后超时、断连、已有工具调用或回执不完整 | 尝试 `UNKNOWN`，步骤 `FAILED`，工单仍为 `EXECUTING` | 暂停核查，单凭错误码和剩余次数无法授权重发 |
+| SDK 已经返回成功但没有可验收的 Git 候选 | 尝试 `COMPLETED`，工单 `BLOCKED` | 核查产物和候选读取器。重复发送可能重复修改工作区 |
+| 已用完本步骤的 `max_attempts` | 步骤已失败，尝试额度为零 | 按钮不可用，不能通过手动重试重置预算 |
+
+### 一条请求如何经过看板、Worker 和数据库
+
+```mermaid
+flowchart TD
+    A["Worker 找到候选"] --> B{"模型列表包含配置的精确 ID？"}
+    B -->|否| C["报错退出，原步骤仍在队列中"]
+    C -->|修正配置，重启 Worker| A
+    B -->|是| D{"claim 在写锁内复查成功？"}
+    D -->|否| E["停止，未取得租约"]
+    D -->|是| F["心跳 → 核对历史 → begin → session.run"]
+    F -->|成功| G["complete 后核验候选并 finish"]
+    F -->|中断| H{"停止心跳后，最新票据仍有效？"}
+    H -->|否| I["失租，禁止覆盖新持有人的结果"]
+    H -->|是| J{"record_failure_outcome 按证据分流"}
+    J -->|明确暂时失败，安全且有余额| K["自动退避，等待 next_retry_at"]
+    K -->|到期| A
+    J -->|结果未知| L["STEP_PAUSED，等待独立核实"]
+    J -->|明确拒绝或次数耗尽| M["BLOCKED，记录脱敏原因"]
+    L -->|旧会话证实首步拒绝| N{"有预算且允许人工重试？"}
+    M --> N
+    N -->|否| O["保留现场，不重放"]
+    N -->|是| P["修正配置 → 详情 → 手动重试 → 确认"]
+    P --> Q{"同一事务复查身份、版本、尝试和预算"}
+    Q -->|冲突| R["409，刷新详情"]
+    Q -->|通过| S["原步骤 PENDING，版本加一，写 MANUAL_RETRY"]
+    S -->|下一次运行，强制重新预检| A
+```
+
+图中按启用在线检查的 `ds_v1`、首次执行或安全重试绘制。自动检查默认开启，普通步骤可以复用短期缓存。**人工重排的步骤强制刷新检查**，即使关闭普通自动检查也要通过。没有通过时保持排队，修好后直接重新启动 Worker，无需再次点击。
+
+### 为什么同一个 HTTP 400 可能有两种结果
+
+[DeepSeek 错误分类器](../src/agent_workflow/adapters/deepseek_failure.py) 从最终 `turn/end` 提取已知错误码、HTTP 状态、模型编号和中文提示。原始错误可能含凭据或业务内容，不能直接写入日志和看板。错误文案只帮助定位，重试资格由结构化事件决定。
+
+- **能确定失败**。同一轮只有第 1 步，唯一的 `assistant/attempt` 仅包含失败结束帧，和终态错误完全一致。当前识别 `400 INVALID_REQUEST`、`401 AUTH`、`403 PERMISSION_DENIED`。先阻塞，等待提交人修正配置。
+- **无法确定副作用**。例如第 1 步写了文件，第 2 步才收到 400。末次 HTTP 请求被拒绝，前一步的写入仍可能有效。出现工具调用、额外尝试、不完整或未识别的事件都继续暂停。
+
+旧版曾把首轮拒绝写成 `UNKNOWN / INTERRUPTED`。[旧会话核实](../src/agent_workflow/adapters/deepseek_archive.py) 只对尚未绑定外部会话的第一次尝试读取该任务目录内对应的 `session.v4.jsonl.zstd`，复核会话号、工作区和完整事件。需要 API 进程能找到本机 `zstd` 命令。文件过大、缺失、损坏、格式不符或工具不可用时不开放重试。新执行记录无需读取归档。查看详情不改库，点击确认后才在事务中更正有确凿证据的尝试，原 `STEP_PAUSED` 事件仍可追溯。
+
+### 用一组数据跟踪重试
+
+| 动作 | version | 工单 / 步骤 | epoch | attempt_no |
+| --- | ---: | --- | ---: | ---: |
+| 提交 | 1 | PENDING / PENDING | 0 | 尚未登记 |
+| A 领取并登记 | 2 | EXECUTING / RUNNING | 1 | 1 |
+| 首步请求被拒绝 | 3 | BLOCKED / FAILED | 1 | 1 |
+| 提交人确认重试 | 4 | EXECUTING / PENDING | 1 | 1 |
+| B 重新领取 | 5 | EXECUTING / RUNNING | 2 | 仍是 1 |
+| B 登记后准备发送 | 5 | EXECUTING / RUNNING | 2 | 2 |
+
+[重试事务](../src/agent_workflow/workflow/sqlite_tasks.py) 在 `BEGIN IMMEDIATE` 内检查原提交人、请求编号、版本和[统一重试规则](../src/agent_workflow/workflow/recovery.py)。确认后把已核实的失败标为可重做，解除该步骤未决记录的唯一约束，清空步骤当前错误和退避时间，写入事件。任一写入失败整批回滚。原任务、配置名、会话、步骤、失败原因、验收修复预算均保留。后续由 `RecoveryManager.decide` 和 `begin` 重新检查，只有 `begin` 才创建新尝试。
+
+在 `agent-workflow/` 运行以下命令。第一条只查模型列表。第二条使用临时库测试并发和回滚。第三条会按正常队列领取一步，可能调用付费模型。
+
+```bash
+./infra/start.sh worker --profile ds_v1 --check
+../.venv/bin/python -m unittest tests.api.test_manual_retry tests.api.test_legacy_retry tests.workflow.test_health tests.workflow.test_harness -v
+./infra/start.sh worker --profile ds_v1
+```
 
 <a id="journal-path"></a>
 
@@ -236,7 +310,7 @@ turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 
 **先区分两个 401。** [领取前健康检查](workflow-harness.md#health)的 `GET /models` 若返回 401，`ensure_ready` 会抛出 `ExecutorUnavailableError`，本轮跳过 `claim`，不新增尝试，步骤状态保持不变。上表统计的是业务推理请求，复盘时直接调用执行器，或让模型列表返回 200 后仅对推理请求注入错误。两种 HTTP 请求分开计数。
 
-[WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../src/agent_workflow/adapters/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，持票 Worker 提交暂停后返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
+[WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../src/agent_workflow/adapters/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，若完整事件证明首步拒绝则返回 `BLOCKED`，缺少证明时返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
 
 **为什么直接调用适配器和运行完整 Worker 看到的状态不同？** 单独调用适配器时，`begin` 已经提交，抛出 `AttemptInterrupted` 后还没有人提交失败，所以此时仍能读到 `STARTED`。完整 Worker 在停止心跳后用最终票据更新同一行。若只能确认 HTTP 401、无法排除本轮已执行过工具，则尝试为 `UNKNOWN`，步骤为 `FAILED`，工单保持 `EXECUTING`，调度返回 `PAUSED`。失租时不能补写失败。
 
@@ -313,7 +387,7 @@ flowchart TD
 | --- | --- | --- |
 | 取得调用编号后，能证明业务输入未发出，且故障是暂时的 | FAILED / BEFORE_INPUT | 可申请 |
 | 权限被明确拒绝，需要修复配置 | FAILED / PERMISSION_DENIED | 否 |
-| SDK 明确拒绝且确认没有产生副作用 | FAILED / SDK_REJECTED | 还需区分暂时和永久错误 |
+| SDK 明确拒绝且确认没有产生副作用 | FAILED / SDK_REJECTED | 配置错误须修正后人工确认 |
 | 发出后超时或连接断开 | UNKNOWN / TIMEOUT 或 DISCONNECTED | 否 |
 | SDK 返回其他会话或未给出可信结果 | UNKNOWN / INVALID_RECEIPT | 否 |
 | SDK 成功后读取 Git 抛错 | 租约有效时仍记录 COMPLETED，引用留空，保留异常 | 否 |
@@ -372,7 +446,7 @@ flowchart TD
 3. 更新原步骤的 `error`，清空 `owner / lease_until`，`lease_fraction` 复位为 `000`。只有安排重试的 `PENDING` 才有 `next_retry_at`。工单的 `retries_left` 专用于验收失败后的修复。
 4. 更新 `workflow_runs.version` 并追加一条 `workflow_outbox`，事件版本与提交后的工单一致。需要进入 `BLOCKED` 时沿用 [transition](../src/agent_workflow/workflow/state.py)。任意一步异常都让事务回滚。已经修改过表时不要直接 `return False` 导致部分提交。
 
-`STEP_PAUSED` 是时间线事件。当前没有单独的工单暂停枚举，步骤为 `FAILED`，任务保持 `EXECUTING`，不会被普通轮询再次领取。人工查明结果后需要单独的授权恢复入口，复核版本并留存核验事件，再允许重排或采纳。这个入口不在本轮练习内，不能把未知结果直接改成可重试。
+`STEP_PAUSED` 是时间线事件。当前没有单独的工单暂停枚举，步骤为 `FAILED`，任务保持 `EXECUTING`，不会被普通轮询再次领取。仅当旧会话能独立证实首次请求遭拒时，可以通过[手动重试入口](#manual-retry)复核版本并留存核验事件。其他未知结果继续暂停。
 
 <a id="decisions"></a>
 

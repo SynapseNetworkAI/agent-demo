@@ -23,7 +23,7 @@ import {
   type TaskReceipt,
 } from './contracts'
 import { ApiError, taskApi } from './data'
-import { agents, kinds, phases, priorities, Task, TaskDetail, type Command } from './domain'
+import { agents, commandAction, kinds, phases, priorities, Task, TaskDetail, type Command } from './domain'
 import { errorMessage, useResource } from './useResource'
 
 interface DialogProps {
@@ -250,7 +250,7 @@ export function CreateDialog({
 
 const stepNames: Record<StepKind, string> = {
   [StepKind.Execute]: '执行',
-  [StepKind.Verify]: '验证',
+  [StepKind.Verify]: '验收',
   [StepKind.Deliver]: '交付',
   [StepKind.Reconcile]: '核对',
 }
@@ -266,6 +266,7 @@ const reportLabels: Record<Verdict, string> = {
   [Verdict.Inconclusive]: '证据不足',
 }
 const actions: Record<Action, string> = {
+  [Action.Retry]: '手动重试',
   [Action.Approve]: '批准并申请草稿 PR',
   [Action.Reject]: '拒绝',
   [Action.Reconcile]: '核对原草稿',
@@ -318,11 +319,12 @@ function Turn({ id, turn }: { id: number; turn: string }) {
 function Summary({ task }: { task: TaskDetail }) {
   const t = task.data
   const { phase, label } = task.state
+  const step = t.steps.at(-1)
   return (
     <>
       <div className="labels">
         <KindTag task={task} />
-        <span className={'state c' + task.tone}>{label}</span>
+        <span className="state" data-lane={task.tone}>{label}</span>
         <small>{t.priority}优先级</small>
       </div>
       <h2>{t.title}</h2>
@@ -346,7 +348,16 @@ function Summary({ task }: { task: TaskDetail }) {
       )}
       <h3>验收条件</h3>
       <p>{t.criteria}</p>
-      {t.error && <p className="warn">{t.error}</p>}
+      {t.error && (
+        <div className="warn failure-reason">
+          <strong>
+            {t.step_status === StepStatus.Pending ? '上次失败原因' : '步骤诊断'}
+            {step && step.step_id === t.step && ' · ' + stepNames[step.kind]}
+          </strong>
+          <p>{t.error}</p>
+          {task.allows(Action.Retry) && <p>修正配置后点击「手动重试」，再启动 Worker 领取任务。</p>}
+        </div>
+      )}
       {t.delivery?.status === DeliveryStatus.Confirmed && t.delivery.pr_number && (
         <div className="draft">
           <GitPullRequest size={17} />
@@ -407,6 +418,7 @@ export function Details({
   changed: () => void
 }) {
   const [command, setCommand] = useState<Command>()
+  const [accepted, setAccepted] = useState<TaskReceipt>()
   const [sending, setSending] = useState(false)
   const [failure, setFailure] = useState('')
   const { data: task, error, refresh } = useDetail(id, command ? 0 : 8000)
@@ -416,7 +428,9 @@ export function Details({
     setSending(true)
     setFailure('')
     try {
-      await taskApi.send(id, command)
+      const receipt = await taskApi.send(id, command)
+      // 刷新期间旧快照还在屏幕上。先隐藏动作，避免再次生成新的请求编号。
+      setAccepted(receipt)
       setCommand(undefined)
       changed()
       refresh()
@@ -444,15 +458,15 @@ export function Details({
       </div>
       {command ? (
         <div className="confirm">
-          <strong>
-            {'decision' in command ? actions[command.decision] : actions[Action.Reconcile]}
-          </strong>
+          <strong>{actions[commandAction(command)]}</strong>
           <p>
             {stale
               ? '任务版本已变化，请返回重新核对。'
               : 'decision' in command
                 ? command.candidate_sha
-                : command.operation_id}
+                : 'operation_id' in command
+                  ? command.operation_id
+                  : '确认已修正配置？原任务将重新排队，保留本次失败记录。Worker 领取前会再次检查模型。'}
           </p>
           <footer>
             <button
@@ -481,6 +495,7 @@ export function Details({
           </button>
           {task &&
             !error &&
+            (!accepted || task.data.version >= accepted.version) &&
             Object.values(Action)
               .filter((action) => task.allows(action))
               .map((action) => (
@@ -510,7 +525,7 @@ export function Help({ close }: { close: () => void }) {
           agent-demo / agent-workflow
         </h3>
         <p>提交后，任务保存在本机 SQLite。打开卡片可以查看验收条件、任务动态和执行记录。</p>
-        <p>任务由 Python 工作流领取。执行器尚未接入时，任务会保持待执行。</p>
+        <p>提交或手动重试后，任务等待 Worker 领取。重试会保留原任务和失败记录。</p>
         <p>
           <kbd>N</kbd> 新建任务　 <kbd>/</kbd> 搜索　 <kbd>Esc</kbd> 关闭
         </p>

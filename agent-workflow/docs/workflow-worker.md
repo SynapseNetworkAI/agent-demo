@@ -58,14 +58,14 @@ flowchart TD
     M --> R["2 · _claim_one"]
     B -->|读取已有步骤| Q
     R --> Q["3 · next_step<br/>选最早可领取的步骤"]
-    Q -->|有候选| Check{"执行器健康或已关闭检查？"}
+    Q -->|有候选| Check{"模型预检通过或允许跳过？"}
     Check -->|否| Fault["抛出 ExecutorUnavailableError，尚无租约"]
     Check -->|是| L["4 · claim 取得写锁并复查"]
     Q -->|无候选| Idle["IDLE"]
     L -->|已被领取| Conflict["CLAIM_CONFLICT"]
     L -->|首次领取| T["5 · state.transition<br/>PENDING + CLAIMED → EXECUTING"]
     T --> U["写入步骤、任务和事件"]
-    L -->|修复或过期接管| U
+    L -->|重试、修复或过期接管| U
     U -->|写入失败| E["回滚并抛出错误"]
     U -->|提交成功| G["6 · get 重读并核对租约"]
     G -->|快照或身份异常| Bad["抛出 WorkflowDataError"]
@@ -85,7 +85,9 @@ flowchart TD
     Fail -->|失效| Lost
     Fail -->|明确可重试且有余额| Retry["RETRY_SCHEDULED"]
     Fail -->|结果未知| Paused
-    Fail -->|永久失败或耗尽| Blocked
+    Fail -->|明确拒绝或耗尽| Blocked
+    Blocked -->|只有已核实的安全拒绝且有预算| User["修正配置，前端确认重试"]
+    User -->|版本与权限通过，原步骤回到 PENDING| Q
     Route -->|旧成功| Adopt{"adopt 成功？"}
     Adopt -->|否| Lost
     Adopt -->|是| F
@@ -184,7 +186,7 @@ flowchart TD
 | `sqlite3.Error` | 查询、领取或提交失败 | 原事务回滚。打印堆栈、SQLite 错误码，以及可安全展示的缺表、缺列或缺索引提示。常驻模式仅对锁竞争退避 |
 | 其他错误 | 处理逻辑的类型错误、未完成的方法等 | 停止心跳后原样传播。若清理也失败，将清理信息附在原异常的 `__notes__` 中 |
 
-**同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。正常提交后步骤显示 `FAILED`，时间线是 `STEP_PAUSED`，任务保留 `EXECUTING`。尝试更新为 `UNKNOWN`。若在提交失败前失租，[执行日志](execution-journal.md#latest)可能仍是 `STARTED`。不能据此自动重发。
+**同一次故障发生在哪一步很重要。** 模型列表返回 401 时，尚未 `claim`，不产生租约和尝试。若业务调用在 `begin` 后返回 401，DeepSeek 适配器会把最终事件中的安全错误码和 HTTP 状态交给 Worker。若事件证实首步请求被拒绝，尝试为 `FAILED`，任务进入 `BLOCKED`，修正配置后可按[手动重试流程](execution-journal.md#manual-retry)重新排队。无法确定工具是否执行时，时间线是 `STEP_PAUSED`，尝试为 `UNKNOWN`，任务保留 `EXECUTING`。若在提交失败前失租，[执行日志](execution-journal.md#latest)可能仍是 `STARTED`。不能据此自动重发。
 
 单次命令正常返回任一枚举时退出码为 `0`，查看日志中的 `本轮调度结果` 区分业务结果。健康检查失败或已知系统故障退出 `1`。非法命令行参数由 argparse 返回 `2`。用[命令级测试](../tests/workflow/test_worker_outcomes.py)对比同一临时库中空队列与缺少密钥两种结果。
 

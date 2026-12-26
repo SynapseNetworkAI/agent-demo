@@ -6,9 +6,9 @@
 
 **第一版约定一张卡片对应一个工作流实例，独占一个主 Session。** 看板的 `Task.id` 就是 `run_id`。工作流决定下一步做什么，会话保存 Agent 说过什么。一次用户提交可能引起多轮模型执行，也可能在执行前就中断。
 
-**已接通**　本机单用户看板已经可以提交任务并查询列表、详情和时间线。FastAPI 将带会话编号的任务、步骤和事件一起保存到工作流库，提交成功返回 `202`。没有 Worker 时，任务会停留在 `PENDING`。
+**已接通**　本机单用户看板已经可以提交任务、查询列表、详情和时间线，以及[手动重试已核实的失败步骤](execution-journal.md#manual-retry)。FastAPI 将带会话编号的任务、步骤和事件一起保存到工作流库，提交成功返回 `202`。没有 Worker 时，任务会停留在 `PENDING`。
 
-**留给你手写**　租约续期、候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
+**留给你手写**　候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
 
 **卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。在看板提交后启动 Worker，从已有队列领取一步。常驻轮询留到后续练习。
 
@@ -150,6 +150,7 @@ sequenceDiagram
 | `POST /api/tasks` | `CreateTask` | `202 TaskReceipt`，受理后由 Worker 领取 |
 | `GET /api/tasks` | `status`、`q`、`offset=0`、`limit=20` | `200 TaskPage`，含 items 和 next_offset |
 | `GET /api/tasks/{run_id}` | 任务编号 | `200 TaskDetail`，步骤、差异、报告、交付、可执行动作 |
+| `POST /api/tasks/{run_id}/retry` | `RetryTask`，仅含 request_id 和 expected_version | `202 TaskReceipt`，复用原任务、会话和执行步骤 |
 | `POST /api/tasks/{run_id}/decisions` | `DecideTask` | `200 TaskReceipt`，审批已持久化，拒绝为 CANCELLED |
 | `POST /api/tasks/{run_id}/reconcile` | `ReconcileTask` | `202 TaskReceipt`，受理对原操作的核对 |
 | `GET /api/tasks/{run_id}/events` | `after_seq=0`、`limit=50` | `200 EventView[]`，序号严格大于游标 |
@@ -177,6 +178,26 @@ sequenceDiagram
 ```json
 {"run_id": 17, "session_id": "s17", "status": "PENDING", "version": 1}
 ```
+
+### 修正配置后，重试原任务
+
+先查看 `GET /api/tasks/17`。假设 `version=3`，且 `allowed_actions` 包含 `RETRY`，向 `POST /api/tasks/17/retry` 提交以下请求。任务详情中的 `step_status` 表示末步状态，`error` 是脱敏说明。
+
+```json
+{"request_id": "retry-17-1", "expected_version": 3}
+```
+
+成功返回 `202` 和版本 4。工单保持在执行阶段，原步骤变为 `PENDING`，卡片回到「待执行」。自动和手动重试共用相同的 Worker 领取与登记路径。详见[五列分组和重试流程图](../../agent-web/docs/features.md)。浏览器刷新详情和时间线，Worker 下次才会执行模型预检。模型配置修正后重启使用该配置的进程。无须重新创建任务。
+
+| 情况 | HTTP 结果 |
+| --- | --- |
+| 同一任务、同一请求号、同一版本重复提交 | 返回首次受理回执。已经领取也不会再排一次 |
+| 两次独立点击使用同一个旧版本，或同一请求号换了版本 | 后到者收到 409，刷新详情再决定 |
+| 没有安全凭据、次数用尽、任务正在运行或已经成功 | 409，事务不产生写入 |
+| 任务不存在或当前提交人不可见 | 404 |
+| 请求体多传状态、步骤、配置、尝试编号等字段 | 422 |
+
+详情展示和重试事务共用 [manual_retry_allowed](../src/agent_workflow/workflow/recovery.py)，并由 [FastAPI 回归](../tests/api/test_manual_retry.py) 检验冲突、重复提交、下一次领取和事务回滚。
 
 ### 批准与核对是两个不同的动作
 

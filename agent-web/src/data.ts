@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+  Action,
   detail,
   events,
   messages,
@@ -11,7 +12,14 @@ import {
   type TaskReceipt,
   type TurnMessage,
 } from './contracts'
-import { Task, TaskDetail, type Command } from './domain'
+import { commandAction, Task, TaskDetail, type Command } from './domain'
+
+const endpoints: Record<Action, string> = {
+  [Action.Approve]: 'decisions',
+  [Action.Reject]: 'decisions',
+  [Action.Reconcile]: 'reconcile',
+  [Action.Retry]: 'retry',
+}
 
 // 视图依赖这些方法，URL、传输格式和协议异常都由这一层处理。
 export interface TaskApi {
@@ -78,7 +86,7 @@ export class PythonTaskApi implements TaskApi {
   }
 
   async list(signal: AbortSignal) {
-    // 服务端分页，全量读取后再做四列分组和本地筛选。按主键去重应对分页期间的更新。
+    // 服务端分页，全量读取后再做看板分组和本地筛选。按主键去重应对分页期间的更新。
     const tasks = new Map<number, Task>()
     let offset = 0
     while (true) {
@@ -103,7 +111,7 @@ export class PythonTaskApi implements TaskApi {
   }
 
   send(id: number, command: Command) {
-    const action = 'decision' in command ? 'decisions' : 'reconcile'
+    const action = endpoints[commandAction(command)]
     return this.request(`/${id}/${action}`, receipt, undefined, command)
   }
 

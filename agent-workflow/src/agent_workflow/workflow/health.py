@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
@@ -12,6 +13,14 @@ from .diagnostics import exception_trace
 from .runner import AgentExecutor, HealthCheckResult
 
 logger = logging.getLogger(__name__)
+
+
+def public_model_id(value: str) -> str:
+    """模型 ID 可以用于排查配置。拒绝把凭据、换行、URL 或整段异常当作编号写入日志。"""
+    if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,79}", value)
+            and "://" not in value and not value.lower().startswith(("sk-", "bearer"))):
+        return value
+    return "（已隐藏）"
 
 
 def check_model_service(*, base_url: str, api_key_env: str, model: str,
@@ -60,9 +69,12 @@ def check_model_service(*, base_url: str, api_key_env: str, model: str,
            and isinstance(item.get("id"), str) and item["id"].strip()}
     if not ids:
         return HealthCheckResult(False, "模型列表没有可用的模型编号")
-    # 网关可能只列出别名，运行时使用带版本的模型名。连通性通过不保证指定模型能推理。
+    # 只认 id，不能用 name、子串或忽略大小写代替。这里仍在 claim 之前，
+    # 配置错误不会拿走租约、递增 epoch 或消耗一次业务尝试。
     if model not in ids:
-        return HealthCheckResult(True, "模型列表可访问，未列出配置的精确模型名，请核对别名")
+        examples = "、".join(public_model_id(item) for item in sorted(ids)[:5])
+        return HealthCheckResult(False, f"配置的模型 {public_model_id(model)} 不在 /models 中，"
+                                 f"请使用精确的模型 ID。可用编号（最多列 5 个）为 {examples}")
     return HealthCheckResult(True, "模型列表可访问，已找到配置的模型")
 
 
@@ -77,14 +89,14 @@ class HealthMonitor:
     _next_check: float = field(default=0, init=False)
     _executor: AgentExecutor | None = field(default=None, init=False, repr=False)
 
-    def ensure_ready(self, executor: AgentExecutor) -> None:
+    def ensure_ready(self, executor: AgentExecutor, *, force: bool = False) -> None:
         """检查通过或配置关闭时直接放行。缓存的失败也要抛出，不能被当成空队列。
 
         探测只返回可公开的诊断。由单步命令或常驻调度器决定如何报告、退出或等待。
         """
-        if not self.enabled:
+        if not self.enabled and not force:
             return
-        if self._executor is not executor or self._last is None or self.clock() >= self._next_check:
+        if force or self._executor is not executor or self._last is None or self.clock() >= self._next_check:
             result = executor.health_check()
             self._executor = executor
             self._last = result

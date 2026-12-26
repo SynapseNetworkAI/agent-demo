@@ -9,7 +9,7 @@
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness -v)
 ```
 
-**下一步是实现受控工作区的 [CandidateReader.find](../src/agent_workflow/workflow/executor.py)。** 先用临时 Git 仓库测试本步的新提交、其他步骤的提交和旧分支三种情况。当前只在测试中注入读取器，命令行不会从回答中猜测 Git 结果。
+**下一步先打通 Git 工作区。** 看[从一张工单到一条草稿 PR](automated-development.md)，跑[本地多工作区实验](git-workspace-lab.md)。先写 `WorkspaceManager.prepare` 与本地提交，再实现只读的 [CandidateReader.find](../src/agent_workflow/workflow/executor.py)。测试本步的新提交、其他步骤的提交和旧代次的提交三种情况。当前只在测试中注入读取器，命令行不会从回答中猜测 Git 结果。
 
 ### 对照 latest 观察已经接通的执行器
 
@@ -24,7 +24,7 @@
 | 顺序 | 打开哪里 | 练完应能解释什么 |
 | ---: | --- | --- |
 | 1 | [latest](execution-journal.md#latest) | 为什么第 4 代接管可能只读到 `attempt_no=2`、`epoch=3` |
-| 2 | [DeepSeek 事件回放](execution-journal.md#harness-replay) | 503、429 重试成功后为何只有一条日志，401 为何在持票 Worker 提交失败后变成 `UNKNOWN` |
+| 2 | [DeepSeek 事件回放](execution-journal.md#harness-replay) | 503、429 重试成功后为何只有一条日志，401 在什么情况下可以[人工重试](execution-journal.md#manual-retry)，何时必须保留 `UNKNOWN` |
 | 3 | [AttemptFailure](execution-journal.md#failure-evidence) | 如何区分提供方的 `AUTH` 和工作流的 `SDK_REJECTED`，如何携带调用编号 |
 | 4 | [record_failure](execution-journal.md#failure-transaction) | 如何用最终票据写入一次失败，先完成未知暂停、永久阻塞、重复提交保护和回滚 |
 | 5 | [RecoveryManager.decide](execution-journal.md#decisions) | 为什么已成功但未提交的结果要核实采纳，外部结果不明时要暂停 |
@@ -52,7 +52,7 @@
 
 ```mermaid
 flowchart TD
-    Boot[初始化执行器，查找候选] -->|有候选| Gate{健康检查通过或已关闭吗}
+    Boot[初始化执行器，查找候选] -->|有候选| Gate{模型预检通过或允许跳过吗}
     Boot -->|空队列| Idle[IDLE]
     Gate -->|否| Error[抛出 ExecutorUnavailableError，未产生尝试]
     Gate -->|是| Claim{竞争领取}
@@ -76,6 +76,9 @@ flowchart TD
     Lease -->|否| LOST
     Lease -->|是| F[执行一次 session.run]
     F -->|成功| G[核对候选，确认回执与绑定，停止心跳]
+    F -->|首步拒绝| Reject[停止心跳后记录 FAILED，工单阻塞]
+    Reject -->|有预算且确认重试| Queue[原步骤排队，强制预检模型 ID]
+    Queue --> Boot
     F -->|结果不确定| Fail[停止心跳后提交 UNKNOWN]
     Fail -->|成功| PAUSE
     Fail -->|失效| LOST
@@ -112,8 +115,10 @@ flowchart TD
 | 3 | [执行日志与失败原因](execution-journal.md#journal-path) | 先查日志，再读 SDK 事件，统一失败对象并原子落库。未知结果先暂停 |
 | 4 | [有限重试与成功采纳](execution-journal.md#decisions) | 复习[到期领取](../tests/workflow/test_retry_claim.py)与[再次登记](execution-journal.md#retry-begin)，再从 `run_once` 跟到 `adopt`，采纳旧结果不消耗次数 |
 | 5 | [复习 PollingWorker.run_forever](workflow-worker.md#outcomes) | 验证空闲等待、暂时故障退避和永久故障抛出。对比重新查队列与重放同一次执行的区别 |
-| 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。确认旧调用停止后再切换 Harness，保留技术尝试次数 |
-| 7 | [独立验收与修复](python-agent/04-evaluation.md) | 增加 `VERIFY` 的领取与快照验证，再写 `_verify`。修复保留会话，新步骤有新的轮次号 |
-| 8 | [审批与交付](python-agent/02-workflow.md#task07) | 绑定提交和报告。远程写超时先核对，审批通过后才允许创建草稿 PR |
+| 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。用[真实 Git 实验](git-workspace-lab.md)验证未提交文件不会混入验收 |
+| 7 | [独立验收与修复](python-agent/04-evaluation.md) | 先用仓库已有测试打通 `VERIFY` 的领取、心跳、`_verify`、报告提交和有限修复 |
+| 8 | [测试 Agent 写测试](automated-development.md) | 复用 `EXECUTE`，使用独立会话并限制变更范围。测试生成新提交后，重新验证最终 SHA |
+| 9 | [授权与草稿交付](python-agent/02-workflow.md#task07) | 将授权绑定到提交和报告。按[交付设计](automated-development.md)区分推送、创建草稿与回执丢失，核实同一操作 |
+| 10 | 持续调度与联调 | 从看板提交一次，Worker 持续领取直到 PR 已核对，或报告明确的停止原因。验证重启不重复写入 |
 
 当前先不要同时写轮询、开放文件写入或接第三个 SDK。等两个执行器都能遵守同一个工作流协议，再考虑下一步。

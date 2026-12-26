@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { Board } from './Board'
 import { CopyDialog, CreateDialog, Details, Help } from './Dialogs'
-import { agents, kinds, priorities, blank, Lane, repository, type Task } from './domain'
+import { agents, kinds, priorities, blank, repository, type Task } from './domain'
 import type { TaskInput, TaskReceipt } from './contracts'
 import { taskApi } from './data'
 import { useResource } from './useResource'
@@ -114,7 +114,7 @@ function App() {
   const visible = tasks
     .filter((t) => {
       if (
-        (page === Page.Review && t.state.lane !== Lane.Review) ||
+        (page === Page.Review && !t.inReviewCenter) ||
         (page === Page.Delivery && !t.delivered)
       )
         return false
@@ -130,7 +130,7 @@ function App() {
         b.data.updated_at - a.data.updated_at ||
         b.id - a.id,
     )
-  const reviews = tasks.filter((t) => t.state.lane === Lane.Review).length
+  const reviews = tasks.filter((t) => t.inReviewCenter).length
   return (
     <>
       <header>

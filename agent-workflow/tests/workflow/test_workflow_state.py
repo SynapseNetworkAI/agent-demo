@@ -24,6 +24,17 @@ class WorkflowStateTests(unittest.TestCase):
                 state = transition(WorkflowState.PENDING, WorkflowEvent.CLAIMED, retries_left=left)
                 self.assertIs(state, WorkflowState.EXECUTING)
 
+    def test_manual_retry_only_reopens_execution(self):
+        # 是否真的能重试还需看步骤和尝试证据。这里仅验证状态机允许的来源。
+        for state in WorkflowState:
+            with self.subTest(state=state):
+                if state in (WorkflowState.EXECUTING, WorkflowState.BLOCKED):
+                    self.assertIs(transition(state, WorkflowEvent.MANUAL_RETRY, retries_left=0),
+                                  WorkflowState.EXECUTING)
+                else:
+                    with self.assertRaises(ValueError):
+                        transition(state, WorkflowEvent.MANUAL_RETRY, retries_left=1)
+
     def test_patch_still_needs_verification(self):
         """模型提出了 v1，下一步应由验收器检查它。"""
         state = transition(WorkflowState.EXECUTING, WorkflowEvent.PATCH_READY, retries_left=1)

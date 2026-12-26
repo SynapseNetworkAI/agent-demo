@@ -63,6 +63,7 @@ class WorkflowEvent(StrEnum):
     # 执行器检查实际产物后，再报告本轮是否有可验收的候选修改。
     PATCH_READY = "PATCH_READY"  # 已找到可供验收的候选修改。
     EXECUTION_BLOCKED = "EXECUTION_BLOCKED"  # 缺少候选或执行受阻，需要人工处理。
+    MANUAL_RETRY = "MANUAL_RETRY"  # 已核实可安全重做，提交人确认重新排队。
 
     # 验收和审批分别由独立验收器、审批组件确认，不能跳过其中任何一个环节。
     TEST_FAILED = "TEST_FAILED"  # 测试已执行，确认候选存在需要修复的问题。
@@ -87,6 +88,10 @@ _TRANSITIONS: dict[tuple[WorkflowState, WorkflowEvent], WorkflowState] = {
     (WorkflowState.PENDING, WorkflowEvent.CLAIMED): WorkflowState.EXECUTING,
     (WorkflowState.EXECUTING, WorkflowEvent.PATCH_READY): WorkflowState.VERIFYING,
     (WorkflowState.EXECUTING, WorkflowEvent.EXECUTION_BLOCKED): WorkflowState.BLOCKED,
+    # 人工重试只重新开放原 EXECUTE 步骤。旧版暂停的工单仍在 EXECUTING，
+    # 两条路径都要由存储层先核实失败凭据，不能仅根据工单阶段决定是否重做。
+    (WorkflowState.BLOCKED, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
+    (WorkflowState.EXECUTING, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
     # 验收通过后还需要人工授权。
     (WorkflowState.VERIFYING, WorkflowEvent.VERIFIED): WorkflowState.WAITING_APPROVAL,
     (WorkflowState.WAITING_APPROVAL, WorkflowEvent.APPROVED): WorkflowState.DELIVERING,

@@ -30,6 +30,7 @@ class TaskApiTests(unittest.TestCase):
         spec = response.json()
         for verb, suffix, code in (
             ("post", "", "202"), ("get", "", "200"), ("get", "/{run_id}", "200"),
+            ("post", "/{run_id}/retry", "202"),
             ("post", "/{run_id}/decisions", "200"), ("post", "/{run_id}/reconcile", "202"),
             ("get", "/{run_id}/events", "200"),
             ("get", "/{run_id}/turns/{turn_id}/messages", "200"),

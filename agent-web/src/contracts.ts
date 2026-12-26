@@ -32,6 +32,7 @@ export enum AgentRole {
   Ops = 'Ops Agent',
 }
 export enum Action {
+  Retry = 'RETRY',
   Approve = 'APPROVE',
   Reject = 'REJECT',
   Reconcile = 'RECONCILE',
@@ -88,6 +89,8 @@ interface VersionedCommand {
   request_id: string
   expected_version: number
 }
+// 后端通过任务编号和版本定位失败尝试。前端不能指定 step、模型或强制解除暂停。
+export type RetryTask = VersionedCommand
 export interface DecideTask extends VersionedCommand {
   decision: Action.Approve | Action.Reject
   candidate_sha: string
@@ -105,6 +108,7 @@ export const card = z.object({
   ...shared,
   updated_at: z.int().nonnegative(),
   step: z.string().nullish(),
+  step_status: z.enum(StepStatus).nullish(),
   error: z.string().nullish(),
 })
 export type CardData = z.infer<typeof card>

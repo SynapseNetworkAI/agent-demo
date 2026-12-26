@@ -17,12 +17,20 @@ import {
   Plus,
   SquareCheckBig,
   TriangleAlert,
+  UserRoundCheck,
   Zap,
+  type LucideIcon,
 } from 'lucide-react'
 import { agents, columns, Lane, kinds, priorities, type Task } from './domain'
 import { WorkflowState, type AgentRole } from './contracts'
 
-const icons = [CircleDashed, CircleDotDashed, SquareCheckBig, CheckCircle2]
+const icons: Record<Lane, LucideIcon> = {
+  [Lane.Pending]: CircleDashed,
+  [Lane.Working]: CircleDotDashed,
+  [Lane.Failed]: CircleX,
+  [Lane.Review]: SquareCheckBig,
+  [Lane.Done]: CheckCircle2,
+}
 const tags = [Diamond, Bug, Zap, BookOpen, FlaskConical]
 export function Agent({ name }: { name: AgentRole }) {
   const index = agents.indexOf(name)
@@ -94,8 +102,8 @@ function Outcome({ task: t }: { task: Task }) {
   if (t.data.status === WorkflowState.WaitingApproval)
     return (
       <div className="review">
-        <CheckCircle2 size={14} />
-        等待验收
+        <UserRoundCheck size={14} />
+        {t.state.label}
         <span>
           查看报告 <ArrowRight size={13} />
         </span>
@@ -104,13 +112,13 @@ function Outcome({ task: t }: { task: Task }) {
   if (t.state.lane === Lane.Pending) return null
   const Icon = t.cancelled
     ? CircleX
-    : t.state.lane === Lane.Working
-      ? CircleDotDashed
-      : TriangleAlert
+    : t.data.status === WorkflowState.Unknown
+      ? TriangleAlert
+      : icons[t.state.lane]
   return (
     <span className="notice">
       <Icon size={14} />
-      {t.data.error || t.data.step || t.state.label}
+      <span>{t.state.lane === Lane.Failed && t.data.error ? t.data.error : t.state.label}</span>
     </span>
   )
 }
@@ -130,7 +138,7 @@ export function Board(props: BoardProps) {
   function card(t: Task) {
     const Icon = t.cancelled ? CircleX : icons[t.state.lane]
     return (
-      <article className={'task lane' + t.state.lane} key={t.id} data-task={t.code}>
+      <article className="task" data-lane={t.tone} key={t.id} data-task={t.code}>
         <button
           className="open-card"
           aria-label={t.code + ' ' + t.data.title}
@@ -146,7 +154,7 @@ export function Board(props: BoardProps) {
           {t.delivered && <Outcome task={t} />}
         </div>
         {list && (
-          <span className={'list-status c' + t.tone}>
+          <span className="list-status">
             <Icon size={16} />
             {t.state.label}
           </span>
@@ -212,24 +220,24 @@ export function Board(props: BoardProps) {
   if (list) return <div className="list">{tasks.map(card)}</div>
   return (
     <div className="board">
-      {columns.map((name, i) => {
-        const group = tasks.filter((t) => t.state.lane === i)
-        const Icon = icons[i]
-        const title = i === Lane.Done && group.some((t) => t.cancelled) ? '已结束' : name
+      {Object.values(Lane).map((lane) => {
+        const group = tasks.filter((t) => t.state.lane === lane)
+        const Icon = icons[lane]
+        const title = lane === Lane.Done && group.some((t) => t.cancelled) ? '已结束' : columns[lane]
         return (
-          <section key={name} className={'column c' + i} aria-label={title}>
+          <section key={lane} className="column" data-lane={lane} aria-label={title}>
             <div className="column-head">
               <Icon size={18} strokeWidth={2.35} />
               <h2>{title}</h2>
               <span>{group.length}</span>
-              {i === Lane.Pending && (
+              {lane === Lane.Pending && (
                 <button className="icon-btn" aria-label="添加任务" onClick={() => create()}>
                   <Plus size={17} />
                 </button>
               )}
             </div>
             {group.map(card)}
-            {i === Lane.Pending ? (
+            {lane === Lane.Pending ? (
               <button className="add" onClick={() => create()}>
                 <Plus size={16} />
                 新建任务

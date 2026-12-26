@@ -68,15 +68,36 @@ class ModelProbeTests(unittest.TestCase):
                 self.assertTrue(result.retryable)
                 self.assertNotIn("offline-secret", result.message)
 
-    def test_bad_payload_is_rejected_but_model_aliases_are_allowed(self):
+    def test_bad_payload_and_unlisted_models_are_rejected(self):
         for data in (None, {}, {"data": []}, {"data": [{}]}, {"data": [{"id": " "}]}, {"data": "demo"}):
             with self.subTest(data=data):
                 self.get.return_value = httpx.Response(200, json=data)
                 self.assertFalse(self.probe().healthy)
         self.get.return_value = httpx.Response(200, json={"data": [{"id": "new-alias"}]})
         result = self.probe()
-        self.assertTrue(result.healthy)
-        self.assertIn("别名", result.message)
+        self.assertFalse(result.healthy)
+        self.assertFalse(result.retryable)
+        self.assertIn("demo", result.message)
+        self.assertIn("new-alias", result.message)
+
+    def test_display_name_mismatch_stops_before_claim(self):
+        # 即使列表接口正常，也不能把展示名、大小写近似的编号当成精确匹配。
+        self.get.return_value = httpx.Response(200, json={"data": [
+            {"id": "deepseek-flash", "name": "demo"}, {"id": "Demo"}, {"id": "bad\nheader"},
+        ]})
+        path = Path(self.enterContext(TemporaryDirectory())) / "queue.db"
+        prepare_database(path)
+        store = SQLiteWorkerStore(path)
+        run_id = submit_task(store, "model", now=1)
+        before = store.get(run_id)
+        executor = create_autospec(AgentExecutor, instance=True)
+        executor.health_check.side_effect = self.probe
+        runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=lambda: 100)
+        with self.assertRaisesRegex(ExecutorUnavailableError, "deepseek-flash") as raised:
+            runner.run_once("A")
+        self.assertNotIn("header", str(raised.exception))
+        self.assertEqual(store.get(run_id), before)
+        executor.execute.assert_not_called()
 
     def test_cached_failure_keeps_probe_frames_without_request_or_response(self):
         self.get.side_effect = httpx.ReadTimeout("offline-secret")

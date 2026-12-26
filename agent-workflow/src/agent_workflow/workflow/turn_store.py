@@ -6,12 +6,12 @@ from uuid import uuid4
 
 from ..db_time import db_time, lease_parts
 from .entities import (
-    AgentAttempt, AttemptErrorCode, AttemptFailure, AttemptStatus, StepStatus, WorkflowRun, WorkflowStep,
+    AgentAttempt, AttemptFailure, AttemptStatus, StepStatus, WorkflowRun, WorkflowStep,
 )
 from .errors import WorkflowDataError
 from .recovery import RecoveryAction, RecoveryManager, RetryPolicy
 from .runner import ExecutionInterrupted, WorkerOutcome
-from .sqlite_tasks import SQLiteTaskStore, _fields
+from .sqlite_tasks import SQLiteTaskStore
 from .state import WorkflowEvent, WorkflowState, transition
 from .store import Lease
 
@@ -38,30 +38,6 @@ class ExecutionJournal(SQLiteTaskStore):
         # 只读快照即可。write=True 会在查询前申请 SQLite 写锁，和正在写日志的 Worker 竞争。
         with self._transaction() as db:
             return self._latest(db, run_id, step_id)
-
-    @staticmethod
-    def _latest(db: sqlite3.Connection, run_id: int, step_id: str) -> AgentAttempt | None:
-        """复用调用方的连接。latest 用只读快照，begin 在写锁内重读同一步的最新记录。"""
-        # 同一步可能在一秒内登记多次。按实际登记序号排序，不能过滤掉未完成或其他配置的记录。
-        row = db.execute("""
-            SELECT * FROM workflow_agent_turns
-            WHERE run_id = ? AND step_id = ?
-            ORDER BY attempt_no DESC
-            LIMIT 1
-        """, (run_id, step_id)).fetchone()
-
-        # 只有未查到记录才返回 None。已登记但没有回执时，turn_id 也可能为空。
-        if row is None:
-            return None
-
-        # _fields 按列名生成字典，把时间文本转为 Unix 毫秒，并保留数据库中的 NULL。
-        # dataclass 不会根据类型注解自动转换枚举和布尔值，需在存储层还原。
-        data = _fields(row)
-        data["status"] = AttemptStatus(data["status"])
-        if data["error_code"] is not None:
-            data["error_code"] = AttemptErrorCode(data["error_code"])
-        data["retryable"] = bool(data["retryable"])
-        return AgentAttempt(**data)
 
     def _check(self, db: sqlite3.Connection, run: WorkflowRun, step: WorkflowStep, now: int) -> int:
         """核实当前持有人的执行权，返回数据库中的尝试上限，避免沿用领取时的旧预算。"""

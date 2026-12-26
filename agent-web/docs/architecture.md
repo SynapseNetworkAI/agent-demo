@@ -25,6 +25,18 @@ sequenceDiagram
     U->>C: 读取任务时间线
     C->>A: GET /api/tasks/{run_id}/events
     A-->>C: 按序号排列的事件
+    opt 详情允许 RETRY，提交人修正配置并确认
+        U->>C: 冻结 request_id 和 expected_version
+        C->>A: POST /api/tasks/{run_id}/retry
+        A->>D: 校验权限、证据、预算和版本
+        alt 允许重排
+            D-->>A: 原步骤 PENDING，记录 MANUAL_RETRY
+            A-->>C: 202，返回该次操作的版本
+        else 版本变化或不再允许
+            A-->>C: 409，重新核对
+        end
+        C-->>U: 重新读取卡片和详情
+    end
 ```
 
 FastAPI 成功受理后，任务在 SQLite 中处于 `PENDING`，第一个 `execute-1` 步骤等待 Worker 领取。一次提交独占一个主 Session。创建时没有模型轮次，等未来真正调用 `engine.run` 后再记录 `turn_id`。
@@ -62,6 +74,10 @@ classDiagram
     TaskDetail ..> Action : 校验命令
 ```
 
+## 工单阶段与看板列
+
+任务阶段和执行步骤分别由后端状态机与 Worker 维护。看板、列表和详情统一读取 [Task.state](../src/domain.ts)，详见[五列映射与重试流程图](features.md)。执行、验收和交付阶段的失败共用「失败」列。等待授权的任务在「待验收」列标注「待审批」。前端依据 `allowed_actions` 和当前步骤显示操作，后端在写入前重新校验。
+
 ## API 进度
 
 | 接口 | 当前行为 |
@@ -70,6 +86,7 @@ classDiagram
 | `GET /api/tasks` | 查询卡片，支持 status、q、offset 和 limit。前端按 next_offset 读取全部页 |
 | `GET /api/tasks/{run_id}` | 返回会话、步骤、验收条件、当前证据和允许的操作 |
 | `GET /api/tasks/{run_id}/events` | 按 after_seq 升序查询，limit 每页最多 100 |
+| `POST /api/tasks/{run_id}/retry` | 已接通。原命令重发复用请求编号，后端核实后仅重新排队 |
 | `POST /api/tasks/{run_id}/decisions` | 待手写，目前返回 501 |
 | `POST /api/tasks/{run_id}/reconcile` | 待手写，目前返回 501 |
 | `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 待手写消息授权与脱敏，目前返回 501 |
@@ -78,4 +95,4 @@ classDiagram
 
 ## 下一步手写
 
-从 [transition](../../agent-workflow/src/agent_workflow/workflow/state.py) 开始。实现 Worker 领取、步骤完成和 [AgentExecutor](../../agent-workflow/src/agent_workflow/workflow/runner.py)。任务写入和查询都可继续用现有链路。等授权、验收与远端核对准备好，再由服务端开放 `allowed_actions`。
+当前 Worker 已能领取和执行任务。可继续实现独立验收、审批事务与远端核对，再由服务端开放其余动作。详见[后端执行与重试](../../agent-workflow/docs/execution-journal.md#manual-retry)。

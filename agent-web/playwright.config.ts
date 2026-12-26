@@ -1,4 +1,8 @@
 import { defineConfig } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+
+// 只共享本次测试的随机标识，Python 夹具仅能操作对应的临时库。
+process.env.BOARD_TEST_ID ??= randomUUID()
 
 const apiPort = 18170
 const webPort = 18171

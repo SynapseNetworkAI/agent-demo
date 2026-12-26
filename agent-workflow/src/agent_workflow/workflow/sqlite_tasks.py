@@ -1,4 +1,4 @@
-"""任务看板实际需要的 SQLite 读写。这里只登记待执行步骤，不领取、不迁移状态。"""
+"""任务看板实际需要的 SQLite 读写。负责提交、查询和有凭据的人工重试，领取由 Worker 负责。"""
 
 import sqlite3
 from contextlib import closing, contextmanager
@@ -12,16 +12,22 @@ from pydantic import TypeAdapter
 from ..database import open_database
 from ..db_time import TIME_COLUMNS, db_time, unix_ms
 from .entities import (
-    Approval, Candidate, CheckResult, Decision, DeliveryOperation, DeliveryStatus,
+    AgentAttempt, AttemptErrorCode, AttemptStatus, Approval, Candidate, CheckResult, Decision, DeliveryOperation, DeliveryStatus,
     OutboxEvent, StepKind, StepStatus, TaskSpec, VerificationReport, Verdict, WorkflowRun,
     WorkflowStep,
 )
-from .state import WorkflowState
+from .errors import WorkflowDataError
+from .recovery import RetryEvidence, manual_retry_allowed
+from .state import WorkflowEvent, WorkflowState, transition
 from .store import RunSnapshot
 
 
 class SubmissionConflict(Exception):
     """同一用户重复使用一个请求编号，却提交了另一份任务内容。"""
+
+
+class RetryConflict(Exception):
+    """前端版本过期、幂等键复用或缺少安全的重试依据。"""
 
 
 # 数据库存储的是 JSON 数组。只在读写边界转换一次，业务层拿到有类型的检查项。
@@ -70,6 +76,30 @@ class SQLiteTaskStore:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
+    @staticmethod
+    def _latest(db: sqlite3.Connection, run_id: int, step_id: str) -> AgentAttempt | None:
+        """复用调用方的连接。latest 用只读快照，begin 在写锁内重读同一步的最新记录。"""
+        # 同一步可能在一秒内登记多次。按实际登记序号排序，不能过滤掉未完成或其他配置的记录。
+        row = db.execute("""
+            SELECT * FROM workflow_agent_turns
+            WHERE run_id = ? AND step_id = ?
+            ORDER BY attempt_no DESC
+            LIMIT 1
+        """, (run_id, step_id)).fetchone()
+
+        # 只有未查到记录才返回 None。已登记但没有回执时，turn_id 也可能为空。
+        if row is None:
+            return None
+
+        # _fields 按列名生成字典，把时间文本转为 Unix 毫秒，并保留数据库中的 NULL。
+        # dataclass 不会根据类型注解自动转换枚举和布尔值，需在存储层还原。
+        data = _fields(row)
+        data["status"] = AttemptStatus(data["status"])
+        if data["error_code"] is not None:
+            data["error_code"] = AttemptErrorCode(data["error_code"])
+        data["retryable"] = bool(data["retryable"])
+        return AgentAttempt(**data)
+
     def create(self, spec: TaskSpec, *, submitted_by: str, request_id: str,
                now: int) -> WorkflowRun:
         """登记任务时使用数据库的 PENDING 和版本默认值。任一 INSERT 失败整批回滚。"""
@@ -111,7 +141,12 @@ class SQLiteTaskStore:
 
     def list_runs(self, *, submitted_by: str, status: WorkflowState | None,
                   q: str | None, limit: int, offset: int) -> tuple[WorkflowRun, ...]:
-        """同一秒内用 run_id 打破排序并列。instr 按字面匹配标题，不解释通配符。"""
+        cards = self.list_cards(submitted_by=submitted_by, status=status, q=q, limit=limit, offset=offset)
+        return tuple(run for run, _ in cards)
+
+    def list_cards(self, *, submitted_by: str, status: WorkflowState | None,
+                   q: str | None, limit: int, offset: int) -> tuple[tuple[WorkflowRun, WorkflowStep | None], ...]:
+        """按页同时读出末步，避免每张卡片单独查一次详情。时间精度为秒，同秒由 rowid 决定顺序。"""
         with self._transaction() as db:
             rows = db.execute("""
                 SELECT * FROM workflow_runs WHERE submitted_by=:actor
@@ -120,57 +155,76 @@ class SQLiteTaskStore:
                 ORDER BY updated_at DESC, run_id DESC LIMIT :limit OFFSET :offset
             """, {"actor": submitted_by, "status": status, "q": (q or "").strip(),
                   "limit": limit, "offset": offset})
-            return tuple(_run(row) for row in rows)
+            runs = tuple(_run(row) for row in rows)
+            if not runs:
+                return ()
+            ids = tuple(run.run_id for run in runs)
+            steps = db.execute(f"""
+                SELECT * FROM workflow_steps WHERE rowid IN (
+                    SELECT (SELECT s.rowid FROM workflow_steps s WHERE s.run_id=r.run_id
+                            ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1)
+                    FROM workflow_runs r WHERE r.run_id IN ({",".join("?" for _ in ids)})
+                )
+            """, ids)
+            last = {row["run_id"]: _step(row) for row in steps}
+            return tuple((run, last.get(run.run_id)) for run in runs)
 
     def get(self, run_id: int) -> RunSnapshot | None:
         """只读当前候选的证据，避免修复后旧报告出现在新版本的详情中。"""
         with self._transaction() as db:
-            row = db.execute("SELECT * FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
-            if row is None:
-                return None
-            run = _run(row)
-            steps = tuple(
-                _step(step)
-                for step in db.execute(
-                    "SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at, rowid",
-                    (run_id,),
-                )
+            return self._snapshot(db, run_id)
+
+    def _snapshot(self, db: sqlite3.Connection, run_id: int) -> RunSnapshot | None:
+        """重试的事务内复查与只读详情使用同一连接上的同一套查询。"""
+        row = db.execute("SELECT * FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        run = _run(row)
+        steps = tuple(
+            _step(step)
+            for step in db.execute(
+                "SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at, rowid",
+                (run_id,),
             )
-            last_seq = db.execute(
-                "SELECT coalesce(max(seq), 0) FROM workflow_outbox WHERE run_id=?", (run_id,),
-            ).fetchone()[0]
-            candidate = report = approval = operation = None
-            if run.candidate_sha:
-                key = (run_id, run.candidate_sha)
-                candidate = Candidate(**_fields(db.execute("""
-                    SELECT * FROM workflow_candidates WHERE run_id=? AND candidate_sha=?
-                """, key).fetchone()))
-                approved = db.execute("""
-                    SELECT * FROM workflow_approvals WHERE run_id=? AND candidate_sha=?
-                """, key).fetchone()
-                if approved:
-                    approval = Approval(**(_fields(approved) | {"decision": Decision(approved["decision"])}))
-                # 有人工决定时精确读取当时的报告，避免后来复测覆盖审批依据。
-                report_id = approval.report_id if approval else None
-                checked = db.execute("""
-                    SELECT * FROM workflow_reports WHERE run_id=? AND candidate_sha=?
-                      AND (? IS NULL OR report_id=?)
-                    ORDER BY created_at DESC, rowid DESC LIMIT 1
-                """, (*key, report_id, report_id)).fetchone()
-                if checked:
-                    fields = _fields(checked)
-                    fields["checks"] = _checks.validate_json(fields.pop("checks_json"))
-                    fields["verdict"] = Verdict(fields["verdict"])
-                    report = VerificationReport(**fields)
-                delivery = db.execute("""
-                    SELECT * FROM workflow_operations WHERE run_id=? AND candidate_sha=?
-                """, key).fetchone()
-                if delivery:
-                    operation = DeliveryOperation(**(_fields(delivery) | {
-                        "status": DeliveryStatus(delivery["status"]),
-                    }))
-            return RunSnapshot(run=run, steps=steps, candidate=candidate, report=report,
-                               approval=approval, operation=operation, last_seq=last_seq)
+        )
+        last_seq = db.execute(
+            "SELECT coalesce(max(seq), 0) FROM workflow_outbox WHERE run_id=?", (run_id,),
+        ).fetchone()[0]
+        candidate = report = approval = operation = None
+        if run.candidate_sha:
+            key = (run_id, run.candidate_sha)
+            candidate = Candidate(**_fields(db.execute("""
+                SELECT * FROM workflow_candidates WHERE run_id=? AND candidate_sha=?
+            """, key).fetchone()))
+            approved = db.execute("""
+                SELECT * FROM workflow_approvals WHERE run_id=? AND candidate_sha=?
+            """, key).fetchone()
+            if approved:
+                approval = Approval(**(_fields(approved) | {"decision": Decision(approved["decision"])}))
+            # 有人工决定时精确读取当时的报告，避免后来复测覆盖审批依据。
+            report_id = approval.report_id if approval else None
+            checked = db.execute("""
+                SELECT * FROM workflow_reports WHERE run_id=? AND candidate_sha=?
+                  AND (? IS NULL OR report_id=?)
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+            """, (*key, report_id, report_id)).fetchone()
+            if checked:
+                fields = _fields(checked)
+                fields["checks"] = _checks.validate_json(fields.pop("checks_json"))
+                fields["verdict"] = Verdict(fields["verdict"])
+                report = VerificationReport(**fields)
+            delivery = db.execute("""
+                SELECT * FROM workflow_operations WHERE run_id=? AND candidate_sha=?
+            """, key).fetchone()
+            if delivery:
+                operation = DeliveryOperation(**(_fields(delivery) | {
+                    "status": DeliveryStatus(delivery["status"]),
+                }))
+        failed = None
+        if steps and steps[-1].status is StepStatus.FAILED:
+            failed = self._latest(db, run_id, steps[-1].step_id)
+        return RunSnapshot(run=run, steps=steps, candidate=candidate, report=report,
+                           approval=approval, operation=operation, last_seq=last_seq, failed_attempt=failed)
 
     def events(self, run_id: int, *, after_seq: int, limit: int) -> tuple[OutboxEvent, ...]:
         """只读取时间线，不投递、不标记已消费。"""
@@ -178,3 +232,66 @@ class SQLiteTaskStore:
             return tuple(OutboxEvent(**_fields(row)) for row in db.execute("""
                 SELECT * FROM workflow_outbox WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?
             """, (run_id, after_seq, limit)))
+
+    def retry(self, run_id: int, *, actor: str, request_id: str, expected_version: int,
+              now: int, evidence: RetryEvidence | None = None) -> int:
+        """原子地批准一次重试，返回该命令产生的版本。不会在 HTTP 请求里调用 Agent。
+
+        旧 SDK 的证据在事务外读取。进入写锁后重新读取身份、版本、步骤和尝试，
+        再次核实证据仍属于同一条记录。授权、清理步骤错误、更新版本和事件一起提交。
+        """
+        event = WorkflowEvent.MANUAL_RETRY
+        with self._transaction(write=True) as db:
+            snapshot = self._snapshot(db, run_id)
+            if not snapshot or snapshot.run.submitted_by != actor:
+                raise RetryConflict("任务已变更，请刷新后重试")
+            # 同一次操作的 HTTP 回执可能丢失。即使 Worker 已领取，也要返回第一次的
+            # 回执版本。请求只包含版本和请求号，旧版本 + 1 唯一确定这次操作的结果。
+            prior = db.execute("""
+                SELECT run_version FROM workflow_outbox
+                WHERE run_id=? AND event_type=? AND request_id=?
+            """, (run_id, event, request_id)).fetchone()
+            if prior:
+                if prior["run_version"] != expected_version + 1:
+                    raise RetryConflict("请求编号已用于其他版本")
+                return prior["run_version"]
+
+            run, last = snapshot.run, snapshot.failed_attempt
+            if run.version != expected_version:
+                raise RetryConflict("任务已更新，请重新核对失败记录")
+            if last is None or not manual_retry_allowed(snapshot, evidence):
+                raise RetryConflict("当前步骤不能安全重试或已达到尝试上限")
+            state = transition(run.status, event, retries_left=run.retries_left)
+            timestamp = db_time(now)
+            # retryable=1 释放每步唯一的未决记录槽位，使 RecoveryManager 和 begin
+            # 仍能按原协议复核。保留原 invocation、epoch、attempt_no 和失败完成时间。
+            failure = evidence.failure if last.status is AttemptStatus.UNKNOWN and evidence else None
+            if failure:
+                failure.validate()
+            granted = db.execute("""
+                UPDATE workflow_agent_turns SET status='FAILED', retryable=1, error_code=?, error_message=?
+                WHERE invocation_id=? AND status=? AND retryable=0
+            """, (failure.error_code if failure else last.error_code,
+                  failure.error_message if failure else last.error_message, last.invocation_id, last.status))
+            step = db.execute("""
+                UPDATE workflow_steps SET status='PENDING', error=NULL, next_retry_at=NULL, updated_at=?
+                WHERE run_id=? AND step_id=? AND epoch=? AND status='FAILED'
+            """, (timestamp, run_id, last.step_id, last.epoch))
+            updated = db.execute("""
+                UPDATE workflow_runs SET status=?, version=version+1, updated_at=?
+                WHERE run_id=? AND submitted_by=? AND version=?
+            """, (state, timestamp, run_id, actor, expected_version))
+            if granted.rowcount != 1 or step.rowcount != 1 or updated.rowcount != 1:
+                raise RetryConflict("重试条件已变化，请刷新任务")
+            detail = f"手动重试已提交，步骤 {last.step_id} 等待领取"
+            if failure:
+                detail = f"已核实首次请求被拒绝。{failure.error_message}。{detail}"
+            recorded = db.execute("""
+                INSERT INTO workflow_outbox
+                    (event_id, run_id, seq, event_type, run_version, request_id, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (str(uuid4()), run_id, snapshot.last_seq + 1, event, expected_version + 1,
+                  request_id, detail, timestamp))
+            if recorded.rowcount != 1:
+                raise WorkflowDataError("未能记录重试事件，已撤销本次重排")
+            return expected_version + 1

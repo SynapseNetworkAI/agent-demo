@@ -8,7 +8,7 @@ from typing import Protocol
 
 from ..workflow.state import WorkflowState
 from .schemas import (
-    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, TaskDetail, TaskPage, TaskReceipt,
+    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, TaskDetail, TaskPage, TaskReceipt,
 )
 
 
@@ -26,6 +26,10 @@ class TaskBoard(Protocol):
 
     def detail(self, run_id: int, *, actor: str) -> TaskDetail:
         """读取 RunSnapshot，核对证据并计算当前身份在此版本可以执行的动作。"""
+        ...
+
+    def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:
+        """只把已核实的失败步骤重新排队，不在 API 中调用执行器。"""
         ...
 
     def events(self, run_id: int, *, actor: str, after_seq: int, limit: int) -> list[EventView]:
