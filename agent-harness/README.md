@@ -4,6 +4,8 @@
 
 从 [engine.run](src/agent_harness/engine.py) 开始，跟踪 `Model.decide` 返回的 `Call` 和 `Answer`。自研引擎可以独立运行。会话、消息、摘要和分词器均归本项目管理。
 
+[Agent Workflow](../agent-workflow/README.md) 通过 `local_v1` 调用这套 SDK。默认的 `ds_v1` 使用官方 DeepSeek Harness。切换工作流执行器用 `harness.default_profile`，切换本引擎的模型供应商用 `model.provider`。自研引擎已注册 `get_disk_space`，目前没有自动开发所需的文件编辑工具。
+
 | 学习主题 | 阅读和练习 |
 | --- | --- |
 | 引擎和工具 | [架构](docs/architecture.md) · [手写教程](docs/tutorial.md) · [每轮消息](docs/agent-loop.md) · [工具路由](docs/deepseek-harness-tool-routing.md) |
@@ -52,6 +54,10 @@ with AgentHarness() as sdk:
         saved_id = first.session_id
         print(first.turn_id, first.final_response, first.usage)
 
+        # 在同一个 SDK 会话里只读第一轮，保留这轮消息在整段历史中的位置。
+        for position, message in sdk.read_turn(saved_id, first.turn_id):
+            print(position, message.role, message.tool_name, message.call_id)
+
         # 模拟重新打开同一个会话。新一轮会自动读取已保存的对话。
         followup = sdk.resume_session(saved_id).run("项目的代号是什么？")
         print(followup.finish_reason, followup.final_response)
@@ -60,6 +66,17 @@ with AgentHarness() as sdk:
 [公开入口](src/agent_harness/harness/sdk.py) 负责创建和恢复会话。[会话句柄](src/agent_harness/harness/session.py) 在 `run` 时严格加载需要恢复的历史。历史缺失或只有空会话记录时抛出 `SessionNotFound`，不会静默创建同名空会话。内存或关闭自动保存时仅支持在同一新句柄上继续。每次 `sdk.run(prompt)` 都开启独立对话。
 
 [执行结果](src/agent_harness/harness/result.py) 包含真实轮次号、结束原因、回答、决策次数、本地工具次数和毫秒耗时。DeepSeek 模型返回实际用量时按本轮聚合，缺失时 `usage=None`。空白回答会在保存前被拒绝。模型或存储异常会抛出 `HarnessError`。引擎预算耗尽会返回 `max_steps` 或 `timeout`，不会保存未完成的消息。`cancelled` 为预留枚举。工作流的会话映射见[接入设计](../agent-workflow/docs/workflow-harness.md)。
+
+### 只读查询和恢复会话有什么区别
+
+| 入口 | 发生的操作 |
+| --- | --- |
+| `sdk.start_session()` | 分配独立的 SDK 会话编号，首次成功后才持久化 |
+| `sdk.resume_session(session_id).run(prompt)` | 加载原会话并执行新问题，成功后追加一个新轮次 |
+| `sdk.read_turn(session_id, turn_id)` | 用 SQLite 只读连接按轮次查询，返回有序的 `(position, Message)` 元组序列。没有匹配行时返回空元组 |
+| `Session.turn_messages(turn_id)` | 在引擎内部的 `Session` 上读取当前内存快照，适合跟踪尚未保存的轮次 |
+
+`read_turn` 需要 `storage = "sqlite"` 和 `auto_save = true`，不会创建模型或发起新请求。它跳过系统消息和 SDK 回放字段，保留工具名与 `call_id`，工具参数和结果正文为空。用户问题和助手回答仍可能包含敏感信息。[看板读取器](../agent-workflow/src/agent_workflow/adapters/messages.py)在返回给前端前进一步遮盖凭据和本机路径。可运行 [SDK 只读回归](tests/harness/test_sdk.py) 验证跨轮位置和数据隔离。
 
 ## 查看字段说明
 
@@ -81,10 +98,10 @@ ORDER BY ordinal_position;
 | model.deepseek | [DeepSeekModel](src/agent_harness/models/deepseek.py) 使用 model、base_url、max_tokens、temperature、thinking、web_search。混合使用联网搜索和本地工具时保持 thinking 开启 |
 | model.openai | [OpenAIModel](src/agent_harness/models/openai_adapter.py) 接收配置，`decide()` 和 `generate_text()` 留作手写练习，调用会抛出 NotImplementedError |
 | context | `strategy` 默认使用 `sliding_window`，也可改为 `summary` 使用[增量摘要](docs/context-compressor.md)。两个策略使用相同的 `ContextManager.build()` 入口 |
-| session | storage 可选 sqlite 或 memory。默认 SQLite 按会话 ID 在任务成功后保存。auto_save=false 允许读取历史但不保存本轮。memory 只保留单次运行的历史 |
+| session | storage 可选 sqlite 或 memory。默认 SQLite 按会话 ID 在任务成功后保存。CLI 的 auto_save=false 允许读取历史但不保存本轮。SDK 跨进程恢复与只读查询均要求自动保存 |
 
 - api_key_env 只填环境变量名，默认读取 DEEPSEEK_API_KEY。仅使用可信配置，base_url 决定密钥和消息会发送到哪里。已有环境变量可直接使用，本地 .env 可用 `uv run --env-file .env python -m agent_harness.engine "你好"` 加载。
-- 默认配置与数据库相对路径均按源码项目根目录定位，PyCharm 工作目录变化不会另建数据库。--config 的相对路径按启动目录解析。单独安装 wheel 时请显式提供外部配置及绝对数据库路径。
+- 默认使用本项目的 `config/application.toml`。配置文件位于 `config/` 时，数据库与分词器的相对路径从其上一级目录解析，否则从本项目根目录解析。`--config` 的相对路径按启动目录解析。单独安装 wheel 时请显式提供外部配置及绝对数据库路径。
 - 当前命令行省略 `--session-id` 时会复用固定的示例 ID。要开始新会话，请显式传入一个未使用过的 ID。复用 ID 会把选中的历史发送给当前模型，切换供应商时建议开新会话。SQLite 明文保存消息、工具结果和回传字段，请勿提交数据库。
 - [启动入口](src/agent_harness/engine.py) 调用 [load_settings](src/agent_harness/config/loader.py) 一次，向[工厂](src/agent_harness/models/factory.py)注入模型配置，向 run 传入轮数、超时和会话。直接调用 run 仍可传入 Mock 模型和内存会话。
 
@@ -138,7 +155,7 @@ with sessions.open("study") as session:
 
 在 SQLite 模式下，`with` 正常结束且开启 `auto_save` 才会写回。异常退出时跳过保存并关闭连接。内存模式每次打开都创建独立会话。只需要临时会话时，可直接调用 `SessionManager.new()`。
 
-默认数据库为 `data/sessions.sqlite3`。[sql/schema.sql](sql/schema.sql) 定义 `sessions`、`messages`、`context_summaries` 与相关索引。`SessionManager.has_saved_turn` 可在引擎侧检查持久化结果。Workflow 消费 SDK 回执，不需要访问消息库。
+默认数据库为 `data/sessions.sqlite3`。[sql/schema.sql](sql/schema.sql) 定义 `sessions`、`messages`、`context_summaries` 与相关索引。`SessionManager.has_saved_turn` 可在引擎侧检查持久化结果。Workflow 使用 SDK 回执确认执行，查询历史时通过 `AgentHarness.read_turn()` 读取本轮，工作流库不复制聊天正文。
 
 脚本可以重复执行，保留已有数据。建库脚本默认读取配置中的 `session.database`。纯内存模式使用 `session.storage = "memory"`，无需初始化。参见[两次提问和八条消息的示例](docs/python-session-manager.md#turn-id)。
 
@@ -200,7 +217,9 @@ Both adapters follow the [Model protocol](src/agent_harness/contracts.py). In su
 
 At task startup, `ContextManager.open(model, settings)` measures fixed tool definitions once. Each `manager.build(session)` uses the current messages. With the default DeepSeek teaching window of 10,000 tokens, the input threshold is 8,000 and the recent-history target is 2,000. Tool definitions count toward the threshold. A separate summary request has a fixed output cap of 192 tokens and an input limit of 9,808. Changing the trigger ratio leaves that cap unchanged.
 
-When migrating, remove the `token_budget` argument from `run()` and `build()` and delete the old `context.token_budget` and `context.summary_input_budget` keys.
+### Read a saved SDK turn
+
+The `local_v1` workflow adapter uses this package. The default `ds_v1` workflow uses the official DeepSeek Harness. With SQLite and automatic saving enabled, `AgentHarness.read_turn(session_id, turn_id)` returns ordered pairs of the original position and a message without running the model. It omits system messages, raw replay data and tool payloads. User and assistant text still requires redaction before display. Use `resume_session(session_id).run(prompt)` to continue the conversation.
 
 ### Persist a conversation
 

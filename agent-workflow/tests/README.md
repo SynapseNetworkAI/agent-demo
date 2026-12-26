@@ -1,12 +1,32 @@
 # 按类或函数查找测试
 
+[仓库首页](../../README.md) · [Worker 运行说明](../README.md) · [自研引擎](../../agent-harness/README.md) · [浏览器测试](../../agent-web/README.md#开发测试)
+
+## 先验证从任务提交到草稿 PR
+
+在 `agent-workflow/` 下使用仓库根目录的解释器。下面的测试使用临时 Git 仓库和数据库，官方 SDK 联调通过本机回放服务运行。无需付费密钥，不会向真实 GitHub 仓库推送。
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.test_automated_delivery -v
+../.venv/bin/python -m unittest tests.api.test_manual_retry tests.api.test_legacy_retry -v
+../.venv/bin/python -m unittest tests.api.test_turn_messages tests.workflow.runtime_lab -v
+```
+
+| 功能 | 测试 | 关注点 |
+| --- | --- | --- |
+| [自动交付](../docs/automated-development.md) | [workflow/test_automated_delivery.py](workflow/test_automated_delivery.py) | 分支创建、隔离开发、补测试、验收失败后修复、核对原 PR |
+| [手动重试](../docs/execution-journal.md#manual-retry) | [api/test_manual_retry.py](api/test_manual_retry.py) · [api/test_legacy_retry.py](api/test_legacy_retry.py) | Git 准备失败、模型明确拒绝、并发点击、旧归档取证 |
+| [本轮消息](../docs/fastapi-workflow.md#turn-messages) | [api/test_turn_messages.py](api/test_turn_messages.py) · [SDK 只读测试](../../agent-harness/tests/harness/test_sdk.py) | 任务与轮次归属、接管旧回执、按位置读取、隐藏工具数据、损坏或缺失的归档 |
 | [调度结果与异常](../docs/workflow-worker.md#outcomes) | [workflow/test_worker_outcomes.py](workflow/test_worker_outcomes.py) | 临时库子进程退出码、快照异常与失租、处理和清理同时失败、常驻轮询退避 |
 | [Worker 数据库预检](../docs/workflow-worker.md#database-check) | [workflow/test_database_check.py](workflow/test_database_check.py) | 缺库、缺列、缺索引、无效文件、外键异常、写锁冲突、独立检查与正常启动 |
 | [执行器生命周期与检查](../docs/workflow-harness.md#health) | [workflow/test_health.py](workflow/test_health.py)、[test_config.py](test_config.py) | 初始化与释放、手动探测、认证失败、缓存到期、检查失败不领取、配置校验 |
 | [权限和会话恢复](../src/agent_workflow/adapters/deepseek.py) | [workflow/test_harness.py](workflow/test_harness.py)、[workflow/runtime_lab.py](workflow/runtime_lab.py) | 创建及恢复权限、发送前复核、单次业务输入、真实 SDK 本地回放 |
+
+DeepSeek 归档测试需要本机 `zstd`，缺少命令时部分归档用例会跳过。
+
 ## 第 06 题怎样测试执行日志
 
-在 `agent-workflow/` 下先运行默认回归中的[执行日志约束](workflow/test_execution_journal.py)，再按[手写顺序](../docs/execution-journal.md)运行 [journal_lab](workflow/journal_lab.py)。后者包含 15 个练习用例，需单独运行。默认回归包含[接管和失败分流](workflow/test_worker_recovery.py)及[跨 Worker 补交旧回执](workflow/test_harness.py)。测试只使用临时数据库，不调用模型。
+在 `agent-workflow/` 下先运行默认回归中的[执行日志约束](workflow/test_execution_journal.py)，再按[手写顺序](../docs/execution-journal.md)运行 [journal_lab](workflow/journal_lab.py)。后者可单独运行，也包含在 `--all` 中。默认回归包含[接管和失败分流](workflow/test_worker_recovery.py)及[跨 Worker 补交旧回执](workflow/test_harness.py)。测试只使用临时数据库，不调用模型。
 
 ```sh
 ../.venv/bin/python -m unittest tests.workflow.test_execution_journal tests.test_init_db -v
@@ -18,7 +38,7 @@
 
 ## 两个项目分别运行测试
 
-在仓库根目录执行下列命令。默认运行离线回归，工作流另含本机 SDK 联调。加 `--all` 还会执行待手写的练习，失败时返回非零退出码。
+在仓库根目录执行下列命令。默认运行离线回归，工作流另含本机 SDK 联调。加 `--all` 还会执行全部 `*_lab.py`，失败时返回非零退出码。
 
 ```sh
 ./agent-harness/infra/test.sh
@@ -29,7 +49,7 @@
 
 任务库用 [工作流夹具](sqlite_fixture.py) 建立，自研 SDK 联调使用 [独立会话夹具](config_fixture.py)。各自按对应项目 SQL 初始化临时文件。
 
-## 拆分后先跑官方 SDK 联调
+## 官方 SDK 联调
 
 [接入测试](workflow/test_harness.py) 使用临时 SQLite 和可控的 SDK 返回对象，随默认套件运行。[运行时联调](workflow/runtime_lab.py) 显式启动官方进程与本机模型回放服务。完整命令和后续手写顺序见[下一步](../docs/next-steps.md)。
 
@@ -47,7 +67,7 @@
 # 跑一个包，包含它下面的所有测试文件
 ../.venv/bin/python -m unittest discover -s tests/workflow -t . -v
 
-# 跑全部测试
+# 发现当前项目所有 test_*.py，用 --all 脚本另含 *_lab.py
 ../.venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
@@ -55,7 +75,7 @@
 
 ## 领取完成后，怎样单独测试 _process
 
-[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。默认脚本包含 SDK 与执行器回归。独立验收用例仍需显式运行，保留占位符时会报 `NotImplementedError`。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
+[process_lab.py](workflow/process_lab.py) 按分派、提问、执行、验收拆成四组。[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 检查轮次、模型决策和会话保存。[executor_lab.py](workflow/executor_lab.py) 先用 SDK 替身检查适配器，再接入真实引擎。默认脚本包含 SDK 与执行器回归。单独运行 `../.venv/bin/python -m unittest tests.workflow.process_lab.VerifyTests -v` 可检查独立验收与报告匹配。具体命令见[分组自测顺序](../docs/workflow-process.md#tests)。
 
 ## 第 06 题怎样测试续租
 
@@ -94,7 +114,7 @@
 
 | 被测类或函数 | 测试文件 | 关注点 |
 | --- | --- | --- |
-| [工作流连接](../src/agent_workflow/database.py) / [离线建库](../infra/init_db.py) | [test_database.py](test_database.py) · [test_init_db.py](test_init_db.py) | 运行时只打开已有文件并启用外键，建表与结构检查只在离线执行 |
+| [工作流连接](../src/agent_workflow/database.py) / [离线建库](../infra/init_db.py) | [test_database.py](test_database.py) · [test_init_db.py](test_init_db.py) | 离线建表，运行时只打开已有文件并启用外键，Worker 领取前做只读结构预检 |
 | [transition / WorkflowState](../src/agent_workflow/workflow/state.py) | [workflow/test_workflow_state.py](workflow/test_workflow_state.py) | 领取、执行、验收和异常状态 |
 | [worker.main / DefaultWorkflowRunner](../src/agent_workflow/workflow/worker.py) | [workflow/test_workflow_worker.py](workflow/test_workflow_worker.py) | 单次调试、空队列、竞争失败、测试数据按队列顺序领取、提交结果 |
 | [SQLiteWorkerStore](../src/agent_workflow/workflow/sqlite_worker.py) | [workflow/test_workflow_lease.py](workflow/test_workflow_lease.py) | 候选查询、双连接竞争、过期接管和回滚 |

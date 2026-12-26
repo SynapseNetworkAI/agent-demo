@@ -1,58 +1,152 @@
 # Agent Demo
 
-[中文](#中文) · [English](#english) · [下一步手写练习](agent-workflow/docs/next-steps.md)
+[中文](#中文) · [English](#english) · [任务看板](agent-web/README.md) · [工作流](agent-workflow/README.md) · [自研引擎](agent-harness/README.md) · [测试索引](agent-workflow/tests/README.md)
 
 ## 中文
 
-这个仓库用一张任务卡串起 Python Agent 的两层工作。**Workflow 管任务，Harness 管对话**。你可以从看板提交任务，也可以单独运行引擎，观察模型怎样选择工具、保存会话和裁剪上下文。
+提交一张任务卡，Worker 就能在隔离目录中开发、补测试、运行独立验收，最后向 GitHub 提交草稿 PR。**只有远端 PR 的提交与验收通过的版本一致，工单才进入 `READY`。** 到这里自动流程结束，合并由仓库维护者决定。
 
-| 子项目 | 主要入口 | 配置和数据 |
+可以从两个入口学习。想看任务怎样流转，从 [DefaultWorkflowRunner.run_once](agent-workflow/src/agent_workflow/workflow/worker.py) 开始。想看一次提问怎样触发工具调用，从 [engine.run](agent-harness/src/agent_harness/engine.py) 开始。默认交付流程使用官方 DeepSeek Harness，自研引擎可以单独运行。
+
+### 一张任务卡如何变成 PR
+
+```mermaid
+flowchart TD
+    A["看板提交需求、验收条件、Git 地址和目标分支"] --> B["FastAPI 入队，Worker 领取步骤"]
+    B --> C["开发 Agent 修改业务代码"]
+    C --> D["测试 Agent 基于开发提交新增测试"]
+    D --> E{"独立检出候选提交并运行 unittest"}
+    E -->|通过| F["推送已验证的提交，创建草稿 PR"]
+    E -->|断言失败且有修复次数| G["修复 Agent 保留测试，修改业务代码"]
+    G --> E
+    E -->|证据不足| H{"还有重验次数？"}
+    H -->|有| E
+    H -->|无| I["BLOCKED，查看失败原因"]
+    E -->|修复次数耗尽| I
+    F --> J{"已确认 PR 与候选提交一致？"}
+    J -->|是| K["READY，展示 PR 链接"]
+    J -->|结果未知| L["只查询原操作，避免重复创建"]
+    L -->|核对成功| K
+    L -->|冲突或核对次数耗尽| I
+```
+
+开发、写测试和修复分别使用独立的 SDK 会话和工作副本，靠 Git 提交与验收报告交接。Agent 编辑文件，Worker 负责 Git 操作。当前验收器运行 Python `unittest`，要求实际执行有效的新增测试。详见[自动交付设计](agent-workflow/docs/automated-development.md)。
+
+### 三个子项目如何协作
+
+| 子项目 | 职责 | 配置与数据 |
 | --- | --- | --- |
-| [agent-workflow · 工作流](agent-workflow/README.md) | FastAPI、Worker、状态机和 SDK 适配器 | [配置](agent-workflow/config/application.toml) · [8 张工作流表](agent-workflow/sql/schema.sql) · `agent-workflow/data/workflow.sqlite3` |
-| [agent-harness · 自研引擎](agent-harness/README.md) | `engine.run`、模型、工具、上下文与 SDK | [配置](agent-harness/config/application.toml) · [3 张会话表](agent-harness/sql/schema.sql) · `agent-harness/data/sessions.sqlite3` |
-| [agent-web · 任务看板](agent-web/README.md) | 创建任务、看板和详情弹窗 | [通过 HTTP 访问工作流](agent-web/docs/architecture.md) |
+| [agent-web](agent-web/README.md) | React 看板、提交任务、查看消息和手动重试 | [Vite 代理](agent-web/vite.config.ts) 转发到 FastAPI |
+| [agent-workflow](agent-workflow/README.md) | FastAPI、SQLite 队列、Worker、验收与 GitHub 交付 | [配置](agent-workflow/config/application.toml) · [工作流表](agent-workflow/sql/schema.sql) · `data/workflow.sqlite3` · `data/dsh/` |
+| [agent-harness](agent-harness/README.md) | Python SDK、Agent Loop、工具、上下文与持久会话 | [配置](agent-harness/config/application.toml) · [会话表](agent-harness/sql/schema.sql) · `data/sessions.sqlite3` |
+
+两个 Python 包共用一个 uv 工作区。表中路径相对于各自的子项目。配置、数据、SQL 和启动脚本各自独立。
+
+<details>
+<summary>展开架构图，查看任务、执行凭据和对话分别存在哪里</summary>
 
 ```mermaid
 flowchart LR
-    UI[agent-web] -->|提交与查询| API[FastAPI]
-    API --> Q[(workflow.sqlite3)]
-    Worker <-->|领取步骤和保存结果| Q
-    Worker -->|ds_v1 默认| DS[官方 DeepSeek Harness]
-    Worker --> Git[隔离工作区与 Git 缓存]
-    Git --> V[独立验收]
-    V -->|通过后核对| PR[GitHub 草稿 PR]
-    DS --> Home[agent-workflow/data/dsh]
-    Worker -->|local_v1| SDK[自研 HarnessSession]
-    SDK --> Loop[engine.run]
-    CLI[Harness 命令行] --> Loop
-    Loop <-->|SessionManager| S[(sessions.sqlite3)]
+    UI["agent-web"] -->|提交、查询、重试| API["FastAPI"]
+    API <-->|任务与执行凭据| DB[("workflow.sqlite3")]
+    W["Worker"] <-->|领取、续租、提交结果| DB
+    W --> G["Git 工作区、独立验收、GitHub"]
+    W -->|ds_v1| DS["官方 DeepSeek Harness"]
+    DS --> ARC["DeepSeek 会话归档"]
+    W -->|local_v1| SDK["自研 AgentHarness"]
+    SDK --> Engine["engine.run"]
+    Engine <-->|SessionManager| Sessions[("sessions.sqlite3")]
+    API -->|按步骤查消息| Reader["读取与脱敏"]
+    Reader -->|解析归档| ARC
+    Reader -->|SDK 只读查询| Sessions
 ```
 
-看板提交完整 Git 地址、目标分支和任务要求。工作流用一个 `session_id` 追踪整张卡，开发、编写测试和修复各自使用独立 SDK 会话和隔离目录，靠 Git 提交与报告交接。验收通过后 Worker 自动创建草稿 PR，回读确认后标记完成。详见[自动交付配置与流程图](agent-workflow/docs/automated-development.md)。
+</details>
 
-### 第一次运行
+### 快速开始
 
-从仓库根目录执行。两个 Python 包使用一个 uv 工作区管理依赖，各自维护 `config/`、`sql/`、`data/` 和 `infra/`。只用看板和官方 SDK 时可以跳过 Harness 建库。
+以下命令都从仓库根目录开始。使用 Python 3.12、uv 和 Git。启动看板还需要 Node.js 22 和 npm。
+
+**1. 安装依赖，离线跑通一次交付**
 
 ```sh
 uv sync --locked --all-packages --all-extras --python 3.12
-.venv/bin/python agent-workflow/infra/init_db.py
-.venv/bin/python agent-harness/infra/init_db.py
-./agent-workflow/infra/start.sh
+(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_automated_delivery.DeliveryTests.test_full_flow_verified_head_and_one_pr -v)
 ```
 
-打开 [FastAPI 文档](http://127.0.0.1:8000/docs)，另开终端按 [看板说明](agent-web/README.md) 启动前端。默认只启动 API。真实运行 Worker 前先确认允许的仓库、Git 与 GitHub CLI 权限及模型费用。
+[这个测试](agent-workflow/tests/workflow/test_automated_delivery.py)使用临时 Git 仓库和 SQLite，走过一次测试失败、修复和再次验收。模型与 GitHub 请求由测试夹具替代，无需密钥，也不会向远端写入。
 
-| 目标 | 从仓库根目录执行 |
+**2. 启动 API 和看板**
+
+首次运行在终端 A 离线建表并启动 API。旧库升级先看[迁移说明](agent-workflow/README.md#database)。
+
+```sh
+.venv/bin/python agent-workflow/infra/init_db.py
+./agent-workflow/infra/start.sh api
+```
+
+在终端 B 启动前端。
+
+```sh
+cd agent-web
+npm ci
+npm run dev
+```
+
+打开[本地看板](http://127.0.0.1:5173/) 或 [FastAPI 文档](http://127.0.0.1:8000/docs)。只运行这两个服务时，提交的任务会留在「待执行」。当前版本使用固定本地身份，请只绑定回环地址。
+
+**3. 运行真实 Worker**
+
+先检查 [agent-workflow/config/application.toml](agent-workflow/config/application.toml)。仓库中的 `workflow.workspace_root` 是开发机绝对路径，换机可改成 `"data/workspaces"`。在 `workflow.repositories` 中只登记受信任且有权写入的 GitHub 仓库。修改配置后重启 API 和 Worker。
+
+在终端 C 设置 `DEEPSEEK_API_KEY`，确认本机 Git 凭据可推送、GitHub CLI 已登录，并按[验收环境说明](agent-workflow/README.md#verification)准备系统沙箱或 Docker 镜像。以下三条命令只检查环境。
+
+```sh
+./agent-workflow/infra/start.sh worker --check-db
+./agent-workflow/infra/start.sh worker --profile ds_v1 --check
+gh auth status --hostname github.com
+```
+
+**以下命令会处理真实队列。** 任务内容和相关源码可能发给模型服务并产生费用。目标分支缺失时，Worker 会在开发前尝试从远端 `master` 创建，找不到 `master` 时改用 `main`。验收通过后再发布任务分支和草稿 PR。
+
+```sh
+# 单步调试，最多处理一个候选步骤
+./agent-workflow/infra/start.sh worker --profile ds_v1
+
+# 或持续轮询该配置的所有任务，按 Ctrl+C 停止
+./agent-workflow/infra/start.sh worker --profile ds_v1 --watch
+```
+
+### 从看板排查任务
+
+| 现象 | 检查位置 |
 | --- | --- |
-| 自研引擎命令行帮助 | `./agent-harness/infra/start.sh` |
-| 用已配置模型提问 | `./agent-harness/infra/start.sh --session-id study "你好"` |
-| 处理队列中的一个步骤 | `./agent-workflow/infra/start.sh worker` |
-| 持续执行队列，验收通过后创建草稿 PR | `./agent-workflow/infra/start.sh worker --watch` |
-| 跑两个项目的离线回归 | `./agent-harness/infra/test.sh` 和 `./agent-workflow/infra/test.sh` |
-| 分别运行全部测试，含手写练习 | `./agent-harness/infra/test.sh --all` 和 `./agent-workflow/infra/test.sh --all` |
+| 提交后停在「待执行」 | 确认 API 和 Worker 使用同一数据库，Worker 的 `--profile` 匹配提交时绑定的配置。单步命令执行后会退出 |
+| 开发或写测试已经完成 | 展开「执行记录 → 查看本轮消息」。按步骤读取脱敏对话和工具往返，DeepSeek 归档读取需要 `zstd`。见[消息接口](agent-workflow/docs/fastapi-workflow.md#turn-messages) |
+| Git 拉取失败或模型明确拒绝请求 | 排除故障后，在允许安全重做的卡片上点击「手动重试」。原步骤重新入队，保留任务编号、会话和失败记录。见[重试规则](agent-workflow/docs/execution-journal.md#manual-retry) |
+| Agent 中断或 PR 创建结果不明 | 查看执行凭据和任务动态。结果不明的模型调用暂停核实，PR 由 Worker 核对原操作。见[租约与接管](agent-workflow/docs/workflow-recovery.md) |
 
-工作流回归会启动官方 SDK 子进程和本机回放服务，无需付费密钥。`--all` 还会执行 `*_lab.py` 中的测试，未完成的练习会如实返回失败。详见[测试索引](agent-workflow/tests/README.md)和[接入说明](agent-workflow/docs/workflow-harness.md)。
+### 单独运行自研引擎
+
+只使用默认 `ds_v1` 的工作流可以跳过这一步。自研 SDK 和 CLI 读取 [agent-harness/config/application.toml](agent-harness/config/application.toml)，支持滑动窗口和增量摘要。`local_v1` 目前支持对话和本地磁盘查询，缺少自动开发所需的文件编辑工具。
+
+```sh
+.venv/bin/python agent-harness/infra/init_db.py
+./agent-harness/infra/start.sh
+# 配好模型密钥后，下面的提问会调用真实模型
+./agent-harness/infra/start.sh --session-id study "磁盘还剩多少？"
+```
+
+### 回归测试
+
+```sh
+./agent-harness/infra/test.sh --all
+./agent-workflow/infra/test.sh --all
+(cd agent-web && npm test && npm run build)
+(cd agent-web && npx playwright install chromium && npm run test:e2e)
+```
+
+Python 脚本省略 `--all` 时只跑默认回归。工作流测试会启动官方 SDK 和本机回放服务，浏览器测试会启动独立 API 和测试库。按功能定位用例见[测试索引](agent-workflow/tests/README.md)。
 
 ### 从一次磁盘查询读懂循环
 
@@ -76,11 +170,43 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 ## English
 
-[Agent Workflow](agent-workflow/README.md) runs the task API and a one-step worker. [Agent Harness](agent-harness/README.md) contains the Python agent loop, tools, context policies and session store. [Agent Web](agent-web/README.md) talks to the API. Both Python packages use the same uv workspace. Each owns its configuration, SQL schema, data directory and scripts.
+[Agent Web](agent-web/README.md) sends tasks to [Agent Workflow](agent-workflow/README.md). A Worker claims one step at a time from SQLite. The default `ds_v1` profile uses the official DeepSeek Harness in separate sessions and checkouts for development, test writing and repairs. The Worker runs Python `unittest` against the candidate commit, publishes the verified version and checks the draft PR on GitHub. `READY` means the PR was confirmed. Merging remains a maintainer decision.
 
-Run the setup commands above from the repository root. Workflow stores tasks in `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. Configure a shared workspace root and trusted GitHub URLs in [application.toml](agent-workflow/config/application.toml). The default `ds_v1` worker uses separate SDK sessions and checkouts for development, tests and repairs. After independent Python verification, it publishes the verified commit and confirms a draft PR. The task ends there. See the [delivery guide](agent-workflow/docs/automated-development.md).
+[Agent Harness](agent-harness/README.md) provides a separate Python SDK and agent loop with local tools, session persistence, a sliding window and incremental summaries. The `local_v1` profile currently lacks the file-editing tools required for automated delivery. The OpenAI adapter's `decide()` and `generate_text()` are still exercises.
 
-Run each package’s `infra/test.sh` for offline regression tests. Add `--all` to include unfinished exercises. Live prompts and worker jobs may incur API charges.
+### Quick start
+
+Use Python 3.12, uv, Git, Node.js 22 and npm. Run these commands from the repository root in two terminals. Each Python package owns its configuration and SQLite database.
+
+```sh
+# Terminal A — initialize the workflow database offline and start FastAPI
+uv sync --locked --all-packages --all-extras --python 3.12
+.venv/bin/python agent-workflow/infra/init_db.py
+./agent-workflow/infra/start.sh api
+```
+
+```sh
+# Terminal B — start the board
+cd agent-web
+npm ci
+npm run dev
+```
+
+Open the [board](http://127.0.0.1:5173/) or [API docs](http://127.0.0.1:8000/docs). Keep both services on loopback. The API uses a fixed local identity. Submissions wait in the queue until a Worker runs.
+
+Before starting a Worker, replace the machine-specific `workflow.workspace_root` in [application.toml](agent-workflow/config/application.toml) and register trusted GitHub URLs in `workflow.repositories`. Restart the API after configuration changes. Set `DEEPSEEK_API_KEY`, check Git push access and GitHub CLI authentication, and prepare the [verification environment](agent-workflow/README.md#verification).
+
+```sh
+# Terminal C — check the database and model without claiming a task
+./agent-workflow/infra/start.sh worker --check-db
+./agent-workflow/infra/start.sh worker --profile ds_v1 --check
+```
+
+Run `./agent-workflow/infra/start.sh worker --profile ds_v1` for one step or append `--watch` to process the matching queue continuously. Live runs may send code to a paid model and write to GitHub. A missing target branch is created from remote `master` or, if absent, `main`. The Worker stops if neither exists. See the [delivery guide](agent-workflow/docs/automated-development.md).
+
+The task dialog displays sanitized messages per execution turn. DeepSeek history requires access to the Worker’s archive and `zstd`. A missing transcript leaves the execution record intact. For a confirmed, retryable failure, manual retry queues the same step and preserves prior attempts. Uncertain PR writes are reconciled against the original operation.
+
+Run each Python package’s `infra/test.sh --all` for the full offline suite. See the [web test instructions](agent-web/README.md) for browser tests.
 
 ### Trace a disk space query
 
@@ -103,5 +229,3 @@ The walkthroughs linked below are in Chinese.
 | How does the model request a local function? | [DeepSeek adapter](agent-harness/src/agent_harness/models/deepseek.py) · [Tool registration](agent-harness/src/agent_harness/tools/bootstrap.py) | [Tool routing](agent-harness/docs/deepseek-harness-tool-routing.md) |
 | How does the next turn recover history? | [Session manager](agent-harness/src/agent_harness/session/manager.py) · [SQLite store](agent-harness/src/agent_harness/session/sqllite/store.py) | [Session lifecycle and incremental writes](agent-harness/docs/python-session-manager.md) |
 | Which messages fit in the next request? | [Context manager](agent-harness/src/agent_harness/context/manager.py) · [Sliding window](agent-harness/src/agent_harness/context/window.py) | [Token counting](agent-harness/docs/token-meter.md) · [Context budgets](agent-harness/docs/context-manager.md) |
-
-The engine runs synchronously and handles one local tool call per model decision. The DeepSeek adapter is ready to use. OpenAI's `decide()`, history summaries, and long-term memory remain exercises. See the [package guide](agent-harness/README.md), [architecture notes](agent-harness/docs/architecture.md), and [configuration](agent-harness/config/application.toml).
