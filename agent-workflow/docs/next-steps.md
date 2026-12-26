@@ -9,7 +9,16 @@
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness -v)
 ```
 
-**下一步先打通 Git 工作区。** 看[从一张工单到一条草稿 PR](automated-development.md)，跑[本地多工作区实验](git-workspace-lab.md)。先写 `WorkspaceManager.prepare` 与本地提交，再实现只读的 [CandidateReader.find](../src/agent_workflow/workflow/executor.py)。测试本步的新提交、其他步骤的提交和旧代次的提交三种情况。当前只在测试中注入读取器，命令行不会从回答中猜测 Git 结果。
+**当前进度**　[Git 工作区、独立验收和草稿 PR](automated-development.md) 已接通。下一步建议跟一条失败后修复的任务。在 `agent-workflow/` 运行以下两组测试。
+
+```sh
+../.venv/bin/python -m unittest tests.workflow.runtime_lab.RuntimeTests.test_official_runtime_writes_code_then_tests_in_separate_checkouts -v
+../.venv/bin/python -m unittest tests.workflow.test_automated_delivery -v
+```
+
+1. 在 `WorkspaceManager._pin`、`prepare` 和 `commit` 查看同一任务的基线和每步检出目录。
+2. 在 `finish_stage` 看首次失败时的修复预算，再确认修复的父提交包含新增测试。
+3. 在 `authorize_send` 和 `_deliver` 看回执丢失后如何防止重复创建 PR。最后给第二种测试框架设计验收适配器，保留相同的 `VerificationReport`。
 
 ### 对照 latest 观察已经接通的执行器
 
@@ -121,4 +130,4 @@ flowchart TD
 | 9 | [授权与草稿交付](python-agent/02-workflow.md#task07) | 将授权绑定到提交和报告。按[交付设计](automated-development.md)区分推送、创建草稿与回执丢失，核实同一操作 |
 | 10 | 持续调度与联调 | 从看板提交一次，Worker 持续领取直到 PR 已核对，或报告明确的停止原因。验证重启不重复写入 |
 
-当前先不要同时写轮询、开放文件写入或接第三个 SDK。等两个执行器都能遵守同一个工作流协议，再考虑下一步。
+学习上述流程时先使用临时仓库。在受控测试项目中做真实联调前，确认 GitHub 授权范围、测试依赖以及推理费用。

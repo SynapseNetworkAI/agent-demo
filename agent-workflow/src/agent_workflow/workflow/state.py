@@ -8,9 +8,9 @@ engine.run() 负责一次用户提问，期间模型可以请求多次工具调�
 
     当前状态              已确认的事件             下一状态
     PENDING          -- CLAIMED ----------> EXECUTING
-    EXECUTING        -- PATCH_READY ------> VERIFYING
-    VERIFYING        -- VERIFIED ---------> WAITING_APPROVAL
-    WAITING_APPROVAL -- APPROVED ---------> DELIVERING
+    EXECUTING        -- CODE_READY -------> EXECUTING（下一步写测试）
+    EXECUTING        -- PATCH_READY ------> VERIFYING（测试或修复提交）
+    VERIFYING        -- VERIFIED ---------> DELIVERING
     DELIVERING       -- REMOTE_CONFIRMED -> READY
 
 例如，工单进入 VERIFYING 后要等待验收结果。验收通过才能走上图的 VERIFIED
@@ -26,8 +26,8 @@ from enum import StrEnum
 class WorkflowState(StrEnum):
     """任务现在处于哪个阶段。
 
-    WorkflowRun.status 保存这个值。任务可能在 WAITING_APPROVAL 停留很久，
-    直到收到 APPROVED 或 REJECTED。仅知道当前状态无法预测用户会做哪个决定。
+    WorkflowRun.status 保存这个值。新的自动流程从 VERIFYING 直接进入 DELIVERING。
+    WAITING_APPROVAL 仅供独立的人工审批练习使用。
 
     StrEnum 是 Python 3.11 提供的字符串枚举。每个成员都有一个固定的字符串值，
     例如 WorkflowState.PENDING.value 是 "PENDING"。从数据库读取时用
@@ -61,11 +61,13 @@ class WorkflowEvent(StrEnum):
     # 仅首次从 PENDING 领取任务时提交 CLAIMED。接管过期步骤、领取修复步骤都不重复提交。
     CLAIMED = "CLAIMED"  # 执行者已取得本次任务的执行权。
     # 执行器检查实际产物后，再报告本轮是否有可验收的候选修改。
+    CODE_READY = "CODE_READY"  # 开发提交已生成，下一步在独立目录编写测试。
+    STAGE_FAILED = "STAGE_FAILED"  # 非模型步骤已无可自动推进的路径。
     PATCH_READY = "PATCH_READY"  # 已找到可供验收的候选修改。
     EXECUTION_BLOCKED = "EXECUTION_BLOCKED"  # 缺少候选或执行受阻，需要人工处理。
     MANUAL_RETRY = "MANUAL_RETRY"  # 已核实可安全重做，提交人确认重新排队。
 
-    # 验收和审批分别由独立验收器、审批组件确认，不能跳过其中任何一个环节。
+    # 由独立验收器确认报告，模型不能给自己的提交授权。
     TEST_FAILED = "TEST_FAILED"  # 测试已执行，确认候选存在需要修复的问题。
     VERIFIED = "VERIFIED"  # 当前候选通过了约定的独立验收。
     APPROVED = "APPROVED"  # 有权审批的人同意交付当前候选。
@@ -92,8 +94,11 @@ _TRANSITIONS: dict[tuple[WorkflowState, WorkflowEvent], WorkflowState] = {
     # 两条路径都要由存储层先核实失败凭据，不能仅根据工单阶段决定是否重做。
     (WorkflowState.BLOCKED, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
     (WorkflowState.EXECUTING, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
-    # 验收通过后还需要人工授权。
-    (WorkflowState.VERIFYING, WorkflowEvent.VERIFIED): WorkflowState.WAITING_APPROVAL,
+    # 自动任务以独立通过报告作为创建草稿的依据，不在队列中等待审批。
+    (WorkflowState.EXECUTING, WorkflowEvent.CODE_READY): WorkflowState.EXECUTING,
+    (WorkflowState.VERIFYING, WorkflowEvent.VERIFIED): WorkflowState.DELIVERING,
+    (WorkflowState.VERIFYING, WorkflowEvent.STAGE_FAILED): WorkflowState.BLOCKED,
+    (WorkflowState.DELIVERING, WorkflowEvent.STAGE_FAILED): WorkflowState.BLOCKED,
     (WorkflowState.WAITING_APPROVAL, WorkflowEvent.APPROVED): WorkflowState.DELIVERING,
     (WorkflowState.WAITING_APPROVAL, WorkflowEvent.REJECTED): WorkflowState.CANCELLED,
     # 交付时直接确认草稿就进入 READY。请求超时则进入 UNKNOWN，避免重复创建草稿。

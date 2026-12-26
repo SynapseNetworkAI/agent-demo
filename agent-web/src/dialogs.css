@@ -9,6 +9,7 @@ dialog {
   box-shadow: 0 18px 90px #0006;
   animation: pop 0.18s ease;
 }
+dialog:has(.repo-fields) { width: min(620px, calc(100% - 28px)); }
 dialog::backdrop {
   background: #06060bbb;
   backdrop-filter: blur(3px);
@@ -633,4 +634,18 @@ details > small {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* 让仓库地址拥有完整的输入宽度，手机上分支单独占一行。 */
+.fields .repo-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  align-items: start;
+}
+.repo-fields input { min-width: 0; width: 100%; }
+.draft a { color: inherit; }
+.task-modal .meta { flex-wrap: wrap; gap: 10px; }
+.task-modal .meta > span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .fields .repo-fields { grid-template-columns: minmax(0, 1fr); }
 }

@@ -47,6 +47,7 @@ class DeepSeekHarnessExecutor:
     journal: ExecutionJournal
     now_ms: Callable[[], int]
     candidates: CandidateReader | None = None
+    workspace: Path | None = None  # 单次领取的隔离工作树。在 SDK 退出后由工作区管理器回收。
 
     def initialize(self) -> None:
         """只检查本机依赖。领取后才能确定工单对应的 dsh_home 和工作区。"""
@@ -89,14 +90,22 @@ class DeepSeekHarnessExecutor:
 
     def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
         home = _task_dir(self.profile.home_root, run.session_id)
-        workspace = _task_dir(self.profile.workspace_root, run.session_id)
+        workspace = self.workspace or _task_dir(self.profile.workspace_root, run.session_id)
         # 新会话在创建时确定权限。仅给本次 SDK 子进程注入预设，不改变进程全局环境，
-        # 也不从任务内容或前端参数读取。独立工作区初始为空，不自动复制宿主仓库。
+        # 也不从任务内容或前端参数读取。正式运行时 cwd 指向本次检出的隔离副本。
         mode = PermissionMode(self.profile.permission_mode).value
+        env = {"DSH_PERMISSION_MODE": mode}
+        if self.workspace is not None:
+            # SDK 默认复制父进程环境，模型工具不应继承交付客户端的访问令牌与 SSH 代理。
+            # 工作根目录可以位于另一个 Git 工程内。限制向上查找，避免工具误操作宿主仓库。
+            env.update(HOME=str(home), GH_TOKEN="", GITHUB_TOKEN="", SSH_AUTH_SOCK="",
+                       GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_SSH_COMMAND="false",
+                       GH_CONFIG_DIR=str(home / "no-gh"), GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=str(workspace.parent))
         with DeepSeekHarness(
             dsh_home=str(home), cwd=str(workspace), model=self.profile.model,
             request_timeout_seconds=self.profile.request_timeout_seconds,
-            env={"DSH_PERMISSION_MODE": mode},
+            env=env,
         ) as sdk:
             if run.external_session_id is None:
                 session = sdk.start_session()

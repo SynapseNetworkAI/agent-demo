@@ -124,7 +124,7 @@ class ExecutorTests(unittest.TestCase):
                          str(self.profile.workspace_root / snapshot.run.session_id))
         self.factory.return_value.__exit__.assert_called_once()
 
-    def test_run_once_queues_verification_for_confirmed_candidate(self):
+    def test_run_once_queues_test_authoring_for_confirmed_candidate(self):
         """从 run_once 单步调试到真实的 finish。只替换 SDK 和 Git 工作区读取器。"""
         run_id = submit_task(self.worker, "patch", now=1)
         reader = Mock(spec=CandidateReader)
@@ -137,12 +137,12 @@ class ExecutorTests(unittest.TestCase):
 
         self.assertIs(runner.run_once("A"), WorkerOutcome.COMPLETED)
         snapshot = self.worker.get(run_id)
-        self.assertIs(snapshot.run.status, WorkflowState.VERIFYING)
+        self.assertIs(snapshot.run.status, WorkflowState.EXECUTING)
         self.assertEqual(snapshot.run.candidate_sha, reader.find.return_value.candidate_sha)
-        execute, verify = snapshot.steps
+        execute, write = snapshot.steps
         self.assertIs(execute.status, StepStatus.SUCCEEDED)
         self.assertTrue(execute.turn_id)
-        self.assertEqual((verify.step_id, verify.status), ("verify-1", StepStatus.PENDING))
+        self.assertEqual((write.step_id, write.status), ("execute-2", StepStatus.PENDING))
         reader.find.assert_called_once()
 
     def test_crash_after_complete_recovers_same_candidate_without_resending_prompt(self):
@@ -165,8 +165,8 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(reader.find.call_count, 2)
         self.assertEqual(self.executor.journal.latest(run_id, "execute-1"), replace(first, adopted_epoch=2))
         snapshot = self.worker.get(run_id)
-        self.assertIs(snapshot.run.status, WorkflowState.VERIFYING)
-        self.assertEqual([s.step_id for s in snapshot.steps], ["execute-1", "verify-1"])
+        self.assertIs(snapshot.run.status, WorkflowState.EXECUTING)
+        self.assertEqual([s.step_id for s in snapshot.steps], ["execute-1", "execute-2"])
         self.assertEqual(snapshot.steps[0].turn_id, first.turn_id)
 
     def test_changed_candidate_pauses_without_adopting_or_calling_sdk_again(self):

@@ -34,7 +34,7 @@ class RunSnapshot:
     steps: tuple[WorkflowStep, ...]  # 按创建顺序列出的全部步骤，领取后按票据中的 step_id 找当前步骤。
     candidate: Candidate | None  # run.candidate_sha 指向的候选。首次执行前为空，修复时可能仍是旧提交。
     report: VerificationReport | None  # 当前候选最近的报告，审批后固定为审批所引用的那份。未验收时为空。
-    approval: Approval | None  # 当前候选的人工决定，未审批时为空。
+    approval: Approval | None  # 当前候选的授权记录，自动验收通过后由系统登记。
     operation: DeliveryOperation | None  # 当前候选的交付记录，尚未登记交付意图时为空。
     last_seq: int  # 看板从这个位置之后拉取增量事件。
     failed_attempt: AgentAttempt | None = None  # 末步失败时同一快照内的最新尝试，不直接暴露给浏览器。
@@ -88,6 +88,10 @@ class WorkerStore(Protocol):
         只延长，不缩短。有效期无需延长时返回仍有效的票据。失效时返回 None，
         调用方停止提交。当数据库不可用时保留异常，由心跳线程报告并停止提交。
         """
+        ...
+
+    def authorize_send(self, ticket: Lease, operation_id: str, *, now: int, claim_send: bool) -> bool:
+        """核验交付租约，发起建 PR 请求前仅允许一个持有人登记 SENDING。"""
         ...
 
     def finish(self, ticket: Lease, *, now: int, result: StepResult) -> bool:

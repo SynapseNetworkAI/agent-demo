@@ -36,7 +36,7 @@ def initialize(target: Path) -> None:
         steps = {row[1] for row in db.execute("PRAGMA table_info(workflow_steps)")}
         if fields:
             db.execute("SELECT turn_id FROM workflow_agent_turns LIMIT 0")
-        if (fields and "invocation_id" not in fields) or (steps and "max_attempts" not in steps):
+        if (fields and "invocation_id" not in fields) or (steps and "purpose" not in steps):
             if __package__:
                 from .migrate_timestamps import migrate
             else:

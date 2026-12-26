@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
   Action,
   detail,
+  gitAddress,
   events,
   messages,
   page,
@@ -23,6 +24,7 @@ const endpoints: Record<Action, string> = {
 
 // 视图依赖这些方法，URL、传输格式和协议异常都由这一层处理。
 export interface TaskApi {
+  repositories(signal: AbortSignal): Promise<string[]>
   list(signal: AbortSignal): Promise<Task[]>
   get(id: number, signal: AbortSignal): Promise<TaskDetail>
   submit(input: CreateTask): Promise<TaskReceipt>
@@ -83,6 +85,10 @@ export class PythonTaskApi implements TaskApi {
     const parsed = schema.safeParse(result)
     if (!parsed.success) throw new ApiError(0, '任务服务返回的数据格式不符合接口定义')
     return parsed.data
+  }
+
+  repositories(signal: AbortSignal) {
+    return this.request('/repositories', z.array(gitAddress), signal)
   }
 
   async list(signal: AbortSignal) {

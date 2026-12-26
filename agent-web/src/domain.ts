@@ -4,6 +4,8 @@ import {
   DeliveryStatus,
   Priority,
   StepKind,
+  StepPurpose,
+  gitAddress,
   StepStatus,
   TaskKind,
   Verdict,
@@ -17,7 +19,11 @@ import {
   type RetryTask,
 } from './contracts'
 
-export const repository = 'agent-demo'
+export const purposeNames: Record<StepPurpose, string> = {
+  [StepPurpose.Develop]: '开发',
+  [StepPurpose.WriteTests]: '编写测试',
+  [StepPurpose.Repair]: '修复',
+}
 export const kinds = Object.values(TaskKind)
 export const priorities = Object.values(Priority)
 export const agents = Object.values(AgentRole)
@@ -27,7 +33,7 @@ export const blank: TaskInput = {
   kind: TaskKind.Feature,
   priority: Priority.Medium,
   agent: AgentRole.Code,
-  repository,
+  repository: '',
   target_branch: 'main',
 }
 
@@ -48,12 +54,12 @@ export const columns: Record<Lane, string> = {
 enum Phase {
   Submitted,
   Execute,
+  Test,
   Verify,
-  Review,
   Deliver,
   Complete,
 }
-export const phases = ['提交', '执行', '验收', '审批', '草稿 PR'] as const
+export const phases = ['提交', '开发', '写测试', '验收', '草稿 PR'] as const
 interface Presentation {
   lane: Lane
   label: string
@@ -65,12 +71,12 @@ const states: Record<WorkflowState, Presentation> = {
   [WorkflowState.Pending]: { lane: Lane.Pending, label: '待执行', phase: Phase.Submitted },
   [WorkflowState.Executing]: { lane: Lane.Working, label: '执行中', phase: Phase.Execute },
   [WorkflowState.Verifying]: { lane: Lane.Review, label: '待验收', phase: Phase.Verify },
-  [WorkflowState.WaitingApproval]: { lane: Lane.Review, label: '待审批', phase: Phase.Review },
+  [WorkflowState.WaitingApproval]: { lane: Lane.Review, label: '待审批', phase: Phase.Verify },
   [WorkflowState.Delivering]: { lane: Lane.Working, label: '创建草稿', phase: Phase.Deliver },
   [WorkflowState.Unknown]: { lane: Lane.Review, label: '待核对', phase: Phase.Deliver },
   [WorkflowState.Blocked]: { lane: Lane.Failed, label: columns[Lane.Failed], phase: null },
   [WorkflowState.Ready]: { lane: Lane.Done, label: '已完成', phase: Phase.Complete },
-  [WorkflowState.Cancelled]: { lane: Lane.Done, label: '已拒绝', phase: Phase.Review },
+  [WorkflowState.Cancelled]: { lane: Lane.Done, label: '已拒绝', phase: Phase.Verify },
 }
 
 export class Task<T extends CardData = CardData> {
@@ -97,6 +103,11 @@ export class Task<T extends CardData = CardData> {
     // 自动和手动重试共用 PENDING。旧错误仍可能保留，不能按 error 是否为空来分列。
     if (status === WorkflowState.Executing && step_status === StepStatus.Pending)
       return { lane: Lane.Pending, label: '等待领取', phase: Phase.Submitted }
+    if (status === WorkflowState.Executing && this.data.step_purpose) {
+      const purpose = this.data.step_purpose
+      return { lane: Lane.Working, label: purposeNames[purpose] + '中',
+        phase: purpose === StepPurpose.WriteTests ? Phase.Test : Phase.Execute }
+    }
     return states[status]
   }
   get inReviewCenter() {
@@ -138,7 +149,9 @@ export class TaskDetail extends Task<DetailData> {
   // 以此新建只复用表单内容，绝不复制旧任务的会话、状态、审批证据和请求编号。
   copyInput(): TaskInput {
     const { title, criteria, kind, priority, agent, repository, target_branch } = this.data
-    return taskInput.parse({ title, criteria, kind, priority, agent, repository, target_branch })
+    // 历史任务可能只有项目别名。复制其余字段，保留重新填写完整地址的机会。
+    return { title, criteria, kind, priority, agent,
+      repository: gitAddress.safeParse(repository).success ? repository : '', target_branch }
   }
 
   allows(action: Action) {

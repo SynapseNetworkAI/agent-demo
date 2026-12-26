@@ -2,9 +2,9 @@
 
 [仓库首页](../README.md) · [拆分后的学习计划](docs/next-steps.md) · [SDK 接入与设计](docs/workflow-harness.md) · [单步调试 Worker](docs/workflow-worker.md) · [执行日志与有限重试](docs/execution-journal.md) · [测试索引](tests/README.md)
 
-任务看板通过 FastAPI 创建一张工单，SQLite 保存它的逻辑会话编号、执行配置和待领取步骤。Worker 每次领取一个步骤，调用一个 `AgentExecutor`。当前支持官方 DeepSeek Harness（默认只读，权限可配置）和使用独立会话库的自研 SDK。
+从看板提交需求、完整 Git 地址和目标分支。FastAPI 将工单写入 SQLite，Worker 按步骤开发、编写测试和独立验收。**验收通过后自动创建草稿 PR，核对成功即完成。** 不需要人工审批，不自动合并。
 
-**从开发到草稿 PR**　先看[目标架构与流程图](docs/automated-development.md)，再做[本地 Git 工作区实验](docs/git-workspace-lab.md)。实验用真实 Git 和单元测试演练开发提交、补充测试、失败修复和复验，完全在临时目录内运行。
+**开始前**　查看[配置、目录结构与流程图](docs/automated-development.md)。按 [application.toml](config/application.toml) 的 `workflow.repositories` 登记有权自动交付的 GitHub 仓库，`workflow.workspace_root` 默认是 `data/workspaces`。每个仓库一份缓存，每次尝试独立检出。
 
 ## 本地启动
 
@@ -29,6 +29,10 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 # 按默认配置执行队列中的一步
 ./infra/start.sh worker
+
+# 持续处理全部待办。启动前确认 gh 已登录、Git 可推送，允许 Worker 创建真实草稿 PR
+gh auth status --hostname github.com
+./infra/start.sh worker --watch
 ```
 
 正常启动 Worker 会在初始化执行器之前自动做一次[数据库预检](docs/workflow-worker.md#database-check)。预检失败时打印实际库路径及原因，进程以 `1` 退出。检查不会改表或自动升级。`--check-db` 和 `--check` 分别诊断数据库和模型，二者不能同时使用。
@@ -37,7 +41,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 排查故障时看 [PyCharm 中的异常堆栈](docs/workflow-worker.md#traceback)。本地日志显示文件、行号和函数名。任务看板和数据库只保留脱敏原因。
 
-[执行器配置](config/application.toml)按 profile 生效。`ds_v1.permission_mode` 默认 `read-only`，准备好隔离代码副本后可选 `workspace-write`。创建和恢复会话时直接指定权限，每次只提交业务输入。`local_v1` 使用自研 SDK，可用 `./infra/start.sh worker --profile local_v1 --check` 检查会话库和模型服务。
+[执行器配置](config/application.toml)中的 `ds_v1` 使用 `workspace-write`，工具编辑本次检出的副本，由 Worker 生成提交。`local_v1` 当前缺少文件编辑工具，适合验证 SDK 和对话。自定义配置省略权限时仍使用只读模式。
 
 [健康检查](docs/workflow-harness.md#health)默认开启。有候选时才在领取前检查，失败保留原队列，打印脱敏原因并以退出码 `1` 结束。`health_check_interval = 60` 表示同一个 Runner 对成功和失败结果均复用 60 秒。重启进程会重新检查。列表可访问不保证推理一定成功。
 
@@ -78,16 +82,16 @@ ORDER BY ordinal_position;
 
 1. `workflow_runs.session_id` 由工作流生成，看板与任务目录使用它。
 2. 适配器首次调用 `start_session()`。它把句柄号写入调用日志，任务的 `external_session_id` 仍为 NULL。
-3. 得到完整的业务回答后，在一个事务中写入 `COMPLETED` 并绑定 `external_session_id`。恢复时只使用 `resume_session(run.external_session_id)`。
+3. 得到完整的业务回答后，原子写入 `COMPLETED` 并绑定当前 SDK 会话。切换到写测试或修复步骤时解除绑定，为下一次调用创建独立会话。原 ID 可从 `workflow_agent_turns.sdk_session_id` 追溯。
 4. 失租、串号或会话丢失时不换新会话。先核对执行记录。详见[设计、时序图与核对 SQL](docs/workflow-harness.md)。
 
 ## 配置与存储边界
 
 - [配置文件](config/application.toml) 中 `harness.default_profile` 决定新任务的执行配置。修改后重启 API 和 Worker。使用 `local_v1` 前请初始化独立的自研会话库。
-- 在前端点「新建任务」并提交，FastAPI 负责入队。Worker 每次只从已有队列领取一步，队列为空时退出。`--profile` 选择执行配置，`--database` 仅覆盖本次 Worker 的工作流库。调试看板任务时，API 和 Worker 需要指向同一个库。
+- 在前端点「新建任务」并提交，FastAPI 负责入队。默认命令每次领取一步，`--watch` 在空闲时等待并继续轮询。`--profile` 选择执行配置，`--database` 仅覆盖本次 Worker 的工作流库。调试看板任务时，API 和 Worker 需要指向同一个库。
 - 每张工单在提交时绑定执行配置。重新提交同一请求仍返回原卡片，不能靠改默认值切换旧任务的 SDK。
-- 官方运行时使用 `data/dsh/<session_id>` 和 `data/workspaces/<session_id>`。新目录初始为空。可以在首次执行前将授权查看的材料放进该卡的工作目录。不要放密钥或私人文件。权限预设约束工具操作，单独的目录本身不提供操作系统级隔离。
-- 当前不克隆仓库、不生成提交、不自动验收或发 PR。没有候选时任务进入 `BLOCKED`。SDK 异常或接管后结果不明时，记录 `STEP_PAUSED`、步骤为 `FAILED`，保留任务原阶段等待核实。没有后台轮询守护进程。
+- 官方 SDK 使用 `data/dsh/<session_id>` 存储运行记录。Worker 从配置的工作根目录分配缓存、临时工作树与验收证据目录。将 GitHub 凭据留在控制进程，避免在地址、表单、提示词或仓库中夹带密钥。
+- 开发与补测试以提交 SHA 交接。验收器当前面向可离线运行的 Python unittest，macOS 使用系统沙箱，其他平台需预先构建受信任的 Docker 镜像。没有有效的新增测试时停止交付。
 - `workflow_agent_turns` 按尝试保存调用编号和回执，记录失败分类、脱敏文案和采纳代次。只有确定可安全重做且有剩余次数时才会延迟重排。[接管恢复](docs/execution-journal.md#adoption)只补交能够独立核实的候选。完整外部对话由运行时保存。看板的消息、审批和交付核对接口仍是练习。不要用模型的回答冒充 Git 证据。
 - 选用 `local_v1` 时，先按 [Harness 说明](../agent-harness/README.md) 初始化会话库。SDK 独立读取 `AGENT_HARNESS_CONFIG` 和 `session.database`，需要 SQLite 和自动保存。工作流根据本库的 SDK 执行凭据核验本轮结果。SDK 保存与步骤提交是两个事务，异常中断后先核对凭据，再决定如何恢复。
 
@@ -98,7 +102,7 @@ ORDER BY ordinal_position;
 ./infra/test.sh --all
 ```
 
-[测试脚本](infra/test.sh) 运行所有常规用例和 [官方运行时联调](tests/workflow/runtime_lab.py)。后者在本机回放模型响应，使用临时库和真实 SDK 子进程，覆盖任务提交、领取、只读执行、受阻和会话恢复。无需付费密钥。
+[测试脚本](infra/test.sh) 包括[官方 SDK 离线联调](tests/workflow/runtime_lab.py)和[临时 Git 交付测试](tests/workflow/test_automated_delivery.py)。用本地响应回放模型工具请求，验证代码、测试提交、验收、修复与 PR 核对。无需付费密钥。
 
 `--all` 会执行所有常规用例与 `*_lab.py` 测试，包含运行时联调、执行器、续租、心跳和独立验收练习。尚未完成的练习会返回非零退出码。`finish` 已支持登记候选并创建待验收步骤。
 

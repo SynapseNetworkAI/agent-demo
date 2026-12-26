@@ -1,5 +1,11 @@
 # API 和 Worker 共享这一份工作流配置。相对路径以 agent-workflow/ 为基准。
 [workflow]
+# 目录相对于 agent-workflow。缓存、私有工作树和验收证据统一归到这里。
+workspace_root = "data/workspaces"
+# 只有已登记的 GitHub 仓库可以由本机 Worker 自动建草稿 PR。HTTPS 与 SSH 按仓库名匹配。
+repositories = ["https://github.com/SynapseNetworkAI/agent-demo.git"]
+verification_image = "agent-workflow-check:local"  # 见 infra/verify.Dockerfile
+
 database = "data/workflow.sqlite3"  # 只保存任务、租约、事件与执行凭据
 
 # 选择一次任务使用的 SDK。local 后端的模型和会话由自研 SDK 独立配置。
@@ -15,8 +21,7 @@ health_check_interval = 60   # 同一 Worker 进程复用检查结果的秒数�
 backend = "deepseek_harness"
 model = "deepseek-flash"
 home_root = "data/dsh"             # 每张卡分配独立的运行时目录，修复时复用
-workspace_root = "data/workspaces" # 每张卡的独立目录，不把网页提供的仓库名当作路径
-permission_mode = "read-only"      # 默认只读。准备好隔离的代码副本后可选 workspace-write
+permission_mode = "workspace-write" # 仅对受控副本开放文件编辑，发布交给 Git 网关
 request_timeout_seconds = 120
 health_check_enabled = true  # 领取前查 /models，严格匹配 model 与 id，不发推理请求
 health_check_interval = 60   # 单位为秒。单次运行的 Worker 每次启动都会重新检查

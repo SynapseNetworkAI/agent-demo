@@ -20,12 +20,30 @@ AgentRole = Literal["Code Agent", "Core Agent", "Test Agent", "Docs Agent", "Ops
 
 
 class StepKind(StrEnum):
-    """Worker 要做的工作。等待人工审批时没有需要占用 Worker 的步骤。"""
+    """Worker 要做的工作。开发和写测试共用 EXECUTE，独立验收使用 VERIFY。"""
 
-    EXECUTE = "EXECUTE"  # 首次生成候选或根据报告修复。同一步可以有多次技术尝试。
+    EXECUTE = "EXECUTE"  # 生成业务提交、补充测试或根据报告修复。同一步可以有多次技术尝试。
     VERIFY = "VERIFY"  # 在独立环境检查指定候选。
     DELIVER = "DELIVER"  # 处理已授权的草稿 PR 写入意图。
     RECONCILE = "RECONCILE"  # 只查询已有操作的远端结果。
+
+    @property
+    def running_state(self) -> WorkflowState:
+        """领取后必须处于的工单阶段。领取校验、执行分派和最终提交共用这份映射。"""
+        return {
+            StepKind.EXECUTE: WorkflowState.EXECUTING,
+            StepKind.VERIFY: WorkflowState.VERIFYING,
+            StepKind.DELIVER: WorkflowState.DELIVERING,
+            StepKind.RECONCILE: WorkflowState.UNKNOWN,
+        }[self]
+
+
+class StepPurpose(StrEnum):
+    """三种写代码的工作共用 EXECUTE，是否允许改测试由工作区再次检查。"""
+
+    DEVELOP = "DEVELOP"
+    WRITE_TESTS = "WRITE_TESTS"
+    REPAIR = "REPAIR"
 
 
 class StepStatus(StrEnum):
@@ -33,20 +51,20 @@ class StepStatus(StrEnum):
 
     PENDING = "PENDING"  # 已入队，等待符合条件的 Worker 领取。
     RUNNING = "RUNNING"  # 已分配租约，判断是否还能提交要再核对持有人、代次和期限。
-    SUCCEEDED = "SUCCEEDED"  # 这一步已按预期完成，任务可能还需要验收或审批。
+    SUCCEEDED = "SUCCEEDED"  # 这一步已按预期完成，任务可能还需要验收或交付。
     FAILED = "FAILED"  # 这一步未能正常完成，查看 WorkflowStep.error 了解原因。
 
 
 class Verdict(StrEnum):
-    """只有确定的 PASS 才能进入人工审批。环境不完整时保留证据，别猜测结果。"""
+    """只有确定的 PASS 才能自动登记交付。环境不完整时保留证据，别猜测结果。"""
 
-    PASS = "PASS"  # 必测项齐全且通过，可提交人工审批。
+    PASS = "PASS"  # 必测项齐全且通过，可登记草稿 PR 交付。
     FAIL = "FAIL"  # 确认候选存在问题，失败项可用于下一轮修复。
     INCONCLUSIVE = "INCONCLUSIVE"  # 例如测试环境不可用，暂时无法判定候选是否合格。
 
 
 class Decision(StrEnum):
-    """人的意图。服务端验证权限、版本和证据后才能产生 APPROVED 或 REJECTED。"""
+    """交付授权记录。自动流程用 system:verifier 标记当前提交的独立验收通过。"""
 
     APPROVE = "APPROVE"  # 允许为已审阅的提交创建草稿 PR。
     REJECT = "REJECT"  # 拒绝交付本次候选，工作流进入取消状态。
@@ -75,7 +93,7 @@ class TaskSpec:
     kind: TaskKind  # 工单的业务分类，例如缺陷修复。实际分派由 WorkflowStep.kind 决定。
     priority: Priority  # 看板优先级。当前 Worker 按可领取步骤的入队时间排序。
     agent: AgentRole  # 执行任务所选的角色，角色名本身不授予工具权限。
-    repository: str  # 服务端登记的仓库别名，由受控配置解析到具体工作区。
+    repository: str  # 完整 Git 地址，运行目录统一由服务端生成。
     target_branch: str  # 草稿 PR 的合入目标，如 main。候选的源分支见 Candidate.source_branch。
 
 
@@ -94,7 +112,7 @@ class WorkflowRun(TaskSpec):
     created_at: int  # 工单首次提交时间，重复提交同一请求时保持不变。
     updated_at: int  # 工单最近更新时间，用于看板排序。
     harness_profile: str = "local_v1"  # 入队时固定，修改默认配置不改变已有卡片。
-    external_session_id: str | None = None  # 所有 Agent 共用的绑定字段。首次成功后写入 SDK 分配的会话号。
+    external_session_id: str | None = None  # 当前 Agent 步骤的 SDK 绑定，切换到测试或修复步骤时清空。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,6 +131,7 @@ class WorkflowStep:
     created_at: int  # 步骤首次入队时间，同一步被接管后仍保留。
     updated_at: int  # 本步骤最近变更时间，例如领取或提交执行结果的时刻。
     max_attempts: int = 3  # 单步技术尝试上限，含首次。与任务的 retries_left 分开计算。
+    purpose: StepPurpose | None = None  # 开发、编写测试、修复属于 Agent 步骤，其他步骤留空。
     next_retry_at: int | None = None  # 最早可再次领取的毫秒时刻。落库前向上取整到秒。
 
 

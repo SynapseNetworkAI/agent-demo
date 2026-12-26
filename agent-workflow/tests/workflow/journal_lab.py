@@ -244,7 +244,8 @@ class AdoptionTests(JournalFixture):
         self.assertTrue(self.journal.adopt(ticket, invocation, result_ref="artifact-1", clock=lambda: 10_003))
         self.assertTrue(self.store.finish(ticket, now=10_004, result=result))
         self.assertFalse(self.store.finish(ticket, now=10_005, result=result))
-        self.assertIs(self.store.get(self.run_id).run.status, WorkflowState.VERIFYING)
+        self.assertIs(self.store.get(self.run_id).run.status, WorkflowState.EXECUTING)
+        self.assertEqual(self.store.get(self.run_id).steps[-1].step_id, "execute-2")
         self.assertEqual(self.db.execute("""
             SELECT epoch, adopted_epoch, attempt_no, invocation_id FROM workflow_agent_turns
         """).fetchall(), [(1, 2, 1, invocation)])

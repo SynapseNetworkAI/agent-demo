@@ -22,7 +22,7 @@ ATTEMPT_DEFAULTS = {
     "error_code": "NULL", "error_message": "NULL", "retryable": "0",
     "finish_reason": "NULL", "result_ref": "NULL", "adopted_epoch": "NULL",
 }
-STEP_DEFAULTS = {"max_attempts": "3", "next_retry_at": "NULL"}
+STEP_DEFAULTS = {"max_attempts": "3", "next_retry_at": "NULL", "purpose": "NULL"}
 
 
 def columns(db: sqlite3.Connection, table: str) -> dict[str, str]:
@@ -113,8 +113,8 @@ def migrate(path: Path) -> None:
             if table == "workflow_agent_turns" and "invocation_id" not in old[table]:
                 for name in ATTEMPT_DEFAULTS:
                     previous.pop(name)
-            if table == "workflow_steps" and "max_attempts" not in old[table]:
-                for name in STEP_DEFAULTS:
+            if table == "workflow_steps":
+                for name in STEP_DEFAULTS.keys() - old[table].keys():
                     previous.pop(name)
             if "sdk_session_id" not in old[table]:
                 previous.pop("sdk_session_id", None)

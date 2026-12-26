@@ -206,7 +206,16 @@ class ProcessEngineTests(ExecutorCase):
         self.assertEqual(self.store.get(self.run_id).steps[0].turn_id, first.turn_id)
         self.assertEqual(self.reader.find.call_count, 2)
         self.model.decide.assert_called_once()
-        self.assertEqual(len(self.saved()), 2)
+        # 开发完成时已为测试 Agent 解绑，仍可通过开发尝试的会话号核对原文。
+        self.assertIsNone(self.store.get(self.run_id).run.external_session_id)
+        (external,) = self.db_work.execute(
+            "SELECT sdk_session_id FROM workflow_agent_turns WHERE run_id=? AND step_id='execute-1'",
+            (self.run_id,),
+        ).fetchone()
+        with SQLiteSessionStore(self.db) as store:
+            messages = store.load(external).snapshot()
+            self.assertEqual(len(messages), 2)
+            self.assertEqual({m.turn_id for m in messages}, {first.turn_id})
 
     def test_git_read_failure_keeps_sdk_receipt_without_approval_to_replay(self):
         self.model.decide.return_value = Answer("已完成")

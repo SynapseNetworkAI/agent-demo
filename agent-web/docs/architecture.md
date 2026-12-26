@@ -39,7 +39,7 @@ sequenceDiagram
     end
 ```
 
-FastAPI 成功受理后，任务在 SQLite 中处于 `PENDING`，第一个 `execute-1` 步骤等待 Worker 领取。一次提交独占一个主 Session。创建时没有模型轮次，等未来真正调用 `engine.run` 后再记录 `turn_id`。
+FastAPI 成功受理后，工单进入 `PENDING`。首步为 `execute-1`，用途是 `DEVELOP`。开发、写测试和修复各自使用独立 SDK 会话。列表和详情通过 `step_purpose` 展示当前职责，PR 链接来自后端确认的交付结果。
 
 ## 对象与接口
 
@@ -59,6 +59,7 @@ FastAPI 成功受理后，任务在 SQLite 中处于 `PENDING`，第一个 `exec
 classDiagram
     class TaskApi {
         <<interface>>
+        repositories()
         list()
         get()
         submit()
@@ -82,6 +83,7 @@ classDiagram
 
 | 接口 | 当前行为 |
 | --- | --- |
+| `GET /api/tasks/repositories` | 返回已登记 Git 地址。表单允许选择或输入，服务端再次校验 |
 | `POST /api/tasks` | 创建成功返回 202，重发相同命令复用原记录，同 ID 不同内容返回 409 |
 | `GET /api/tasks` | 查询卡片，支持 status、q、offset 和 limit。前端按 next_offset 读取全部页 |
 | `GET /api/tasks/{run_id}` | 返回会话、步骤、验收条件、当前证据和允许的操作 |
@@ -95,4 +97,4 @@ classDiagram
 
 ## 下一步手写
 
-当前 Worker 已能领取和执行任务。可继续实现独立验收、审批事务与远端核对，再由服务端开放其余动作。详见[后端执行与重试](../../agent-workflow/docs/execution-journal.md#manual-retry)。
+工作区、验收与草稿 PR 核对由 Worker 自动推进。`/decisions` 和手动 `/reconcile` 不阻塞流程。后续可增加脱敏的验收报告查看功能，详见[工作流实现](../../agent-workflow/docs/automated-development.md)。

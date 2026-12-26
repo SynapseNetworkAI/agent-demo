@@ -100,8 +100,8 @@ class ProcessTests(RunnerCase):
         self.executor.execute.assert_not_called()
         self.assertIs(result, self.verify.return_value)
 
-    def test_unsupported_kinds_are_rejected(self):
-        for kind in (StepKind.DELIVER, StepKind.RECONCILE):
+    def test_steps_from_other_phases_are_rejected(self):
+        for kind in (StepKind.VERIFY, StepKind.DELIVER, StepKind.RECONCILE):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 self.runner._process(claimed(step=replace(EXECUTE, kind=kind)))
         self.execute.assert_not_called()

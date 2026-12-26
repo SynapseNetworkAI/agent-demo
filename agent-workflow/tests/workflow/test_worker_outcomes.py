@@ -101,13 +101,13 @@ class WorkerCommandTests(unittest.TestCase):
         config.write_text("""
 [workflow]
 database = "queue.db"
+workspace_root = "work"
 [harness]
 default_profile = "ds_test"
 [harness.profiles.ds_test]
 backend = "deepseek_harness"
 model = "offline"
 home_root = "dsh"
-workspace_root = "work"
 request_timeout_seconds = 10
 """, encoding="utf-8")
         db = root / "queue.db"

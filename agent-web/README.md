@@ -16,7 +16,7 @@ uv sync --locked --all-packages --all-extras
 ./agent-workflow/infra/start.sh
 ```
 
-[Worker 的启动和只读执行说明](../agent-workflow/README.md)。在另一个终端启动前端。使用 Node.js 22 和 npm。
+[Worker 的工作目录和自动交付说明](../agent-workflow/docs/automated-development.md)。在另一个终端启动前端，使用 Node.js 22 和 npm。
 
 ```sh
 cd agent-web
@@ -28,13 +28,13 @@ npm run dev
 
 ## 验证
 
-1. 按 `N` 新建任务，输入标题和验收条件后提交。后端返回 `202` 后弹窗显示服务端分配的任务编号。
+1. 按 `N` 新建任务。输入标题和验收条件，确认完整的 GitHub 地址与目标分支。提交后从后端回执读取任务编号。
 2. 展开执行记录，检查 `session_id`、`execute-1`。关闭后刷新页面，任务仍在待执行列。
 3. 从卡片菜单选择“以此新建”，原验收条件通过详情接口重新读取。下一次提交会获得新的任务和会话。
 4. 在「失败」列打开原任务查看步骤和原因。只有后端确认执行步骤可安全重做且有剩余次数时，才显示「手动重试」。核实配置并确认后，原步骤重新排队，保留卡片、会话和历史事件。见[重试与预检流程](../agent-workflow/docs/execution-journal.md#manual-retry)。
-5. 在「待验收」列区分等待检查、待审批和待核对的任务。详见[状态映射和自动验收流程](docs/features.md)。
+5. 在「待验收」列查看验收和 PR 核对进度。验收通过后由 Worker 自动创建草稿 PR，完成卡片可查看链接。详见[自动验收流程](docs/features.md)。
 
-**执行边界**　创建、列表、详情、时间线和手动重试已经接通。提交和重试只入队，执行由单独启动的 Worker 负责。审批、核对、轮次消息接口暂时返回 `501`。
+**执行边界**　提交和重试只入队，执行由独立 Worker 负责。需要连续推进时，在仓库根目录执行 `./agent-workflow/infra/start.sh worker --watch`。这会调用真实模型，并可向登记的仓库推送任务分支和创建草稿 PR。
 
 ## 开发测试
 

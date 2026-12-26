@@ -12,7 +12,8 @@ from uuid import uuid4
 
 from ..db_time import db_time, lease_parts
 from . import state
-from .entities import Candidate, StepKind, StepStatus, WorkflowStep
+from .entities import Candidate, StepKind, StepPurpose, StepStatus, WorkflowStep
+from .completion import enqueue, finish_stage
 from .sqlite_tasks import SQLiteTaskStore, _step
 from .state import WorkflowEvent, WorkflowState
 from .store import Lease, StepResult
@@ -25,8 +26,8 @@ class _ClaimConflict(Exception):
 class SQLiteWorkerStore(SQLiteTaskStore):
     """按 WorkerStore 协议手写。通过普通类继承复用 SQLiteTaskStore 的现有方法。
 
-    支持的步骤类型由启动时的装配决定。第一版只领 EXECUTE，接好独立验收器
-    后再开放 VERIFY。尚未实现的交付动作不能因为排在队首就被误领。
+    默认只领 EXECUTE，生产入口按已装配的处理器声明支持的步骤。
+    独立测试进程可以只领取 VERIFY，避免误消费其他队列。
     """
 
     supported_kinds: tuple[StepKind, ...]
@@ -42,9 +43,8 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         """
         # 调用父类构造方法，初始化 self.path
         super().__init__(path, profile=profile)
-        # VERIFY 等步骤还没有对应的执行器，启动时直接指出错误配置。
-        if not supported_kinds or any(kind is not StepKind.EXECUTE for kind in supported_kinds):
-            raise ValueError("当前 Worker 只支持 StepKind.EXECUTE，支持列表不能为空")
+        if not supported_kinds or any(not isinstance(kind, StepKind) for kind in supported_kinds):
+            raise ValueError("必须显式声明支持的 StepKind")
         self.supported_kinds = supported_kinds
         self.clock = clock
 
@@ -90,12 +90,15 @@ class SQLiteWorkerStore(SQLiteTaskStore):
             WHERE s.kind IN ({placeholders})
               -- next_step 和 claim 都会进入这里。配置不符时不能抢走另一类 Worker 的工单。
               AND r.harness_profile = ?
-              AND r.status IN ('PENDING', 'EXECUTING')
+              AND ((s.kind='EXECUTE' AND r.status IN ('PENDING','EXECUTING'))
+                OR (s.kind='VERIFY' AND r.status='VERIFYING')
+                OR (s.kind='DELIVER' AND r.status='DELIVERING')
+                OR (s.kind='RECONCILE' AND r.status='UNKNOWN'))
               AND (
                   -- 首次执行和新修复步骤通常没有等待时间。技术重试到期后重新参与排序。
                   -- 在 LIMIT 之前过滤，避免尚未到期的队首挡住其他工单。
                   (s.status = 'PENDING' AND (s.next_retry_at IS NULL OR s.next_retry_at <= ?))
-                  OR (r.status = 'EXECUTING' AND s.status = 'RUNNING'
+                  OR (r.status <> 'PENDING' AND s.status = 'RUNNING'
                       AND (s.lease_until, s.lease_fraction) <= (?, ?))
               )
               AND NOT EXISTS (
@@ -105,7 +108,7 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                     AND other.status = 'RUNNING'
               )
               {target_filter}
-            ORDER BY s.created_at ASC, s.run_id ASC, s.step_id ASC
+            ORDER BY (s.kind='EXECUTE'), s.created_at ASC, s.run_id ASC, s.step_id ASC
             LIMIT 1
         """, params).fetchone()
         return None if row is None else _step(row)
@@ -246,8 +249,11 @@ class SQLiteWorkerStore(SQLiteTaskStore):
 
                                WHERE s.run_id = ?
                                  AND s.step_id = ?
-                                 -- 当前只支持执行类型的步骤
-                                 AND s.kind = 'EXECUTE'
+                                 -- 同一租约机制覆盖四类步骤，必须匹配当前阶段。
+                                 AND ((s.kind='EXECUTE' AND r.status='EXECUTING')
+                                   OR (s.kind='VERIFY' AND r.status='VERIFYING')
+                                   OR (s.kind='DELIVER' AND r.status='DELIVERING')
+                                   OR (s.kind='RECONCILE' AND r.status='UNKNOWN'))
                                  -- 步骤必须仍在执行中
                                  AND s.status = 'RUNNING'
                                  -- 必须属于当前 Worker
@@ -256,8 +262,6 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                                  AND s.epoch = ?
                                  -- 必须使用最新票据，防止过时的心跳覆盖新租约
                                  AND (s.lease_until, s.lease_fraction) = (?, ?)
-                                 -- 任务仍处于执行阶段
-                                 AND r.status = 'EXECUTING'
                                  -- 任务版本不能发生变化
                                  AND r.version = ?
                                  -- 执行配置仍然匹配
@@ -309,8 +313,30 @@ class SQLiteWorkerStore(SQLiteTaskStore):
         # Lease 是不可变对象，创建新的票据返回。
         return replace(ticket, lease_until=deadline)
 
+    def authorize_send(self, ticket: Lease, operation_id: str, *, now: int, claim_send: bool) -> bool:
+        """推送前重查执行权，创建 PR 前原子消费唯一发送资格。心跳可能已换票，按代次核对。"""
+        with self._transaction(write=True) as db:
+            instant = max(now, self.clock()) if self.clock else now
+            held = db.execute("""
+                SELECT 1 FROM workflow_steps s JOIN workflow_runs r USING(run_id)
+                JOIN workflow_operations o ON o.run_id=r.run_id AND o.candidate_sha=r.candidate_sha
+                JOIN workflow_approvals a ON a.run_id=o.run_id AND a.candidate_sha=o.candidate_sha
+                WHERE s.run_id=? AND s.step_id=? AND s.kind='DELIVER' AND s.status='RUNNING'
+                  AND s.owner=? AND s.epoch=? AND (s.lease_until,s.lease_fraction)>(?,?)
+                  AND r.version=? AND r.status='DELIVERING' AND r.harness_profile=?
+                  AND o.operation_id=? AND o.status='PENDING' AND a.decision='APPROVE'
+                  AND a.report_verdict='PASS'
+            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch,
+                  *lease_parts(instant), ticket.run_version, self.profile, operation_id)).fetchone()
+            if not held:
+                return False
+            if claim_send:
+                db.execute("UPDATE workflow_operations SET status='SENDING',updated_at=? WHERE operation_id=?",
+                           (db_time(instant), operation_id))
+            return True
+
     def finish(self, ticket: Lease, *, now: int, result: StepResult) -> bool:
-        """提交一次 EXECUTE 的结果。返回 True 表示本步骤已落库，整张工单可能仍在等待验收。
+        """提交一次步骤的结果。返回 True 表示本步骤已落库，整张工单可能仍在等待验收。
 
         run_once 在模型调用结束后才进入这里。过期、被接管或重复提交返回 False。
         证据不匹配或数据库写入失败时抛出异常，整个事务回滚。这里不调用模型或验收器。
@@ -326,6 +352,22 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 if now >= ticket.lease_until:
                     return False
             timestamp = db_time(now)
+            # 所有步骤共用同一把写锁。先校验最新票据，再决定走哪个事务分支。
+            held = db.execute("""
+                SELECT r.status, r.candidate_sha, r.retries_left, s.purpose, s.kind, s.max_attempts
+                FROM workflow_steps s JOIN workflow_runs r ON r.run_id=s.run_id
+                WHERE s.run_id=? AND s.step_id=? AND s.status='RUNNING' AND s.owner=? AND s.epoch=?
+                  AND (s.lease_until,s.lease_fraction)=(?,?) AND r.version=? AND r.harness_profile=?
+            """, (ticket.run_id, ticket.step_id, ticket.owner, ticket.epoch,
+                  *lease_parts(ticket.lease_until), ticket.run_version, self.profile)).fetchone()
+            if not held or StepKind(held["kind"]) not in self.supported_kinds:
+                return False
+            if held["kind"] != StepKind.EXECUTE:
+                # 有效票据也不能越过阶段，例如在交付时补交之前的验收报告。
+                if held["status"] != StepKind(held["kind"]).running_state:
+                    return False
+                finish_stage(db, ticket, held, now, result)
+                return True
             # LEFT JOIN 允许执行中断时没有已确认的轮次；成功提交候选则必须能匹配到它。
             # 新执行认原 epoch。旧结果必须由当前代次明确采纳，下一代不能继承上次的批准。
             run = db.execute("""
@@ -378,8 +420,14 @@ class SQLiteWorkerStore(SQLiteTaskStore):
                 raise ValueError(f"执行步骤不支持事件 {result.event}")
 
             # 3. 暂停只写时间线，保留任务阶段。其余事件交给已有状态机。
-            # 例如 execute-1 的状态是 SUCCEEDED，任务的下一阶段是 VERIFYING。
-            if result.event is None:
+            # 首份开发提交先交给测试 Agent。测试或修复产生的新提交才进入独立验收。
+            write_tests = result.event is WorkflowEvent.PATCH_READY and held["purpose"] == StepPurpose.DEVELOP
+            if write_tests:
+                new_state = state.transition(current, WorkflowEvent.CODE_READY, retries_left=run["retries_left"])
+                event_type = WorkflowEvent.CODE_READY.value
+                detail = f"开发提交 {candidate_sha} 已登记，等待测试 Agent 编写用例"
+                db.execute("UPDATE workflow_runs SET external_session_id=NULL WHERE run_id=?", (ticket.run_id,))
+            elif result.event is None:
                 new_state = current
                 event_type = "STEP_PAUSED"
             else:
@@ -398,13 +446,10 @@ class SQLiteWorkerStore(SQLiteTaskStore):
             """, (new_state, candidate_sha, timestamp, ticket.run_id))
 
             # 5. 只登记下一步，由后续调度独立领取。完成执行不消耗修复预算。
-            if result.event is WorkflowEvent.PATCH_READY:
-                # execute-1 对应 verify-1，修复步骤 execute-2 对应 verify-2。
-                verify_id = "verify-" + ticket.step_id.removeprefix("execute-")
-                db.execute("""
-                    INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (ticket.run_id, verify_id, StepKind.VERIFY, timestamp, timestamp))
+            if write_tests:
+                enqueue(db, ticket.run_id, StepKind.EXECUTE, timestamp, StepPurpose.WRITE_TESTS)
+            elif result.event is WorkflowEvent.PATCH_READY:
+                enqueue(db, ticket.run_id, StepKind.VERIFY, timestamp)
 
             # 6. 事件写入失败也必须撤销候选、任务更新和验收步骤。异常交给事务上下文回滚。
             db.execute("""

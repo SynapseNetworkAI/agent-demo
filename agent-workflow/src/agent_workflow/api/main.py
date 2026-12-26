@@ -1,6 +1,6 @@
 """任务看板的 FastAPI 入口。运行 uv run uvicorn agent_workflow.api.main:app 后打开 /docs。
 
-本机单用户版开放任务提交、查询和安全重试。审批、远端核对与消息脱敏接口留作手写练习。
+本机单用户版开放任务提交、查询和安全重试。独立验收与 PR 核对由 Worker 自动推进。
 导入该模块不会连接数据库、启动 Worker、读取模型配置或执行建表脚本。
 """
 
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Agent 任务看板",
     version="0.1.0",
-    description="本机单用户看板。任务提交后等待 Worker 领取。审批、核对和消息脱敏待实现。",
+    description="本机单用户看板。任务提交后等待 Worker 领取。验收通过后由 Worker 自动创建并核对草稿 PR。",
 )
 router = APIRouter(
     prefix="/api/tasks",
@@ -52,7 +52,7 @@ def database_path() -> Path:
 def get_board(path: Annotated[Path, Depends(database_path)]) -> TaskBoard:
     settings = get_settings()
     return LocalTaskBoard(SQLiteTaskStore(path, profile=settings.default_profile),
-                          verify_paused=lambda snapshot: verify_paused(snapshot, settings))
+                          repositories=settings.slugs, verify_paused=lambda snapshot: verify_paused(snapshot, settings))
 
 
 def local_actor() -> str:
@@ -73,6 +73,11 @@ async def database_error(request: Request, exc: Exception) -> JSONResponse:
     logger.error("任务接口数据库异常 | %s %s\n%s",
                  request.method, getattr(route, "path", "未知路由"), exception_trace(exc))
     return JSONResponse(status_code=503, content={"detail": "数据库不可用，请检查 SQLite 配置和离线建表脚本"})
+
+
+@router.get("/repositories", response_model=list[str], summary="读取已登记仓库，首次下载由 Worker 执行")
+def repositories() -> list[str]:
+    return list(get_settings().repositories)
 
 
 @router.post("", response_model=TaskReceipt, status_code=202, responses=CONFLICT,

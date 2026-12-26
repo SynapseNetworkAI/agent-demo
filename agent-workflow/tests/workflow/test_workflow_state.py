@@ -67,8 +67,7 @@ class WorkflowStateTests(unittest.TestCase):
     def test_delivery_without_repairs(self):
         """用枚举串起正常交付。修复次数为零仍可以验收、审批和确认草稿。"""
         state = transition(WorkflowState.VERIFYING, WorkflowEvent.VERIFIED, retries_left=0)
-        self.assertIs(state, WorkflowState.WAITING_APPROVAL)
-        state = transition(state, WorkflowEvent.APPROVED, retries_left=0)
+        # 通过即交付草稿，合并仍由仓库维护者决定。
         self.assertIs(state, WorkflowState.DELIVERING)
         state = transition(state, WorkflowEvent.REMOTE_CONFIRMED, retries_left=0)
         self.assertIs(state, WorkflowState.READY)

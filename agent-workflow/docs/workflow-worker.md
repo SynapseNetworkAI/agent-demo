@@ -1,5 +1,7 @@
 # Worker 如何领取任务并调用 engine.run
 
+> 完整自动流程见[从开发到草稿 PR](automated-development.md)。下文的单步与只读示例用于调试。当前 `ds_v1` 使用隔离副本，跨开发、写测试和修复步骤传递提交，不共享 SDK 对话。
+
 [项目首页](../README.md) · [调度结果与异常](#outcomes) · [跟着一张卡读源码](workflow-walkthrough.md) · [前端提交与表结构](fastapi-workflow.md) · [第 05 题状态图](python-agent/02-workflow.md#task05) · [第 06 题领取实战](workflow-claim.md) · [第 14 题](python-agent/04-evaluation.md#task14)
 
 **从看板提交，Worker 单独执行。** [worker.py](../src/agent_workflow/workflow/worker.py) 每次从 [application.toml](../config/application.toml) 指定的队列领取一步。默认 `ds_v1` 调用官方 DeepSeek Harness，可能产生模型费用。离线调试见 [SDK 与 Worker 测试](next-steps.md)。

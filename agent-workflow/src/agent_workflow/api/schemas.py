@@ -6,10 +6,12 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..workflow.repository import Repository, branch
 
 from ..workflow.entities import (
-    AgentRole, Decision, DeliveryStatus, Priority, StepKind, StepStatus, TaskKind, Verdict,
+    AgentRole, Decision, DeliveryStatus, Priority, StepKind, StepPurpose, StepStatus, TaskKind, Verdict,
 )
 from ..workflow.state import WorkflowState
 
@@ -38,7 +40,18 @@ class CreateTask(Command):
     kind: TaskKind = Field(description="任务类别")
     priority: Priority = Field(description="看板优先级")
     agent: AgentRole = Field(description="请求使用的角色，仍须校验角色权限")
-    repository: Identifier = Field(description="服务端已登记的仓库别名", examples=["agent-demo"])
+    repository: str = Field(max_length=240, description="完整 GitHub HTTPS 或 SSH 地址")
+
+    @field_validator("repository")
+    @classmethod
+    def check_repository(cls, value: str) -> str:
+        return Repository.parse(value).address
+
+    @field_validator("target_branch")
+    @classmethod
+    def check_branch(cls, value: str) -> str:
+        return branch(value)
+
     target_branch: str = Field(min_length=1, max_length=200, description="允许交付的目标分支，如 main")
 
 
@@ -89,6 +102,7 @@ class TaskCard(BaseModel):
     updated_at: int = Field(description="最近更新的 UTC Unix 毫秒")
     step: str | None = None
     step_status: StepStatus | None = None
+    step_purpose: StepPurpose | None = None
     error: str | None = None
 
 
@@ -104,6 +118,7 @@ class StepView(BaseModel):
 
     step_id: str
     kind: StepKind
+    purpose: StepPurpose | None = None
     status: StepStatus
     turn_id: str | None
     error: str | None
@@ -124,7 +139,7 @@ class ReportView(BaseModel):
 
 
 class DeliveryView(BaseModel):
-    """PR 处于 UNKNOWN 时，界面用 operation_id 发起核对。"""
+    """PR 处于 UNKNOWN 时，Worker 依据原 operation_id 自动核对。"""
 
     operation_id: Identifier
     status: DeliveryStatus

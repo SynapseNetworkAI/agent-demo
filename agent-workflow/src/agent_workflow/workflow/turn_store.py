@@ -115,6 +115,11 @@ class ExecutionJournal(SQLiteTaskStore):
             """, (self.profile, run.run_id, sdk_session_id, sdk_session_id)).fetchone()
             if occupied:
                 raise ExecutionConflict("SDK 会话已被其他任务使用")
+            if step.purpose and db.execute("""
+                SELECT 1 FROM workflow_agent_turns WHERE run_id=? AND step_id<>?
+                    AND harness_profile=? AND sdk_session_id=? LIMIT 1
+            """, (run.run_id, step.step_id, self.profile, sdk_session_id)).fetchone():
+                raise ExecutionConflict("自动开发、测试和修复不得复用其他步骤的 SDK 会话")
             # 只新增，不覆盖旧行。数据库主键 (run_id, step_id, epoch) 限制同代重复登记，
             # 唯一键 (run_id, step_id, attempt_no) 限制序号重复。冲突时必须检查写入行数。
             inserted = db.execute("""

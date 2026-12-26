@@ -8,9 +8,9 @@
 
 **已接通**　本机单用户看板已经可以提交任务、查询列表、详情和时间线，以及[手动重试已核实的失败步骤](execution-journal.md#manual-retry)。FastAPI 将带会话编号的任务、步骤和事件一起保存到工作流库，提交成功返回 `202`。没有 Worker 时，任务会停留在 `PENDING`。
 
-**留给你手写**　候选提交、独立验收和交付。下文涉及这些阶段的时序图描述实现目标。审批、远端核对和轮次消息接口目前返回 `501`。本地服务没有多用户认证，保持绑定回环地址。
+**新版自动交付**　当前实现见[独立工作区、验收与创建草稿 PR](automated-development.md)。下文保留自研 SDK 与人工审批的分步练习。当前默认流程独立创建开发、写测试和修复会话，由 Worker 自动核对 PR，未开放的人工接口不在必经路径。
 
-**卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。在看板提交后启动 Worker，从已有队列领取一步。常驻轮询留到后续练习。
+**卡片停在 PENDING 后读什么？** 从 [PyCharm 单步调试](workflow-worker.md#debug) 跟踪 `main → run_once → _claim_one → next_step → claim → state.transition`。在看板提交后启动 Worker，从已有队列领取一步。用 `./infra/start.sh worker --watch` 持续轮询。
 
 ## 1. 一张任务卡，首轮执行和一次修复
 
@@ -148,6 +148,7 @@ sequenceDiagram
 | 方法和路径 | 请求 | 实现成功后的结果 |
 | --- | --- | --- |
 | `POST /api/tasks` | `CreateTask` | `202 TaskReceipt`，受理后由 Worker 领取 |
+| `GET /api/tasks/repositories` | 无 | `200`，已登记的完整 Git 地址列表 |
 | `GET /api/tasks` | `status`、`q`、`offset=0`、`limit=20` | `200 TaskPage`，含 items 和 next_offset |
 | `GET /api/tasks/{run_id}` | 任务编号 | `200 TaskDetail`，步骤、差异、报告、交付、可执行动作 |
 | `POST /api/tasks/{run_id}/retry` | `RetryTask`，仅含 request_id 和 expected_version | `202 TaskReceipt`，复用原任务、会话和执行步骤 |
@@ -168,7 +169,7 @@ sequenceDiagram
   "kind": "缺陷修复",
   "priority": "高",
   "agent": "Code Agent",
-  "repository": "agent-demo",
+  "repository": "https://github.com/SynapseNetworkAI/agent-demo.git",
   "target_branch": "main"
 }
 ```

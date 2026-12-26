@@ -48,6 +48,11 @@ export enum StepKind {
   Deliver = 'DELIVER',
   Reconcile = 'RECONCILE',
 }
+export enum StepPurpose {
+  Develop = 'DEVELOP',
+  WriteTests = 'WRITE_TESTS',
+  Repair = 'REPAIR',
+}
 export enum StepStatus {
   Pending = 'PENDING',
   Running = 'RUNNING',
@@ -77,12 +82,22 @@ const shared = {
   priority: z.enum(Priority),
   agent: z.enum(AgentRole),
 }
+// API 只接受完整 GitHub 地址，不接收本机目录、访问令牌或 Git 参数。
+export const gitAddress = z.string().trim().max(240).regex(
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)[a-z\d][a-z\d-]{0,38}\/[\w.-]+$/i,
+).refine((value) => !value.includes('..') && !value.endsWith('.'))
 const target = {
-  repository: id,
+  repository: z.string().min(1),
   target_branch: z.string().trim().min(1).max(200),
   criteria: z.string().trim().min(1).max(800),
 }
-export const taskInput = z.strictObject({ ...shared, ...target })
+export const taskInput = z.strictObject({
+  ...shared, ...target, repository: gitAddress,
+  target_branch: target.target_branch.regex(/^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u).refine(
+    (ref) => ref !== 'HEAD' && !ref.startsWith('refs/') && !ref.includes('..') &&
+      ref.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock')),
+  ),
+})
 export type TaskInput = z.infer<typeof taskInput>
 export type CreateTask = TaskInput & { request_id: string }
 interface VersionedCommand {
@@ -109,6 +124,7 @@ export const card = z.object({
   updated_at: z.int().nonnegative(),
   step: z.string().nullish(),
   step_status: z.enum(StepStatus).nullish(),
+  step_purpose: z.enum(StepPurpose).nullish(),
   error: z.string().nullish(),
 })
 export type CardData = z.infer<typeof card>
@@ -120,6 +136,7 @@ export const page = z.object({
 const step = z.object({
   step_id: z.string(),
   kind: z.enum(StepKind),
+  purpose: z.enum(StepPurpose).nullish(),
   status: z.enum(StepStatus),
   turn_id: id.nullable(),
   error: z.string().nullable(),

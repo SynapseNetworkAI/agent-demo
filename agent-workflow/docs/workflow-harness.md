@@ -1,5 +1,7 @@
 # 一个工作流，三种 Agent 执行方式
 
+> 完整自动流程见[从开发到草稿 PR](automated-development.md)。下文的单步与只读示例用于调试。当前 `ds_v1` 使用隔离副本，跨开发、写测试和修复步骤传递提交，不共享 SDK 对话。
+
 [项目首页](../../README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../agent-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
 
 **已经拆成两个 Python 子项目。** [agent-harness](../../agent-harness/README.md) 提供自研接口，[agent-workflow](../README.md) 负责看板和调度。先读[拆分后的调试与手写路线](next-steps.md)。下图展示完整目标，其中 Codex、自动准备代码副本、独立验收和交付仍是后续规划。

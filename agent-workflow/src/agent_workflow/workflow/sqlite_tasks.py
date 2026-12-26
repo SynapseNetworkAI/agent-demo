@@ -13,7 +13,7 @@ from ..database import open_database
 from ..db_time import TIME_COLUMNS, db_time, unix_ms
 from .entities import (
     AgentAttempt, AttemptErrorCode, AttemptStatus, Approval, Candidate, CheckResult, Decision, DeliveryOperation, DeliveryStatus,
-    OutboxEvent, StepKind, StepStatus, TaskSpec, VerificationReport, Verdict, WorkflowRun,
+    OutboxEvent, StepKind, StepPurpose, StepStatus, TaskSpec, VerificationReport, Verdict, WorkflowRun,
     WorkflowStep,
 )
 from .errors import WorkflowDataError
@@ -57,6 +57,8 @@ def _step(row: sqlite3.Row) -> WorkflowStep:
     data = _fields(row)
     data["kind"] = StepKind(data["kind"])
     data["status"] = StepStatus(data["status"])
+    if data["purpose"]:
+        data["purpose"] = StepPurpose(data["purpose"])
     return WorkflowStep(**data)
 
 
@@ -127,11 +129,11 @@ class SQLiteTaskStore:
             """, fields | {"session_id": session_id, "profile": self.profile, "actor": submitted_by,
                            "request_id": request_id, "now": timestamp}).fetchone()
             run = _run(row)
-            # 这里只创建工作清单。turn_id 由将来真正执行 engine.run 时产生。
+            # 每个新任务都从开发开始。执行用途由工作流决定，不能从仓库名称推断。
             db.execute("""
-                INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
-                VALUES (?, 'execute-1', ?, ?, ?)
-            """, (run.run_id, StepKind.EXECUTE, timestamp, timestamp))
+                INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at, purpose)
+                VALUES (?, 'execute-1', ?, ?, ?, ?)
+            """, (run.run_id, StepKind.EXECUTE, timestamp, timestamp, StepPurpose.DEVELOP))
             db.execute("""
                 INSERT INTO workflow_outbox
                     (event_id, run_id, seq, event_type, run_version, request_id, detail, created_at)
@@ -201,7 +203,7 @@ class SQLiteTaskStore:
             """, key).fetchone()
             if approved:
                 approval = Approval(**(_fields(approved) | {"decision": Decision(approved["decision"])}))
-            # 有人工决定时精确读取当时的报告，避免后来复测覆盖审批依据。
+            # 交付时精确读取授权所引用的 PASS 报告，避免后续复测改变依据。
             report_id = approval.report_id if approval else None
             checked = db.execute("""
                 SELECT * FROM workflow_reports WHERE run_id=? AND candidate_sha=?

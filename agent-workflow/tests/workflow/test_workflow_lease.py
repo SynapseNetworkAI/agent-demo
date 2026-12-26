@@ -61,15 +61,15 @@ class WorkerStoreInitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SQLiteWorkerStore(self.path, supported_kinds=())
 
-    def test_rejects_unsupported_kinds_even_when_mixed_with_execute(self):
-        # 第一版只有执行器。将来接入独立验收器时，再把 VERIFY 移到正向用例。
+    def test_supports_all_implemented_handlers(self):
+        # 显式能力列表支持把测试和交付分配到单独的进程。
         for kinds in (
             (StepKind.VERIFY,),
             (StepKind.EXECUTE, StepKind.DELIVER),
             (StepKind.RECONCILE,),
         ):
-            with self.subTest(kinds=kinds), self.assertRaises(ValueError):
-                SQLiteWorkerStore(self.path, supported_kinds=kinds)
+            with self.subTest(kinds=kinds):
+                self.assertEqual(SQLiteWorkerStore(self.path, supported_kinds=kinds).supported_kinds, kinds)
 
 
 def submit_task(tasks: SQLiteTaskStore, request_id: str, *, now: int) -> int:
@@ -80,7 +80,7 @@ def submit_task(tasks: SQLiteTaskStore, request_id: str, *, now: int) -> int:
         kind="缺陷修复",
         priority="中",
         agent="Code Agent",
-        repository="agent-demo",
+        repository="https://github.com/SynapseNetworkAI/agent-demo.git",
         target_branch="main",
     )
     # 同一提交人复用 request_id 会返回原任务，准备多张卡时应使用不同编号。
@@ -159,7 +159,7 @@ class NextStepTests(unittest.TestCase):
         for kind in (StepKind.VERIFY, StepKind.DELIVER, StepKind.RECONCILE):
             run_id = submit_task(self.tasks, kind.value, now=10)
             with self.db:
-                self.db.execute("UPDATE workflow_steps SET kind=? WHERE run_id=?", (kind, run_id))
+                self.db.execute("UPDATE workflow_steps SET kind=?, purpose=NULL WHERE run_id=?", (kind, run_id))
         available = submit_task(self.tasks, "eligible", now=20)
         self.assert_candidate(available)
 

@@ -27,7 +27,7 @@ class TaskBoardTests(unittest.TestCase):
         self.db = self.enterContext(closing(sqlite3.connect(self.path)))
         self.form = dict(title="优化上下文窗口裁剪策略", criteria="检查工具消息配对",
                          request_id="submit-1", agent="Core Agent", priority="中",
-                         kind="优化", repository="agent-demo", target_branch="main")
+                         kind="优化", repository="https://github.com/SynapseNetworkAI/agent-demo.git", target_branch="main")
 
     def submit(self, **changes) -> TaskReceipt:
         result = self.http.post("/api/tasks", json=self.form | changes)
@@ -85,7 +85,7 @@ class TaskBoardTests(unittest.TestCase):
         self.assertNotIn("session_id", second["items"][0])
 
     def test_wrong_repository_and_unknown_or_invisible_tasks(self):
-        self.assertEqual(self.http.post("/api/tasks", json=self.form | {"repository": "other"}).status_code, 403)
+        self.assertEqual(self.http.post("/api/tasks", json=self.form | {"repository": "https://github.com/another/repo.git"}).status_code, 403)
         created = self.submit()
         app.dependency_overrides[local_actor] = lambda: "different"
         self.assertEqual(self.http.get("/api/tasks").json()["items"], [])

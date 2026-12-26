@@ -66,6 +66,14 @@ class WorkflowSettings:
     database: Path
     default_profile: str  # 新建任务在写入时固定这个名字
     profiles: dict[str, Profile]
+    repositories: tuple[str, ...] = ()  # 保留配置中的协议和大小写，供表单自动填入。
+    workspace_root: Path = Path("data/workspaces")
+    verification_image: str = "python:3.12-slim"
+
+    @property
+    def slugs(self) -> tuple[str, ...]:
+        from .workflow.repository import Repository
+        return tuple(Repository.parse(url).slug for url in self.repositories)
 
     def profile(self, name: str | None = None) -> Profile:
         """找不到旧配置时明确停止，不能换一个 SDK 重跑旧任务。"""
@@ -101,6 +109,21 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
     database = data["workflow"]["database"]
     if not isinstance(database, str) or not database.strip():
         raise ConfigurationError("workflow.database 必须是非空路径")
+    from .workflow.repository import Repository
+    workflow = data["workflow"]
+    urls = workflow.get("repositories", [])
+    if not isinstance(urls, list) or any(not isinstance(url, str) for url in urls):
+        raise ConfigurationError("workflow.repositories 应为 Git 地址数组")
+    repositories = tuple(dict.fromkeys(Repository.parse(url).address for url in urls))
+    directory = workflow.get("workspace_root", "data/workspaces")
+    if not isinstance(directory, str) or not directory.strip():
+        raise ConfigurationError("workflow.workspace_root 必须为非空目录")
+    workspace_root = (root / Path(directory).expanduser()).resolve()
+    if root.is_relative_to(workspace_root):
+        raise ConfigurationError("请为 workflow.workspace_root 指定独立目录，不能包含项目自身")
+    image = workflow.get("verification_image", "python:3.12-slim")
+    if not isinstance(image, str) or not image or image.startswith("-"):
+        raise ConfigurationError("verification_image 必须为受信任的 Docker 镜像名")
     config = data["harness"]
     profiles: dict[str, Profile] = {}
     if not isinstance(config["profiles"], dict):
@@ -127,7 +150,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         if type(timeout) is not int or timeout <= 0 or not isinstance(spec["model"], str) or not spec["model"].strip():
             raise ConfigurationError(f"{name} 需要有效的模型名和正整数秒超时")
         home = (root / spec["home_root"]).resolve()
-        work = (root / spec["workspace_root"]).resolve()
+        work = workspace_root
         if home.is_relative_to(work) or work.is_relative_to(home):
             raise ConfigurationError("运行时数据与工作区目录不能重叠")
         # 兼容未指定权限的配置。拼错或越权的值在启动时拒绝，不能沿用 SDK 的默认写权限。
@@ -138,7 +161,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         profiles[name] = DeepSeekProfile(name, spec["model"], home, work, timeout,
                                          permission_mode=mode, **health)
     settings = WorkflowSettings(source, (root / Path(database).expanduser()).resolve(),
-                                config["default_profile"], profiles)
+                                config["default_profile"], profiles, repositories, workspace_root, image)
     settings.profile()
     return settings
 

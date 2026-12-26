@@ -20,7 +20,7 @@ class TaskApiTests(unittest.TestCase):
             "kind": "缺陷修复",
             "priority": "高",
             "agent": "Code Agent",
-            "repository": "agent-demo",
+            "repository": "https://github.com/SynapseNetworkAI/agent-demo.git",
             "target_branch": "main",
         }
 

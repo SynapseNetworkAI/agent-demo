@@ -15,6 +15,7 @@ import { Agent, KindTag } from './Board'
 import {
   Action,
   DeliveryStatus,
+  gitAddress,
   StepKind,
   StepStatus,
   Verdict,
@@ -23,7 +24,7 @@ import {
   type TaskReceipt,
 } from './contracts'
 import { ApiError, taskApi } from './data'
-import { agents, commandAction, kinds, phases, priorities, Task, TaskDetail, type Command } from './domain'
+import { agents, commandAction, kinds, purposeNames, phases, priorities, Task, TaskDetail, type Command } from './domain'
 import { errorMessage, useResource } from './useResource'
 
 interface DialogProps {
@@ -132,6 +133,8 @@ const options = [
   ['agent', '执行角色', agents],
 ] as const
 
+const loadRepositories = (signal: AbortSignal) => taskApi.repositories(signal)
+
 export function CreateDialog({
   initial,
   close,
@@ -142,6 +145,12 @@ export function CreateDialog({
   created: (receipt: TaskReceipt) => void
 }) {
   const [data, setData] = useState(initial)
+  const repos = useResource(loadRepositories)
+  const touched = useRef(false)
+  useEffect(() => {
+    const first = repos.data?.[0]
+    if (first && !touched.current) setData((d) => d.repository ? d : { ...d, repository: first })
+  }, [repos.data])
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const request = useRef<string | null>(null)
@@ -212,10 +221,25 @@ export function CreateDialog({
               </label>
             ))}
           </div>
-          <div className="row">
+          <div className="row repo-fields">
             <label>
-              仓库
-              <input readOnly value={data.repository} />
+              Git 仓库地址
+              <input
+                required
+                maxLength={240}
+                disabled={submitting}
+                value={data.repository}
+                autoComplete="off"
+                list="registered-repositories"
+                placeholder="https://github.com/owner/repo.git"
+                onChange={(e) => {
+                  touched.current = true
+                  edit({ repository: e.target.value })
+                }}
+              />
+              <datalist id="registered-repositories">
+                {repos.data?.map((url) => <option key={url} value={url} />)}
+              </datalist>
             </label>
             <label>
               目标分支
@@ -228,6 +252,12 @@ export function CreateDialog({
               />
             </label>
           </div>
+          {repos.error && <LoadState error={repos.error} refresh={repos.refresh} />}
+          {data.repository && !gitAddress.safeParse(data.repository).success &&
+            <small className="warn">请填写完整的 GitHub HTTPS 或 SSH 地址，不要包含访问令牌。</small>}
+          {data.target_branch && !taskInput.shape.target_branch.safeParse(data.target_branch).success &&
+            <small className="warn">请填写有效的目标分支短名。</small>}
+          <small>独立工作区 · 验收通过后自动创建草稿 PR，不合并目标分支。</small>
           {error && (
             <p className="warn" role="alert">
               {error}
@@ -361,7 +391,9 @@ function Summary({ task }: { task: TaskDetail }) {
       {t.delivery?.status === DeliveryStatus.Confirmed && t.delivery.pr_number && (
         <div className="draft">
           <GitPullRequest size={17} />
-          草稿 PR #{t.delivery.pr_number}
+          {t.delivery.pr_url && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(t.delivery.pr_url)
+            ? <a href={t.delivery.pr_url} target="_blank" rel="noopener noreferrer">打开草稿 PR #{t.delivery.pr_number} ↗</a>
+            : <>草稿 PR #{t.delivery.pr_number}</>}
         </div>
       )}
       {t.candidate_sha && (
@@ -396,7 +428,7 @@ function Summary({ task }: { task: TaskDetail }) {
         {t.steps.map((step) => (
           <div key={step.step_id} className="trace">
             <b>
-              {stepNames[step.kind]} · {step.step_id}
+              {step.purpose ? purposeNames[step.purpose] : stepNames[step.kind]} · {step.step_id}
             </b>
             <small>{stepStatuses[step.status]}</small>
             {step.error && <p>{step.error}</p>}

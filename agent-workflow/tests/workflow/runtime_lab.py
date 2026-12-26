@@ -19,6 +19,7 @@ from unittest.mock import patch
 from deepseek_harness import DeepSeekHarness
 from fastapi.testclient import TestClient
 
+from agent_workflow.adapters.workspace import WorkspaceManager, git
 from agent_workflow.api.main import app, database_path
 from agent_workflow.config import PermissionMode, load_settings
 from agent_workflow.workflow.worker import main
@@ -43,6 +44,9 @@ class LocalMessages(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def tool_input(self) -> dict[str, str] | None:
+        return None
+
     def do_POST(self):
         if self.path != "/v1/messages":
             self.send_error(404)
@@ -64,18 +68,41 @@ class LocalMessages(BaseHTTPRequestHandler):
                                "usage": {"output_tokens": 1}}),
             ("message_stop", {}),
         ]
+        if arguments := self.tool_input():
+            # 只回放本用例预定义的写文件请求。工具仍由官方运行时在当前检出目录真实执行。
+            frames[1:3] = [
+                ("content_block_start", {"index": 0, "content_block": {
+                    "type": "tool_use", "id": "write_fixture", "name": "write", "input": {},
+                }}),
+                ("content_block_delta", {"index": 0, "delta": {
+                    "type": "input_json_delta", "partial_json": json.dumps(arguments),
+                }}),
+            ]
+            frames[4][1]["delta"]["stop_reason"] = "tool_use"
         for kind, body in frames:
             payload = json.dumps({"type": kind, **body})
             self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
 
 
 class RuntimeTests(unittest.TestCase):
-    def start_board(self, *, reject_first: bool = False):
+    def start_board(self, *, reject_first: bool = False, edit_files: bool = False):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         # 仅记录方法和路径，区分领取前的 GET 与运行时自己的推理请求。
         requests: list[tuple[str, str]] = []
 
         class RecordingMessages(LocalMessages):
+            def tool_input(self):
+                if not edit_files:
+                    return None
+                number = requests.count(("POST", self.path))
+                if number == 1:
+                    return {"file_path": "calc.py", "content": "def add(a,b): return a+b\n"}
+                if number == 3:
+                    return {"file_path": "test_calc.py", "content":
+                            "import unittest, calc\nclass Calc(unittest.TestCase):\n"
+                            "    def test_add(self): self.assertEqual(calc.add(1,2),3)\n"}
+                return None
+
             def do_GET(self):
                 requests.append(("GET", self.path))
                 super().do_GET()
@@ -109,7 +136,10 @@ class RuntimeTests(unittest.TestCase):
         profile = replace(settings.profile("ds_v1"), model="deepseek-flash", home_root=root / "home",
                           workspace_root=root / "work", request_timeout_seconds=15,
                           permission_mode=PermissionMode.READ_ONLY, health_check_enabled=True)
-        settings = replace(settings, database=db, default_profile=profile.name, profiles={profile.name: profile})
+        if edit_files:
+            profile = replace(profile, permission_mode=PermissionMode.WORKSPACE_WRITE)
+        settings = replace(settings, database=db, workspace_root=profile.workspace_root,
+                           default_profile=profile.name, profiles={profile.name: profile})
         self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=settings))
         self.enterContext(patch("agent_workflow.workflow.worker.get_settings", return_value=settings))
         self.enterContext(patch.dict(app.dependency_overrides, {database_path: lambda: db}))
@@ -117,7 +147,7 @@ class RuntimeTests(unittest.TestCase):
         submitted = http.post("/api/tasks", json={
             "request_id": "isolated", "title": "检查告警", "criteria": "只读分析",
             "kind": "测试", "priority": "中", "agent": "Code Agent",
-            "repository": "agent-demo", "target_branch": "main",
+            "repository": "https://github.com/SynapseNetworkAI/agent-demo.git", "target_branch": "main",
         })
         self.assertEqual(submitted.status_code, 202)
         run_id = submitted.json()["run_id"]
@@ -172,3 +202,25 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((result.session_id, result.finish_reason, result.final_response),
                          (external, "completed", "OK"))
         self.assertEqual([e["data"]["turn"] for e in result.events if e["type"] == "turn/end"], [2])
+
+    def test_official_runtime_writes_code_then_tests_in_separate_checkouts(self):
+        """HTTP 受理后连续调度两步，模型端回放工具指令，其余使用真实 SDK、工作区和 Git。"""
+        http, run_id, requests, db, profile, _ = self.start_board(edit_files=True)
+        origin = db.parent / "example"
+        origin.mkdir()
+        git(origin, "init", "-b", "main")
+        git(origin, "commit", "--allow-empty", "-m", "base")
+        with patch.object(WorkspaceManager, "remote", return_value=str(origin)):
+            main([])
+            first = http.get(f"/api/tasks/{run_id}").json()
+            self.assertEqual(first["step_purpose"], "WRITE_TESTS", first)
+            main([])
+        second = http.get(f"/api/tasks/{run_id}").json()
+        self.assertEqual(second["status"], "VERIFYING", second)
+        self.assertEqual(requests.count(("POST", "/v1/messages")), 4)
+        cache = profile.workspace_root / "repositories/synapsenetworkai/agent-demo.git"
+        sha = second["candidate_sha"]
+        self.assertEqual(git(cache, "rev-parse", sha + "^"), first["candidate_sha"])
+        self.assertEqual(git(cache, "ls-tree", "--name-only", sha).splitlines(), ["calc.py", "test_calc.py"])
+        self.assertFalse((origin / "calc.py").exists())
+        self.assertFalse(list((profile.workspace_root / "runs").rglob("calc.py")))

@@ -15,7 +15,7 @@ import {
 import { blank, columns, Lane, Task, TaskDetail } from './domain'
 
 // 仅验证对象不变量和输入约束，不替换 API 客户端，也不拦截网络。
-const input = { ...blank, title: '检查分页', criteria: '按更新时间排列' }
+const input = { ...blank, repository: 'https://github.com/example/board.git', title: '检查分页', criteria: '按更新时间排列' }
 const card = { run_id: 1, version: 1, updated_at: 100, ...input }
 
 it('每个后端状态都有对应列，未确认记录保留在验收中心', () => {

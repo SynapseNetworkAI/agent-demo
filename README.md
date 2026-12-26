@@ -18,6 +18,9 @@ flowchart LR
     API --> Q[(workflow.sqlite3)]
     Worker <-->|领取步骤和保存结果| Q
     Worker -->|ds_v1 默认| DS[官方 DeepSeek Harness]
+    Worker --> Git[隔离工作区与 Git 缓存]
+    Git --> V[独立验收]
+    V -->|通过后核对| PR[GitHub 草稿 PR]
     DS --> Home[agent-workflow/data/dsh]
     Worker -->|local_v1| SDK[自研 HarnessSession]
     SDK --> Loop[engine.run]
@@ -25,7 +28,7 @@ flowchart LR
     Loop <-->|SessionManager| S[(sessions.sqlite3)]
 ```
 
-提交任务会分配 `session_id`，任务进入 `PENDING`。Worker 单独运行，一次领取一个步骤。Workflow 保留自己的 `session_id`。自研和 DeepSeek 都在首次执行时自行生成 SDK 会话号。收到完整结果后，Workflow 将该编号绑定到 `external_session_id`，后续只用此编号恢复。见[会话绑定时序图](agent-workflow/docs/workflow-harness.md)。
+看板提交完整 Git 地址、目标分支和任务要求。工作流用一个 `session_id` 追踪整张卡，开发、编写测试和修复各自使用独立 SDK 会话和隔离目录，靠 Git 提交与报告交接。验收通过后 Worker 自动创建草稿 PR，回读确认后标记完成。详见[自动交付配置与流程图](agent-workflow/docs/automated-development.md)。
 
 ### 第一次运行
 
@@ -38,13 +41,14 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./agent-workflow/infra/start.sh
 ```
 
-打开 [FastAPI 文档](http://127.0.0.1:8000/docs)，另开终端按 [看板说明](agent-web/README.md) 启动前端。默认只启动 API。真实运行 Worker 或自研模型前，请先阅读子项目的密钥、费用和只读限制。
+打开 [FastAPI 文档](http://127.0.0.1:8000/docs)，另开终端按 [看板说明](agent-web/README.md) 启动前端。默认只启动 API。真实运行 Worker 前先确认允许的仓库、Git 与 GitHub CLI 权限及模型费用。
 
 | 目标 | 从仓库根目录执行 |
 | --- | --- |
 | 自研引擎命令行帮助 | `./agent-harness/infra/start.sh` |
 | 用已配置模型提问 | `./agent-harness/infra/start.sh --session-id study "你好"` |
 | 处理队列中的一个步骤 | `./agent-workflow/infra/start.sh worker` |
+| 持续执行队列，验收通过后创建草稿 PR | `./agent-workflow/infra/start.sh worker --watch` |
 | 跑两个项目的离线回归 | `./agent-harness/infra/test.sh` 和 `./agent-workflow/infra/test.sh` |
 | 分别运行全部测试，含手写练习 | `./agent-harness/infra/test.sh --all` 和 `./agent-workflow/infra/test.sh --all` |
 
@@ -74,7 +78,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 [Agent Workflow](agent-workflow/README.md) runs the task API and a one-step worker. [Agent Harness](agent-harness/README.md) contains the Python agent loop, tools, context policies and session store. [Agent Web](agent-web/README.md) talks to the API. Both Python packages use the same uv workspace. Each owns its configuration, SQL schema, data directory and scripts.
 
-Run the setup commands above from the repository root. The workflow API uses `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. The default `ds_v1` worker uses the official DeepSeek Harness SDK in read-only mode. Both adapters let the SDK create its own session. Workflow keeps its logical session ID and binds the returned SDK ID to `external_session_id` after the first successful task input. Follow-up steps resume that session. Independent verification remains a hands-on exercise.
+Run the setup commands above from the repository root. Workflow stores tasks in `agent-workflow/data/workflow.sqlite3`. The local engine uses `agent-harness/data/sessions.sqlite3`. Configure a shared workspace root and trusted GitHub URLs in [application.toml](agent-workflow/config/application.toml). The default `ds_v1` worker uses separate SDK sessions and checkouts for development, tests and repairs. After independent Python verification, it publishes the verified commit and confirms a draft PR. The task ends there. See the [delivery guide](agent-workflow/docs/automated-development.md).
 
 Run each package’s `infra/test.sh` for offline regression tests. Add `--all` to include unfinished exercises. Live prompts and worker jobs may incur API charges.
 

@@ -6,6 +6,7 @@ from time import time_ns
 from fastapi import HTTPException
 
 from ..workflow.entities import TaskSpec, WorkflowRun, WorkflowStep
+from ..workflow.repository import Repository
 from ..workflow.recovery import RetryEvidence, manual_retry_allowed
 from ..workflow.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
 from ..workflow.state import WorkflowState
@@ -19,15 +20,16 @@ from .schemas import (
 class LocalTaskBoard:
     """本机单用户看板。注入存储实例，测试时可以安全指向独立数据库。"""
 
-    def __init__(self, store: SQLiteTaskStore, *,
+    def __init__(self, store: SQLiteTaskStore, *, repositories: tuple[str, ...] = (),
                  verify_paused: Callable[[RunSnapshot], RetryEvidence | None] = lambda _: None) -> None:
         self.store = store
+        self.repositories = repositories
         self.verify_paused = verify_paused
 
     def submit(self, command: CreateTask, *, actor: str) -> TaskReceipt:
-        # 当前仅登记本项目。目标分支只作为任务输入保存，执行时仍需独立核对权限。
-        if command.repository != "agent-demo":
-            raise HTTPException(403, "当前工作区只接收 agent-demo 的任务")
+        # 前端不能把本地目录、凭据或任意网络地址交给拥有推送权限的进程。
+        if Repository.parse(command.repository).slug not in self.repositories:
+            raise HTTPException(403, "该仓库尚未登记到 workflow.repositories")
         spec = TaskSpec(**command.model_dump(exclude={"request_id"}))
         try:
             run = self.store.create(spec, submitted_by=actor, request_id=command.request_id,
@@ -41,6 +43,7 @@ class LocalTaskBoard:
         # 显式按响应模型投影。列表不会包含会话、审批人、验收正文和工作区路径。
         card = TaskCard.model_validate(run, from_attributes=True)
         if step:
+            card.step_purpose = step.purpose
             card.step, card.step_status, card.error = step.step_id, step.status, step.error
         return card
 
@@ -76,7 +79,7 @@ class LocalTaskBoard:
             decision=snapshot.approval.decision if snapshot.approval else None,
             delivery=DeliveryView.model_validate(snapshot.operation, from_attributes=True)
             if snapshot.operation else None,
-            # diff_ref 是内部引用。工作区读取和人工授权尚待手写，先不开放任何交付动作。
+            # diff_ref 是内部引用。这里只展示报告和交付回执，不把 Git 工作区路径发给浏览器。
             diff=None, allowed_actions=["RETRY"] if manual_retry_allowed(snapshot, evidence) else [],
             last_seq=snapshot.last_seq,
         )

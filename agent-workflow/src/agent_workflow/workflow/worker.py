@@ -2,7 +2,7 @@
 
 先从前端提交任务，由 FastAPI 写入 SQLite。Worker 只领取已有步骤，每次最多处理一步。
 沿 main → 数据库预检 → initialize → run_once → _claim_one → 模型健康检查 → claim 跟踪状态变化。
-导入模块不会写入数据库。执行步骤可提交候选并登记验收步骤，独立验收仍为手写练习。
+导入模块不会写入数据库。--watch 持续领取开发、测试、验收、交付和核对步骤。
 """
 
 import argparse
@@ -14,13 +14,20 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event, Thread
 from time import time_ns
+from uuid import uuid4
 
 # 使用项目虚拟环境时，按文件路径启动和用 -m 启动都能找到同一套包。
 from agent_workflow.bootstrap import create_executor
+from agent_workflow.adapters.github import GitHubDraftGateway
+from agent_workflow.adapters.workspace import WorkspaceError, WorkspaceManager
+from agent_workflow.adapters.verification import IsolatedTests, TestVerifier
+from agent_workflow.workflow.completion import check_report
 from agent_workflow.config import DeepSeekProfile, get_settings
 from agent_workflow.workflow.database_check import check_worker_database
 from agent_workflow.workflow.diagnostics import exception_trace
-from agent_workflow.workflow.entities import AttemptStatus, StepKind, StepStatus, Verdict, WorkflowStep
+from agent_workflow.workflow.entities import (
+    AttemptStatus, DeliveryStatus, StepKind, StepPurpose, StepStatus, Verdict, WorkflowStep,
+)
 from agent_workflow.workflow.errors import (
     ConfigurationError, ExecutionInterrupted, ExecutorUnavailableError,
     LeaseRenewalError, WorkflowDataError, WorkflowError,
@@ -29,10 +36,10 @@ from agent_workflow.workflow.executor import JournaledExecutor, verified_candida
 from agent_workflow.workflow.health import HealthMonitor
 from agent_workflow.workflow.recovery import RecoveryAction, RecoveryManager
 from agent_workflow.workflow.runner import (
-    AgentExecutor, AgentResult, AttemptInterrupted, Verifier, WorkerOutcome, WorkflowRunner,
+    AgentExecutor, AttemptInterrupted, DraftGateway, Verifier, WorkerOutcome, WorkflowRunner,
 )
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
-from agent_workflow.workflow.state import WorkflowState, WorkflowEvent
+from agent_workflow.workflow.state import WorkflowEvent
 from agent_workflow.workflow.store import Lease, RunSnapshot, StepResult, WorkerStore
 
 logger = logging.getLogger(__name__)
@@ -165,13 +172,15 @@ class DefaultWorkflowRunner:
     """WorkflowRunner 的单步入口。调度结果、步骤提交与系统异常分别处理。
 
     store 管事务与状态迁移，executor 管一次 Agent Loop，verifier 管独立验收。
-    没接 verifier 时仓储只应开放 EXECUTE。审批和远端交付留给后续练习。
+    验收通过直接交付草稿。发送资格由数据库有条件地更新，丢失回执后只读核对。
     """
 
     store: WorkerStore
     executor: AgentExecutor
     now_ms: ClockMs
     verifier: Verifier | None = None
+    workspaces: WorkspaceManager | None = None
+    gateway: DraftGateway | None = None
     policy: LeasePolicy = LeasePolicy()
     health: HealthMonitor = field(default_factory=HealthMonitor)  # 每个 Worker 独立缓存，不跨配置共享。
 
@@ -210,7 +219,13 @@ class DefaultWorkflowRunner:
                            invocation, exception_trace(exc))
             interruption_logged = True
             # 已登记的失败在停止心跳后提交。没有调用编号时只保存步骤级暂停原因。
-            result = exc if isinstance(exc, AttemptInterrupted) else StepResult(event=None, error=str(exc))
+            if isinstance(exc, AttemptInterrupted):
+                result = exc
+            elif isinstance(exc, WorkspaceError) and work.step.kind is StepKind.EXECUTE:
+                # 例如基线下载失败，或写入了受保护文件。明确阻止本步交付并记录原因。
+                result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error=str(exc))
+            else:
+                result = StepResult(event=None, error=str(exc))
         except BaseException as exc:
             # 仅暂存并原样抛出，包括调试器中断。不能让随后 stop 的故障覆盖这条堆栈。
             primary = exc
@@ -257,6 +272,16 @@ class DefaultWorkflowRunner:
             logger.warning("提交被拒绝 | run_id=%s，步骤=%s，epoch=%s",
                            ticket.run_id, ticket.step_id, ticket.epoch)
             return WorkerOutcome.LEASE_LOST
+        if work.step.kind is not StepKind.EXECUTE:
+            # 非模型步骤可在同一次事务中排队重测、用尽修复预算或停止核对。
+            if result.event is WorkflowEvent.TEST_FAILED and not work.snapshot.run.retries_left:
+                return WorkerOutcome.BLOCKED
+            if result.event is None or (work.step.kind is StepKind.RECONCILE
+                                        and result.event is WorkflowEvent.WRITE_UNCERTAIN):
+                scheduled = (result.report is not None or result.event is WorkflowEvent.WRITE_UNCERTAIN)
+                if scheduled and ticket.epoch < work.step.max_attempts:
+                    return WorkerOutcome.RETRY_SCHEDULED
+                return WorkerOutcome.BLOCKED
         if result.event is None:
             # 缺少恢复证据也会暂停，此时没有异常栈。已经记录过的 SDK 中断不重复告警。
             if not interruption_logged:
@@ -285,7 +310,8 @@ class DefaultWorkflowRunner:
         # 人工重试沿用原步骤，曾经领取过且没有自动退避时间。此时即使刚刚探测过，
         # 也要重新检查修正后的模型配置，不能凭上一次的缓存消耗新的尝试。
         manual = step.status is StepStatus.PENDING and step.epoch > 0 and step.next_retry_at is None
-        self.health.ensure_ready(self.executor, force=manual)
+        if step.kind is StepKind.EXECUTE:
+            self.health.ensure_ready(self.executor, force=manual)
         logger.info("_claim_one | claim 申请领取 run_id=%s，step_id=%s", step.run_id, step.step_id)
         ticket = self.store.claim(step.run_id, step.step_id, worker,
                                   now=self.now_ms(), ttl=self.policy.ttl_ms)
@@ -330,7 +356,7 @@ class DefaultWorkflowRunner:
         """重读时可能已到期、被其他 Worker 接管或发生任务版本变化。旧持有人应立即停止。"""
         return (
             snapshot.run.version == ticket.run_version
-            and snapshot.run.status is WorkflowState.EXECUTING
+            and snapshot.run.status is current.kind.running_state
             and current.status is StepStatus.RUNNING
             and current.owner == ticket.owner
             and current.epoch == ticket.epoch
@@ -345,10 +371,10 @@ class DefaultWorkflowRunner:
         这里只产出事实，不调用 transition、finish 或下一步。未支持的类型
         应明确拒绝，禁止把未知步骤当成 EXECUTE 交给模型。
         """
-        if work.snapshot.run.status not in (WorkflowState.EXECUTING, WorkflowState.VERIFYING):
-            raise ValueError("当前任务阶段不允许执行")
-        if work.step.status is not StepStatus.RUNNING:
-            raise ValueError("该状态不可以执行", work.step.run_id, work.step.status)
+        if work.snapshot.run.status is not work.step.kind.running_state or work.step.status is not StepStatus.RUNNING:
+            raise ValueError(f"步骤 {work.step.step_id} 与当前工单阶段或租约状态不符")
+        if work.step.kind in (StepKind.DELIVER, StepKind.RECONCILE):
+            return self._deliver(work)
 
         if work.step.kind is StepKind.EXECUTE:
             # 同一执行器既负责 begin，也提供接管时的日志和产物读取器。
@@ -359,8 +385,7 @@ class DefaultWorkflowRunner:
                 return StepResult(event=None, error="执行器没有提供日志，需要核实上次执行结果")
             return self._execute(work)
         if work.step.kind is StepKind.VERIFY:
-            if work.ticket.epoch > 1:
-                return StepResult(event=None, error="验收步骤被重新领取，需要核实验收结果")
+            # 验收只读且按提交重建环境，失租后可以安全复测。
             return self._verify(work)
         raise ValueError(f"不支持的步骤类型：{work.step.kind}")
 
@@ -378,7 +403,8 @@ class DefaultWorkflowRunner:
             # 仅 COMPLETED 有可能恢复。无引用时即使当前分支有提交，也不能证明由本次调用产生。
             if (latest.status is AttemptStatus.COMPLETED and latest.result_ref and latest.turn_id
                     and run.external_session_id == latest.sdk_session_id):
-                candidate = verified_candidate(executor.candidates, run, step)
+                reader = self.workspaces if step.purpose and self.workspaces else executor.candidates
+                candidate = verified_candidate(reader, run, replace(step, epoch=latest.epoch))
                 if candidate is not None and candidate.result_ref != latest.result_ref:
                     candidate = None
 
@@ -410,7 +436,7 @@ class DefaultWorkflowRunner:
             "请完成以下研发任务。",
             f"任务名称：{run.title}",
             f"目标仓库：{run.repository}",
-            "源分支:master",
+            f"任务基于提交：{run.candidate_sha or run.target_branch}",
             f"目标分支：{run.target_branch}",
             f"验收条件：{run.criteria}",
         ]
@@ -432,7 +458,15 @@ class DefaultWorkflowRunner:
                 lines.extend(f"- {label}" for label in failures)
 
         # join 在相邻两行之间插入换行符，返回一条可交给引擎的用户提问。
-        lines.append("请分析相关代码并完成修改。")
+        purpose = work.step.purpose
+        if purpose is StepPurpose.WRITE_TESTS:
+            lines.append("你是独立测试 Agent。只新增 test_*.py 文件，使用 Python unittest 覆盖每项验收条件。"
+                         "禁止修改现有文件、业务实现和测试入口。新文件名严格使用 test_*.py。即使测试失败也保留真实断言。")
+        elif purpose is StepPurpose.REPAIR:
+            lines.append("修复未通过的业务代码，保留全部测试，不得修改测试与 CI。")
+        else:
+            lines.append("请分析相关代码并完成修改。业务实现和测试分开，当前只修改业务文件。")
+        lines.append("直接编辑当前目录的文件，不执行 Git 操作，不提交、不推送、不创建 PR。")
         return "\n".join(lines)
 
     def _execute(self, work: ClaimedStep) -> StepResult:
@@ -442,7 +476,6 @@ class DefaultWorkflowRunner:
         正常回答但没有候选时提出 EXECUTION_BLOCKED。执行中断时先核实是否
         已产生外部副作用，不能把异常直接当成测试失败后无限重跑。
         """
-        # 手写 C · 先让 _build_prompt 准备文本，再调用执行器的 execute。
         # 三个输入依次来自 work.snapshot.run、work.step 和关键字参数 prompt。
         # 执行器只调用一次。内部的多次 model.decide 由 engine.run 自己管理。
         # 检查 AgentResult.candidate 是否属于本任务、本执行步骤。只有可核实的候选
@@ -452,13 +485,21 @@ class DefaultWorkflowRunner:
         # 日志只关联任务、步骤和轮次，不打印用户输入、模型回答或密钥。
         logger.info("开始调用 Agent | run_id=%s，步骤=%s，配置=%s",
                     work.step.run_id, work.step.step_id, work.snapshot.run.harness_profile)
-        agent_result: AgentResult = self.executor.execute(work.snapshot.run, work.step, prompt=prompt)
+        if self.workspaces:
+            if work.step.purpose is None:
+                raise WorkspaceError("缺少工作区执行用途，不能确定可修改的文件范围")
+            # 每次调用创建独立副本。不可修改共享执行器，否则并发时会串用目录。
+            with self.workspaces.prepare(work.snapshot.run, work.step) as tree:
+                executor = replace(self.executor, workspace=tree, candidates=self.workspaces)
+                agent_result = executor.execute(work.snapshot.run, work.step, prompt=prompt)
+        else:
+            agent_result = self.executor.execute(work.snapshot.run, work.step, prompt=prompt)
         logger.info("Agent 返回 | run_id=%s，turn_id=%s，收到候选=%s",
                     work.step.run_id, agent_result.turn_id, agent_result.candidate is not None)
         if not agent_result.candidate:
             return StepResult(
                 event=WorkflowEvent.EXECUTION_BLOCKED,
-                error="任务执行没有候选集",
+                error="未生成可验收的代码提交，请检查工作区权限与文件改动",
                 turn_id=agent_result.turn_id
             )
         if agent_result.candidate.run_id == work.snapshot.run.run_id and agent_result.candidate.step_id == work.step.step_id:
@@ -468,8 +509,7 @@ class DefaultWorkflowRunner:
                 turn_id=agent_result.turn_id,
                 candidate=agent_result.candidate
             )
-        # 手写练习 C。候选归属不符时要保留真实轮次，但拒绝携带错误候选。
-        # 在 ExecuteTests 中观察这个分支，检查下面的 candidate 是否仍被带回。
+        # 候选归属不符时保留真实轮次，但拒绝携带错误候选。
         return StepResult(
             event=WorkflowEvent.EXECUTION_BLOCKED,
             error="任务执行编号不正确",
@@ -483,12 +523,49 @@ class DefaultWorkflowRunner:
         INCONCLUSIVE 报告与暂停原因，event 为空。修复预算是否足够由事务中的
         transition 判断，本方法不修改 retries_left。
         """
-        # 手写 D · 先用 VerifyTests 的快照练习，当前 SQLite 队列只开放 EXECUTE。
-        # 调用前检查 self.verifier 和 snapshot.candidate。候选的 step_id 指向产出它
-        # 的 execute-1，当前步骤是 verify-1，二者不应要求相等。按任务和完整 SHA 核对。
-        # 返回后还要确认报告属于同一任务和同一候选。无法确认时暂停，不能批准或扣次数。
-        # 验收不打开 Session、不生成 turn_id，也不在这里启动下一轮修复。
-        raise NotImplementedError("练习 12：把验收证据转换为工作流事件")
+        run, candidate = work.snapshot.run, work.snapshot.candidate
+        if not self.verifier or not candidate:
+            return StepResult(event=None, error="缺少验收器或候选提交")
+        if candidate.run_id != run.run_id or candidate.candidate_sha != run.candidate_sha:
+            return StepResult(event=None, error="验收候选与工单当前版本不匹配")
+        report = self.verifier.verify(run, candidate)
+        if not check_report(report, run.run_id, candidate.candidate_sha):
+            return StepResult(event=None, error="报告为空、版本错误或必测项未通过")
+        if report.verdict is Verdict.INCONCLUSIVE:
+            reason = report.checks[0].label if report.checks else "验收证据不足"
+            return StepResult(event=None, report=report, error=reason)
+        event = WorkflowEvent.VERIFIED if report.verdict is Verdict.PASS else WorkflowEvent.TEST_FAILED
+        return StepResult(event=event, report=report)
+
+    def _deliver(self, work: ClaimedStep) -> StepResult:
+        """分支可按 SHA 核实，创建草稿的 POST 一旦登记 SENDING，就只能回读。"""
+        snap = work.snapshot
+        run, candidate, op = snap.run, snap.candidate, snap.operation
+        sending = work.step.kind is StepKind.DELIVER
+        if not (self.workspaces and self.gateway and op and candidate and snap.report
+                and candidate.run_id == run.run_id == op.run_id
+                and candidate.candidate_sha == run.candidate_sha == op.candidate_sha
+                and snap.report.verdict is Verdict.PASS
+                and check_report(snap.report, run.run_id, candidate.candidate_sha)
+                and snap.approval and snap.approval.report_id == snap.report.report_id):
+            return StepResult(event=None, error="缺少与当前提交匹配的交付凭据")
+        if sending and op.status is DeliveryStatus.PENDING:
+            # 两次检查之间的推送也可能失租。推送只能新建同一分支，不能覆盖已有内容。
+            if not self.store.authorize_send(work.ticket, op.operation_id, now=self.now_ms(), claim_send=False):
+                return StepResult(event=None, error="发布前交付资格已失效")
+            self.workspaces.publish(run, candidate)
+            if not self.store.authorize_send(work.ticket, op.operation_id, now=self.now_ms(), claim_send=True):
+                return StepResult(event=None, error="创建 PR 前交付资格已失效")
+            received = self.gateway.create_draft(run, candidate, op)
+        else:
+            # 上一代可能已在服务端成功创建草稿，即使没收到回执也不能重发。
+            received = self.gateway.lookup(run, candidate, op)
+        if received.status is DeliveryStatus.CONFIRMED:
+            return StepResult(event=WorkflowEvent.REMOTE_CONFIRMED, operation=received)
+        if received.status is DeliveryStatus.UNKNOWN:
+            return StepResult(event=WorkflowEvent.WRITE_UNCERTAIN, operation=received,
+                              error="未确认草稿 PR，按原操作核对")
+        return StepResult(event=None, operation=received, error="PR 的仓库、分支或提交与任务不匹配")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -552,6 +629,7 @@ def main(argv: list[str] | None = None) -> None:
         # PyCharm、python -m 和安装后的 agent-worker 入口使用相同日志格式，导入时不改日志。
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
     parser = argparse.ArgumentParser(description="从前端已提交的任务中领取一个步骤并执行")
+    parser.add_argument("--watch", action="store_true", help="持续处理所有步骤直到进程停止")
     parser.add_argument("--database", type=Path, help="已执行 sql/schema.sql 的 SQLite 文件")
     parser.add_argument("--profile", help="仅领取此配置的任务，默认使用 harness.default_profile")
     checks = parser.add_mutually_exclusive_group()
@@ -598,14 +676,26 @@ def _run_command(args: argparse.Namespace) -> None:
             print(result.message)
             return
 
-        store = SQLiteWorkerStore(settings.database, profile=profile.name, clock=now_ms)
+        store = SQLiteWorkerStore(settings.database, profile=profile.name, clock=now_ms,
+                                  supported_kinds=tuple(StepKind))
+        spaces = WorkspaceManager(settings.workspace_root, settings.slugs, now_ms)
+        # 只读配置用于 SDK 诊断，不能在已有项目目录中写文件或发布。
+        editable = not isinstance(profile, DeepSeekProfile) or profile.permission_mode == "workspace-write"
         # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
         policy = LeasePolicy()
         if isinstance(profile, DeepSeekProfile):
             policy = replace(policy, ttl_ms=(profile.request_timeout_seconds + 60) * 1000)
         health = HealthMonitor(enabled=profile.health_check_enabled, interval=profile.health_check_interval)
         runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=now_ms, policy=policy,
-                                       health=health)
+                                       health=health, workspaces=spaces if editable else None,
+                                       gateway=GitHubDraftGateway(spaces),
+                                       verifier=TestVerifier(spaces, IsolatedTests(settings.verification_image)))
+        if args.watch:
+            try:
+                PollingWorker(worker_id="worker-" + uuid4().hex[:10], runner=runner).run_forever(Event())
+            except KeyboardInterrupt:
+                logger.info("Worker 已停止")
+            return
         outcome = runner.run_once("worker-01")
         # 退出码表示本次调度是否正常完成。业务是否成功要看明确的枚举和任务时间线。
         logger.info("本轮调度结果=%s", outcome.value)

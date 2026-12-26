@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     session_id    TEXT NOT NULL UNIQUE CHECK (length(trim(session_id)) > 0),  -- 任务的逻辑会话编号
     -- 工单创建时绑定的服务端执行配置。调整默认值不改变已有任务的 SDK。
     harness_profile TEXT NOT NULL DEFAULT 'local_v1' CHECK (length(trim(harness_profile)) > 0),  -- 任务绑定的执行配置
-    -- 所有 SDK 首轮成功返回后绑定自己的会话 ID。后续修复只能恢复此会话。
+    -- 当前执行步骤的 SDK 会话。切换到写测试或修复步骤时清空，原始绑定保存在执行日志。
     external_session_id TEXT CHECK (external_session_id IS NULL OR length(trim(external_session_id)) > 0),  -- 外部 SDK 会话编号
     -- 服务端确认的提交人身份，用于筛选本人任务及区分不同用户的创建请求。
     submitted_by  TEXT NOT NULL,  -- 任务提交人
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     priority      TEXT NOT NULL CHECK (priority IN ('高', '中', '低')),  -- 看板优先级
     -- 任务选择的 Agent 角色。实际可用的模型、工具和权限由服务端控制。
     agent         TEXT NOT NULL CHECK (agent IN ('Code Agent', 'Core Agent', 'Test Agent', 'Docs Agent', 'Ops Agent')),  -- Agent 角色
-    -- 服务端登记的仓库标识，通过受控配置解析，禁止直接当作用户指定的本地目录。
+    -- 完整 Git 地址。服务端核验仓库归属，工作副本路径由统一配置派生。
     repository    TEXT NOT NULL,  -- 目标仓库标识
     -- 草稿 PR 希望合入的目标分支，例如 main。提交所在的源分支记录在候选表中。
     target_branch TEXT NOT NULL,  -- 目标分支
@@ -69,7 +69,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS workflow_sdk_session
     ON workflow_runs(harness_profile, external_session_id) WHERE external_session_id IS NOT NULL;
 
 -- WorkflowStep 记录一项工作。同一任务可以有 execute-1、verify-1、execute-2 等多个步骤。
--- 重领同一步时保留 step_id 并递增 epoch。修复另建步骤、生成新 turn_id，继续使用原会话。
+-- 重领同一步时保留 step_id 并递增 epoch。修复另建步骤，分配独立 SDK 会话与新的 turn_id。
 CREATE TABLE IF NOT EXISTS workflow_steps (
     -- 所属工单编号。与 step_id 共同定位步骤，不同工单都可以有 execute-1。
     run_id      INTEGER NOT NULL REFERENCES workflow_runs(run_id),  -- 所属任务编号
@@ -95,13 +95,15 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
     updated_at     TEXT NOT NULL CHECK (updated_at IS datetime(updated_at, '+0 seconds')),  -- 步骤更新时间（UTC+8）
     -- 仅保留截止时间的小数部分，例如 09:00:00.203 对应 '203'。整秒和未领取时使用 '000'。
     lease_fraction TEXT NOT NULL DEFAULT '000' CHECK (lease_fraction GLOB '[0-9][0-9][0-9]'),  -- 租约毫秒尾数
-    -- 同一 EXECUTE 的技术尝试上限，含首次。实际次数从执行日志统计，不能直接使用 epoch。
+    -- 技术尝试上限，含首次。模型步骤按调用日志计数，验收与核对按领取代次限次。
     max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (typeof(max_attempts) = 'integer' AND max_attempts > 0),
-    -- 仅重新排队的执行步骤有值。按东八区整秒保存，毫秒目标向上取整，防止提前重试。
+    -- 仅重新排队的步骤有值。按东八区整秒保存，毫秒目标向上取整，防止提前重试。
     next_retry_at TEXT CHECK (next_retry_at IS datetime(next_retry_at, '+0 seconds')),
+    -- Agent 步骤的职责。非执行步骤留空。
+    purpose TEXT CHECK (purpose IS NULL OR (kind='EXECUTE' AND purpose IN ('DEVELOP','WRITE_TESTS','REPAIR'))),
     PRIMARY KEY (run_id, step_id),
     UNIQUE (run_id, turn_id),
-    CHECK (next_retry_at IS NULL OR (kind = 'EXECUTE' AND status = 'PENDING')),
+    CHECK (next_retry_at IS NULL OR status = 'PENDING'),
     CHECK (turn_id IS NULL OR kind = 'EXECUTE'),
     CHECK ((status = 'RUNNING' AND owner IS NOT NULL AND lease_until IS NOT NULL AND epoch > 0)
         OR (status <> 'RUNNING' AND owner IS NULL AND lease_until IS NULL AND lease_fraction = '000'))
@@ -218,21 +220,21 @@ CREATE TABLE IF NOT EXISTS workflow_reports (
 CREATE TABLE IF NOT EXISTS workflow_approvals (
     -- 被审批的工单编号。与 candidate_sha 组成主键，防止同一版本写入两次决定。
     run_id         INTEGER NOT NULL,  -- 所属任务编号
-    -- 审批人实际审阅的完整提交号。新候选需要重新验收和审批。
+    -- 通过验收的完整提交号。新候选需要重新验收并单独登记。
     candidate_sha  TEXT NOT NULL,  -- 被审批的提交号
     -- 审批时依据的具体报告编号，后续复测不会改变这次决定的依据。
     report_id      TEXT NOT NULL,  -- 审批依据的报告编号
-    -- 固定为 PASS，与报告复合外键一起保证只对通过验收的候选作出人工决定。
+    -- 固定为 PASS，与报告复合外键一起保证只允许通过验收的候选获得交付授权。
     report_verdict TEXT NOT NULL DEFAULT 'PASS' CHECK (report_verdict = 'PASS'),  -- 报告通过标志
     -- 本次审批请求的幂等键。同一工单内重发相同请求时复用，独立于创建请求。
     request_id     TEXT NOT NULL,  -- 审批请求幂等键
-    -- 服务端认证的审批人身份，用于追溯谁作出了决定。
+    -- 授权来源。自动验收固定使用 system:verifier，避免误记为用户的决定。
     reviewer       TEXT NOT NULL,  -- 审批人
-    -- 人工决定。APPROVE 授权交付已审阅的候选，REJECT 拒绝该版本。
+    -- 交付决定。APPROVE 授权交付已审阅的候选，REJECT 拒绝该版本。
     decision       TEXT NOT NULL CHECK (decision IN ('APPROVE','REJECT')),  -- 审批决定
     -- 审批人补充的意见或拒绝理由，未填写时为空。
     comment        TEXT,  -- 审批意见
-    -- 人工决定写入时间，记录本次授权或拒绝的发生时刻。
+    -- 授权记录写入时间，记录本次授权或拒绝的发生时刻。
     created_at     TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),  -- 审批时间（UTC+8）
     PRIMARY KEY (run_id, candidate_sha),
     UNIQUE (run_id, request_id),
@@ -250,7 +252,7 @@ CREATE TABLE IF NOT EXISTS workflow_operations (
     run_id        INTEGER NOT NULL,  -- 所属任务编号
     -- 获批并准备交付的完整提交号。确认成功前必须与远端实际提交号一致。
     candidate_sha TEXT NOT NULL,  -- 获批的提交号
-    -- 固定为 APPROVE，通过复合外键保证该任务的该候选已获人工批准。
+    -- 固定为 APPROVE，通过复合外键保证该任务的该候选已获授权，自动任务由通过报告授权。
     decision      TEXT NOT NULL DEFAULT 'APPROVE' CHECK (decision = 'APPROVE'),  -- 交付授权决定
     -- 单次交付进度。UNKNOWN 表示结果未确认，需先查询远端，CONFLICT 表示发现冲突。
     status        TEXT NOT NULL CHECK (status IN ('PENDING','SENDING','UNKNOWN','CONFIRMED','CONFLICT')),  -- 交付状态
@@ -305,7 +307,7 @@ VALUES
     ('workflow_runs',  1, 'run_id', '任务编号，例如 AG-17 对应 17'),
     ('workflow_runs',  2, 'session_id', '任务的逻辑会话编号，同一任务的修复轮沿用'),
     ('workflow_runs',  3, 'harness_profile', '任务绑定的执行配置，例如 ds_v1 或 local_v1'),
-    ('workflow_runs',  4, 'external_session_id', 'SDK 首轮完成后绑定的会话编号，后续仅凭此编号恢复'),
+    ('workflow_runs',  4, 'external_session_id', '当前执行步骤绑定的 SDK 会话编号，切换到写测试或修复时清空'),
     ('workflow_runs',  5, 'submitted_by', '任务提交人，由服务端确认身份'),
     ('workflow_runs',  6, 'request_id', '创建任务的幂等键，同一提交人重试时复用'),
     ('workflow_runs',  7, 'title', '任务标题，最多 100 个字符'),
@@ -313,7 +315,7 @@ VALUES
     ('workflow_runs',  9, 'kind', '任务分类，例如缺陷修复、优化或测试'),
     ('workflow_runs', 10, 'priority', '看板优先级，可选高、中、低'),
     ('workflow_runs', 11, 'agent', 'Agent 角色，例如 Code Agent'),
-    ('workflow_runs', 12, 'repository', '目标仓库标识，由服务端解析'),
+    ('workflow_runs', 12, 'repository', '完整 Git 地址，由服务端校验'),
     ('workflow_runs', 13, 'target_branch', '目标分支，例如 main'),
     ('workflow_runs', 14, 'status', '任务阶段，初始为 PENDING'),
     ('workflow_runs', 15, 'version', '任务快照版本，防止基于过时状态提交结果'),
@@ -338,6 +340,7 @@ VALUES
     ('workflow_steps', 13, 'max_attempts', '同一步最多登记的 Agent 尝试数，含首次，与验收修复次数独立'),
     ('workflow_steps', 14, 'next_retry_at', '最早可重新领取的整秒时间（UTC+8），未安排延迟重试时为空'),
 
+    ('workflow_steps', 15, 'purpose', '执行用途，开发、编写测试或按报告修复'),
     ('workflow_agent_turns',  1, 'run_id', '所属任务编号，与步骤编号一起定位工作'),
     ('workflow_agent_turns',  2, 'step_id', '调用 SDK 的执行步骤，同一步可以有多次尝试'),
     ('workflow_agent_turns',  3, 'turn_id', '确认成功后的轮次标识，供步骤提交核对'),
@@ -380,7 +383,7 @@ VALUES
     ('workflow_approvals',  3, 'report_id', '审批依据的报告编号，指向具体的验收报告'),
     ('workflow_approvals',  4, 'report_verdict', '报告通过标志，固定为 PASS'),
     ('workflow_approvals',  5, 'request_id', '审批请求幂等键，重发同一决定时复用'),
-    ('workflow_approvals',  6, 'reviewer', '审批人，由服务端确认身份'),
+    ('workflow_approvals',  6, 'reviewer', '授权来源，自动验收使用 system:verifier'),
     ('workflow_approvals',  7, 'decision', '审批决定，APPROVE 同意交付，REJECT 拒绝'),
     ('workflow_approvals',  8, 'comment', '审批意见，可留空'),
     ('workflow_approvals',  9, 'created_at', '审批时间（UTC+8）'),

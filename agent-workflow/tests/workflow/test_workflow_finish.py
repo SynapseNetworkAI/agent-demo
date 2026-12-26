@@ -10,8 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from agent_workflow.database import open_database
-from agent_workflow.db_time import db_time
-from agent_workflow.workflow.entities import Candidate, StepKind, StepStatus
+from agent_workflow.workflow.entities import Candidate, StepKind, StepPurpose, StepStatus
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.state import WorkflowEvent, WorkflowState
 from agent_workflow.workflow.store import StepResult
@@ -39,30 +38,32 @@ class FinishTests(unittest.TestCase):
         snapshot = self.store.get(self.run_id)
         step = snapshot.steps[-1]
         journal = ExecutionJournal(self.path)
-        invocation = journal.begin(snapshot.run, step, "sdk-17", "修复告警", lambda: result.candidate.created_at)
-        journal.complete(snapshot.run, step, invocation, session_id="sdk-17", turn_id=result.turn_id,
+        session = "sdk-" + step.step_id
+        invocation = journal.begin(snapshot.run, step, session, "修复告警", lambda: result.candidate.created_at)
+        journal.complete(snapshot.run, step, invocation, session_id=session, turn_id=result.turn_id,
                          answer="已完成", clock=lambda: result.candidate.created_at)
 
-    def test_patch_ready_completes_execute_and_queues_verify(self):
-        """在 finish 前后分别查看快照。完成执行只创建验收步骤，不运行验收器。"""
+    def test_patch_ready_completes_develop_and_queues_tests(self):
+        """在 finish 前后分别查看快照。完成开发只安排测试 Agent，验收在测试提交后运行。"""
         self.confirm_turn(self.result)
         before = self.store.get(self.run_id)
         self.assertTrue(self.store.finish(self.ticket, now=4000, result=self.result))
         after = self.store.get(self.run_id)
 
-        self.assertEqual(after.run, replace(before.run, status=WorkflowState.VERIFYING, version=3,
+        self.assertEqual(after.run, replace(before.run, status=WorkflowState.EXECUTING, version=3, external_session_id=None,
                                             candidate_sha=self.candidate.candidate_sha, updated_at=4000))
         self.assertEqual(after.candidate, self.candidate)
-        execute, verify = after.steps
+        execute, write = after.steps
         self.assertEqual(execute, replace(before.steps[0], status=StepStatus.SUCCEEDED, turn_id="t1",
                                           owner=None, lease_until=None, updated_at=4000))
-        self.assertEqual((verify.step_id, verify.kind, verify.status, verify.epoch),
-                         ("verify-1", StepKind.VERIFY, StepStatus.PENDING, 0))
-        self.assertIsNone(verify.turn_id)
-        self.assertIsNone(self.store.next_step(now=6000))  # 当前 Worker 只领取 EXECUTE。
+        self.assertEqual((write.step_id, write.kind, write.status, write.epoch),
+                         ("execute-2", StepKind.EXECUTE, StepStatus.PENDING, 0))
+        self.assertIsNone(write.turn_id)
+        self.assertIs(write.purpose, StepPurpose.WRITE_TESTS)
+        self.assertEqual(self.store.next_step(now=6000), write)
         events = self.store.events(self.run_id, after_seq=0, limit=10)
         self.assertEqual([(e.seq, e.event_type, e.run_version) for e in events],
-                         [(1, "SUBMITTED", 1), (2, "CLAIMED", 2), (3, "PATCH_READY", 3)])
+                         [(1, "SUBMITTED", 1), (2, "CLAIMED", 2), (3, "CODE_READY", 3)])
         self.assertFalse(self.store.finish(self.ticket, now=4001, result=self.result))
         self.assertEqual(self.store.get(self.run_id), after)
 
@@ -119,7 +120,7 @@ class FinishTests(unittest.TestCase):
         after = self.store.get(self.run_id)
         self.assertEqual((after.run.version, after.last_seq, len(after.steps)), (3, 3, 2))
 
-    def test_event_failure_rolls_back_candidate_and_verify_step(self):
+    def test_event_failure_rolls_back_candidate_and_next_step(self):
         self.confirm_turn(self.result)
         before = self.store.get(self.run_id)
         # 故意让最后一条 SQL 失败，前面已经成功的 INSERT 和 UPDATE 都应撤销。
@@ -135,13 +136,10 @@ class FinishTests(unittest.TestCase):
     def test_repair_keeps_previous_candidate_and_does_not_spend_another_retry(self):
         self.confirm_turn(self.result)
         self.store.finish(self.ticket, now=4000, result=self.result)
-        # 模拟将来的验收失败事务已经批准最后一次修复，修复时不应再次扣减预算。
+        # 单测只关注修复事务。将后续步骤设置为已扣减预算的修复，完整流程由交付集成测试覆盖。
         with self.db:
-            self.db.execute("UPDATE workflow_steps SET status='SUCCEEDED' WHERE step_id='verify-1'")
-            self.db.execute("UPDATE workflow_runs SET status='EXECUTING', retries_left=0, version=5")
-            self.db.execute("""INSERT INTO workflow_steps (run_id, step_id, kind, created_at, updated_at)
-                               VALUES (?, 'execute-2', 'EXECUTE', ?, ?)""",
-                            (self.run_id, db_time(5000), db_time(5000)))
+            self.db.execute("UPDATE workflow_steps SET purpose='REPAIR' WHERE step_id='execute-2'")
+            self.db.execute("UPDATE workflow_runs SET retries_left=0, version=5")
         ticket = self.store.claim(self.run_id, "execute-2", "B", now=6000, ttl=3000)
         repair = replace(self.candidate, step_id="execute-2", candidate_sha="b" * 64, created_at=7000)
         result = replace(self.result, turn_id="t2", candidate=repair)
@@ -149,5 +147,5 @@ class FinishTests(unittest.TestCase):
         self.assertTrue(self.store.finish(ticket, now=8000, result=result))
         after = self.store.get(self.run_id)
         self.assertEqual((after.candidate, after.run.retries_left, after.steps[-1].step_id),
-                         (repair, 0, "verify-2"))
+                         (repair, 0, "verify-1"))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_candidates").fetchone()[0], 2)

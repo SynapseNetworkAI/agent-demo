@@ -28,6 +28,13 @@ class CandidateReader(Protocol):
 
 
 @runtime_checkable
+class CandidateWriter(CandidateReader, Protocol):
+    """提交和读取分开。接管代码只允许调用 find，不能再生成一次提交。"""
+
+    def commit(self, run: WorkflowRun, step: WorkflowStep, tree: Path) -> None: ...
+
+
+@runtime_checkable
 class JournaledExecutor(Protocol):
     """可恢复执行器的附加约定。所有业务输入必须先 begin，Worker 和适配器共享同一份日志。"""
 
@@ -63,6 +70,9 @@ def confirm_result(executor: JournaledExecutor, run: WorkflowRun, step: Workflow
     """两种 SDK 共用同一条成功路径。先在事务外核对 Git，再一次提交轮次、会话与引用。"""
     candidate = None
     try:
+        workspace = getattr(executor, "workspace", None)
+        if workspace is not None and isinstance(executor.candidates, CandidateWriter):
+            executor.candidates.commit(run, step, workspace)
         candidate = verified_candidate(executor.candidates, run, step)
     finally:
         # SDK 成功与 Git 取证是两件事。即使读取器抛异常，仍记录已完成的轮次，

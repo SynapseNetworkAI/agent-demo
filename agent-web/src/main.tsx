@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { Board } from './Board'
 import { CopyDialog, CreateDialog, Details, Help } from './Dialogs'
-import { agents, kinds, priorities, blank, repository, type Task } from './domain'
+import { agents, kinds, priorities, blank, type Task } from './domain'
 import type { TaskInput, TaskReceipt } from './contracts'
 import { taskApi } from './data'
 import { useResource } from './useResource'
@@ -183,7 +183,7 @@ function App() {
           <h1>{nav[page]}</h1>
           <span className="repo">
             <FolderGit2 size={16} />
-            {repository}
+            全部仓库
           </span>
           <button className="primary" onClick={() => setForm(blank)}>
             <Plus size={18} />

@@ -17,13 +17,14 @@ class WorkflowConfigTests(unittest.TestCase):
         config.write_text("""
 [workflow]
 database = "data/queue.db"
+workspace_root = "data/checkout"
+repositories = ["git@github.com:DemoOrg/Example.git"]
 [harness]
 default_profile = "official"
 [harness.profiles.official]
 backend = "deepseek_harness"
 model = "offline"
 home_root = "data/dsh"
-workspace_root = "data/workspaces"
 request_timeout_seconds = 60
 """, encoding="utf-8")
         # 配置中没有 session 或 model 段，另一个项目的配置文件也可以不存在。
@@ -36,7 +37,10 @@ request_timeout_seconds = 60
         profile = settings.profile()
         self.assertIsInstance(profile, DeepSeekProfile)
         self.assertEqual(profile.home_root, root / "data/dsh")
-        self.assertEqual(profile.workspace_root, root / "data/workspaces")
+        self.assertEqual(settings.workspace_root, root / "data/checkout")
+        self.assertEqual(profile.workspace_root, settings.workspace_root)
+        self.assertEqual(settings.repositories, ("git@github.com:DemoOrg/Example.git",))
+        self.assertEqual(settings.slugs, ("demoorg/example",))
         self.assertIs(profile.permission_mode, PermissionMode.READ_ONLY)
         self.assertTrue(profile.health_check_enabled)
         self.assertEqual(profile.health_check_interval, 60)
@@ -47,6 +51,7 @@ request_timeout_seconds = 60
         path.write_text("""
 [workflow]
 database = "queue.db"
+workspace_root = "work"
 [harness]
 default_profile = "official"
 [harness.profiles.local]
@@ -56,7 +61,6 @@ health_check_interval = 9
 backend = "deepseek_harness"
 model = "test"
 home_root = "home"
-workspace_root = "work"
 request_timeout_seconds = 60
 permission_mode = "workspace-write"
 health_check_enabled = false
@@ -75,6 +79,7 @@ health_check_interval = 20
         path.write_text("""
 [workflow]
 database = "queue.db"
+workspace_root = "work"
 [harness]
 default_profile = "local"
 [harness.profiles.local]
@@ -90,19 +95,21 @@ permission_mode = "read-only"
         template = """
 [workflow]
 database = "queue.db"
+workspace_root = "work"
 [harness]
 default_profile = "official"
 [harness.profiles.official]
 backend = "deepseek_harness"
 model = "test"
 home_root = "home"
-workspace_root = "work"
 request_timeout_seconds = 60
 permission_mode = "read-only"
 health_check_enabled = true
 health_check_interval = 60
 """
         for original, invalid, field in (
+            ('workspace_root = "work"', 'workspace_root = ""', "workflow.workspace_root"),
+            ('workspace_root = "work"', 'workspace_root = "."', "workflow.workspace_root"),
             ('"read-only"', '"danger-full-access"', "permission_mode"),
             ('"read-only"', '"typo"', "permission_mode"),
             ("health_check_enabled = true", 'health_check_enabled = "false"', "health_check_enabled"),
