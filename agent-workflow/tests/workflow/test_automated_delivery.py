@@ -139,6 +139,22 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.posted, [])
         return ready
 
+    def test_git_failure_requeues_same_step_and_runs_first_attempt(self):
+        # 第一次领取时访问一个不存在的本地仓库，触发真实 Git 错误。恢复地址后走原队列。
+        with patch.object(LocalRepo, "remote", return_value=str(self.root / "missing.git")):
+            blocked = self.step(WorkflowState.BLOCKED)
+        journal = self.runner.executor.journal
+        self.assertIsNone(journal.latest(1, "execute-1"))
+        self.assertEqual(LocalTaskBoard(self.store).detail(1, actor="local").allowed_actions, ["RETRY"])
+        self.store.retry(1, actor="local", request_id="retry-workspace",
+                         expected_version=blocked.run.version, now=self.now)
+
+        # Worker 再次领取成功后才登记第一次调用。后续照常安排编写测试，开发步骤没有复制。
+        developed = self.step(WorkflowState.EXECUTING)
+        attempt = journal.latest(1, "execute-1")
+        self.assertEqual((attempt.epoch, attempt.attempt_no), (2, 1))
+        self.assertEqual([s.purpose for s in developed.steps], [StepPurpose.DEVELOP, StepPurpose.WRITE_TESTS])
+
     def test_full_flow_verified_head_and_one_pr(self):
         ready = self.through_verification()
         done = self.step(WorkflowState.READY)

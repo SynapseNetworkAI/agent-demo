@@ -63,19 +63,35 @@ class RetryEvidence:
 
 
 def manual_retry_allowed(snapshot: RunSnapshot, evidence: RetryEvidence | None = None) -> bool:
-    """详情页和写事务使用同一条规则。人工确认也不能越过次数限制、未知副作用或审批流程。"""
+    """详情页与写事务共用同一规则，只重排能证明可安全执行的原步骤。"""
     run, last = snapshot.run, snapshot.failed_attempt
-    if not snapshot.steps or last is None:
+    if not snapshot.steps or snapshot.approval or snapshot.operation:
         return False
     step = snapshot.steps[-1]
-    if (step.kind is not StepKind.EXECUTE or step.status is not StepStatus.FAILED
+    if (step.run_id != run.run_id or step.kind is not StepKind.EXECUTE
+            or step.status is not StepStatus.FAILED or step.epoch < 1
             or step.turn_id is not None or step.owner is not None or step.lease_until is not None
             or any(s.status in (StepStatus.PENDING, StepStatus.RUNNING) for s in snapshot.steps)
-            or (last.run_id, last.step_id, last.epoch) != (run.run_id, step.step_id, step.epoch)
-            or last.harness_profile != run.harness_profile or last.retryable
-            or run.external_session_id not in (None, last.sdk_session_id)
-            or last.result_ref is not None or last.turn_id is not None
-            or not RetryPolicy.has_attempts_left(last.attempt_no, max_attempts=step.max_attempts)):
+            or (snapshot.candidate is not None and snapshot.candidate.step_id == step.step_id)):
+        return False
+    if last is not None and (
+            (last.run_id, last.step_id) != (run.run_id, step.step_id) or last.epoch > step.epoch
+            or last.harness_profile != run.harness_profile or last.result_ref is not None
+            or last.turn_id is not None or run.external_session_id not in (None, last.sdk_session_id)):
+        return False
+
+    # 仓库准备在 begin 之前。当前代没有登记，不能伪造一次 SDK 失败或靠匹配 Git 文案授权。
+    # 旧代可能已经获得重试资格，随后又在 Git 阶段失败。沿用 Worker 的恢复判断，
+    # 保留旧代凭据及次数。STEP_PAUSED、未知结果和已完成的调用均不能从这里重发。
+    if last is None or last.epoch < step.epoch:
+        if (run.status is not WorkflowState.BLOCKED or step.purpose is None
+                or run.external_session_id is not None):
+            return False
+        action = RecoveryManager().decide(last, max_attempts=step.max_attempts)
+        return action in (RecoveryAction.EXECUTE, RecoveryAction.RETRY)
+
+    # 当前代已登记过调用。只有明确拒绝或有独立证据，才可放开该调用的重试标记。
+    if last.retryable or not RetryPolicy.has_attempts_left(last.attempt_no, max_attempts=step.max_attempts):
         return False
     if run.status is WorkflowState.BLOCKED and last.status is AttemptStatus.FAILED:
         return last.error_code in (AttemptErrorCode.BEFORE_INPUT, AttemptErrorCode.SDK_REJECTED)

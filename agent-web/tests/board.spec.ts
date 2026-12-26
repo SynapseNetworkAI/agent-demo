@@ -53,12 +53,21 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('修正配置后从失败详情手动重试，同一任务只重新排队一次', async ({ page }) => {
-  const title = '核实失败后重试'
+  await checkManualRetry(page, '核实失败后重试', 'HTTP 400')
+})
+
+test('Git 拉取失败且没有模型调用记录时，仍能从详情重试原步骤', async ({ page }) => {
+  await checkManualRetry(page, '重新拉取仓库', 'Git fetch', 'workspace')
+})
+
+async function checkManualRetry(page: Page, title: string, reason: string, ...args: string[]) {
   const { created, dialog } = await submit(page, await openForm(page, title, '保留执行历史'))
   await dialog.getByText('关闭详情').click()
-  execFileSync('../.venv/bin/python', ['-B', '-m', 'tests.reject_board_task', String(created.run_id)], {
-    cwd: '../agent-workflow',
-  })
+  execFileSync(
+    '../.venv/bin/python',
+    ['-B', '-m', 'tests.reject_board_task', String(created.run_id), ...args],
+    { cwd: '../agent-workflow' },
+  )
   await page.reload()
   const failed = page.getByRole('region', { name: '失败', exact: true })
   const waiting = page.getByRole('region', { name: '待执行' })
@@ -68,16 +77,16 @@ test('修正配置后从失败详情手动重试，同一任务只重新排队�
   await expect(page.locator('.board > .column')).toHaveCount(5)
   await expect(page.getByRole('region', { name: '待验收' })).toBeVisible()
   await expect(page.getByRole('region', { name: '需要审批' })).toHaveCount(0)
-  await expect(failed).toContainText('HTTP 400')
-  await screenshot(page, 'failed')
+  await expect(failed).toContainText(reason)
+  if (!args.length) await screenshot(page, 'failed')
   await card.click()
   await expect(dialog.locator('.labels')).toContainText('失败')
-  await expect(dialog.locator('.failure-reason')).toContainText('HTTP 400')
+  await expect(dialog.locator('.failure-reason')).toContainText(reason)
   await page.setViewportSize({ width: 390, height: 844 })
   const retry = dialog.getByRole('button', { name: '手动重试' })
   await retry.click()
   await centered(page, dialog)
-  await expect(dialog.getByText(/确认已修正配置/)).toBeVisible()
+  await expect(dialog.getByText(/确认重试失败的步骤/)).toBeVisible()
   const posted = page.waitForResponse((r) => r.url().endsWith(`/api/tasks/${created.run_id}/retry`))
   await dialog.getByRole('button', { name: '确认', exact: true }).click()
   const accepted = await posted
@@ -86,13 +95,13 @@ test('修正配置后从失败详情手动重试，同一任务只重新排队�
   await expect(dialog.getByText(/手动重试已提交/)).toHaveCount(1)
   await expect(dialog.locator('.labels')).toContainText('等待领取')
   await expect(retry).toHaveCount(0)
-  await expect(dialog.locator('.events')).toContainText('HTTP 400')
+  await expect(dialog.locator('.events')).toContainText(reason)
   await expect(dialog.locator('.failure-reason')).toHaveCount(0)
   await dialog.getByText('关闭详情').click()
   await expect(waiting).toContainText(title)
   await expect(failed).not.toContainText(title)
   await expect(card).toHaveCount(1)
-})
+}
 
 test('拖选验收条件时在遮罩上松开鼠标，仍能继续填写', async ({ page }) => {
   const criteria = '复制这一行，再继续填写下一行。'

@@ -388,7 +388,7 @@ function Summary({ task }: { task: TaskDetail }) {
             {step && step.step_id === t.step && ' · ' + stepNames[step.kind]}
           </strong>
           <p>{t.error}</p>
-          {task.allows(Action.Retry) && <p>修正配置后点击「手动重试」，再启动 Worker 领取任务。</p>}
+          {task.allows(Action.Retry) && <p>解决问题后，点击「手动重试」将原步骤重新排队。</p>}
         </div>
       )}
       {t.delivery?.status === DeliveryStatus.Confirmed && t.delivery.pr_number && (
@@ -501,7 +501,7 @@ export function Details({
                 ? command.candidate_sha
                 : 'operation_id' in command
                   ? command.operation_id
-                  : '确认已修正配置？原任务将重新排队，保留本次失败记录。Worker 领取前会再次检查模型。'}
+                  : '确认重试失败的步骤？原任务和失败记录会保留。Worker 领取前会重新检查模型。'}
           </p>
           <footer>
             <button

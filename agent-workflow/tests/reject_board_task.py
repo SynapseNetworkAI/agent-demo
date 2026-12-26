@@ -10,6 +10,8 @@ from uuid import UUID, uuid4
 from agent_workflow.config import get_settings
 from agent_workflow.workflow.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
 from agent_workflow.workflow.sqlite_worker import SQLiteWorkerStore
+from agent_workflow.workflow.state import WorkflowEvent
+from agent_workflow.workflow.store import StepResult
 from agent_workflow.workflow.turn_store import ExecutionJournal
 
 
@@ -27,6 +29,11 @@ if __name__ == "__main__":
     journal = ExecutionJournal(path, profile=profile)
     ticket = worker.claim(run_id, "execute-1", "browser-test", now=now(), ttl=30_000)
     assert ticket is not None
+    if sys.argv[2:] == ["workspace"]:
+        # 与 Worker 准备仓库时的失败路径相同。此时还没有调用 journal.begin。
+        result = StepResult(event=WorkflowEvent.EXECUTION_BLOCKED, error="Git fetch 失败（128）")
+        assert worker.finish(ticket, now=now(), result=result)
+        raise SystemExit(0)
     snapshot = worker.get(run_id)
     invocation = journal.begin(snapshot.run, snapshot.steps[0], str(uuid4()), "测试", now)
     rejection = AttemptFailure(status=AttemptStatus.FAILED, error_code=AttemptErrorCode.SDK_REJECTED,

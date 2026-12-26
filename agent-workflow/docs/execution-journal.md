@@ -14,13 +14,14 @@
 
 <a id="manual-retry"></a>
 
-## 模型配置错误时，什么时候点「手动重试」
+## 仓库准备或模型调用失败时，什么时候点「手动重试」
 
 假设 AG-17 使用 `ds_v1`。先看失败发生在领取之前还是之后。**领取前检查失败，只需修正配置并再次启动 Worker。只有已结束的失败步骤才需要重新排队。**
 
 | 看见的现象 | 数据库里的事实 | 下一步 |
 | --- | --- | --- |
 | `GET /models` 成功，配置的名称没有精确匹配 `data[].id` | 还没取得租约，版本、代次和尝试数都不变 | 在 [application.toml](../config/application.toml) 使用实际模型 ID，例如 `deepseek-flash`。运行 `--check` 后再启动 Worker |
+| 领取后拉取仓库失败，如 `Git fetch` 返回 128 | 工单 `BLOCKED`，执行步骤 `FAILED`，本次领取尚未登记 SDK 调用 | 核对仓库、目标分支和凭据，解决问题后从原任务详情点「手动重试」 |
 | 首次请求被明确拒绝，且能证明没有调用工具 | 工单 `BLOCKED`，步骤 `FAILED`，尝试 `FAILED / SDK_REJECTED`，`retryable=0` | 修正配置，打开原卡片，点「手动重试」并确认 |
 | 发出后超时、断连、已有工具调用或回执不完整 | 尝试 `UNKNOWN`，步骤 `FAILED`，工单仍为 `EXECUTING` | 暂停核查，单凭错误码和剩余次数无法授权重发 |
 | SDK 已经返回成功但没有可验收的 Git 候选 | 尝试 `COMPLETED`，工单 `BLOCKED` | 核查产物和候选读取器。重复发送可能重复修改工作区 |
@@ -35,7 +36,9 @@ flowchart TD
     C -->|修正配置，重启 Worker| A
     B -->|是| D{"claim 在写锁内复查成功？"}
     D -->|否| E["停止，未取得租约"]
-    D -->|是| F["心跳 → 核对历史 → begin → session.run"]
+    D -->|是| W{"启动心跳，核对历史后准备工作区"}
+    W -->|准备失败，持有效租约且尚未登记调用| M
+    W -->|准备成功| F["begin → session.run"]
     F -->|成功| G["complete 后核验候选并 finish"]
     F -->|中断| H{"停止心跳后，最新票据仍有效？"}
     H -->|否| I["失租，禁止覆盖新持有人的结果"]
@@ -47,14 +50,24 @@ flowchart TD
     L -->|旧会话证实首步拒绝| N{"有预算且允许人工重试？"}
     M --> N
     N -->|否| O["保留现场，不重放"]
-    N -->|是| P["修正配置 → 详情 → 手动重试 → 确认"]
+    N -->|是| P["排除故障 → 详情 → 手动重试 → 确认"]
     P --> Q{"同一事务复查身份、版本、尝试和预算"}
     Q -->|冲突| R["409，刷新详情"]
-    Q -->|通过| S["原步骤 PENDING，版本加一，写 MANUAL_RETRY"]
+    Q -->|通过| S["工单 EXECUTING，原步骤 PENDING，版本加一，写 MANUAL_RETRY"]
     S -->|下一次运行，强制重新预检| A
 ```
 
 图中按启用在线检查的 `ds_v1`、首次执行或安全重试绘制。自动检查默认开启，普通步骤可以复用短期缓存。**人工重排的步骤强制刷新检查**，即使关闭普通自动检查也要通过。没有通过时保持排队，修好后直接重新启动 Worker，无需再次点击。
+
+### Git 拉取失败时，为什么只改工单状态不够
+
+以 AG-2 的 `execute-1` 为例。Worker 在 [工作区准备](../src/agent_workflow/workflow/worker.py)阶段失败，此时还没有进入 `ExecutionJournal.begin()`。如果只改工单状态，`next_step()` 仍会跳过标为 `FAILED` 的步骤。
+
+1. **确认能重做**。详情查询和重试事务都使用 [manual_retry_allowed](../src/agent_workflow/workflow/recovery.py)。检查末步确实受阻、租约已释放、没有其他活动步骤或本步产物。当前代没有登记调用时，用 `RecoveryManager.decide()` 核对这一步的历史，只接受首次执行或已获准的重试。判断依据是执行记录，错误文案只供排查。
+2. **原步骤重新排队**。`POST /api/tasks/2/retry` 带上 `request_id` 和页面看到的 `expected_version`。同一事务把工单从 `BLOCKED` 改为 `EXECUTING`，原步骤从 `FAILED` 改为 `PENDING`，清除当前错误与退避时间，保留时间线中的原错误。相同请求重发复用回执，另一请求使用旧版本会得到 409。
+3. **复用 Worker**。页面显示「待执行」。下一次 `claim()` 把 `epoch` 从 1 增至 2。工作区准备成功后，`begin()` 才登记 `attempt_no=1`。若此前已有获准重试的调用，沿用它的记录和剩余预算。人工重排不增加验收修复次数，也不会制造一条 SDK 失败记录。
+
+对应测试覆盖[本地 Git 拉取失败后重新开发](../tests/workflow/test_automated_delivery.py)和[两个请求并发重试](../tests/api/test_manual_retry.py)。
 
 ### 为什么同一个 HTTP 400 可能有两种结果
 
@@ -76,7 +89,7 @@ flowchart TD
 | B 重新领取 | 5 | EXECUTING / RUNNING | 2 | 仍是 1 |
 | B 登记后准备发送 | 5 | EXECUTING / RUNNING | 2 | 2 |
 
-[重试事务](../src/agent_workflow/workflow/sqlite_tasks.py) 在 `BEGIN IMMEDIATE` 内检查原提交人、请求编号、版本和[统一重试规则](../src/agent_workflow/workflow/recovery.py)。确认后把已核实的失败标为可重做，解除该步骤未决记录的唯一约束，清空步骤当前错误和退避时间，写入事件。任一写入失败整批回滚。原任务、配置名、会话、步骤、失败原因、验收修复预算均保留。后续由 `RecoveryManager.decide` 和 `begin` 重新检查，只有 `begin` 才创建新尝试。
+[重试事务](../src/agent_workflow/workflow/sqlite_tasks.py) 在 `BEGIN IMMEDIATE` 内检查原提交人、请求编号、版本和[统一重试规则](../src/agent_workflow/workflow/recovery.py)。仅当本次领取登记了调用，才把已核实的失败标为可重做，解除该步骤未决记录的唯一约束。两种路径都会清空步骤当前错误和退避时间，写入事件。任一写入失败整批回滚。原任务、配置名、会话、步骤、失败原因、验收修复预算均保留。后续由 `RecoveryManager.decide` 和 `begin` 重新检查，只有 `begin` 才创建新尝试。
 
 在 `agent-workflow/` 运行以下命令。第一条只查模型列表。第二条使用临时库测试并发和回滚。第三条会按正常队列领取一步，可能调用付费模型。
 

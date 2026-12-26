@@ -261,31 +261,38 @@ class SQLiteTaskStore:
             run, last = snapshot.run, snapshot.failed_attempt
             if run.version != expected_version:
                 raise RetryConflict("任务已更新，请重新核对失败记录")
-            if last is None or not manual_retry_allowed(snapshot, evidence):
+            if not manual_retry_allowed(snapshot, evidence):
                 raise RetryConflict("当前步骤不能安全重试或已达到尝试上限")
+            # 重排目标是原步骤。Git 准备失败时，这一代还没有任何模型调用记录。
+            current = snapshot.steps[-1]
             state = transition(run.status, event, retries_left=run.retries_left)
             timestamp = db_time(now)
-            # retryable=1 释放每步唯一的未决记录槽位，使 RecoveryManager 和 begin
-            # 仍能按原协议复核。保留原 invocation、epoch、attempt_no 和失败完成时间。
-            failure = evidence.failure if last.status is AttemptStatus.UNKNOWN and evidence else None
-            if failure:
-                failure.validate()
-            granted = db.execute("""
-                UPDATE workflow_agent_turns SET status='FAILED', retryable=1, error_code=?, error_message=?
-                WHERE invocation_id=? AND status=? AND retryable=0
-            """, (failure.error_code if failure else last.error_code,
-                  failure.error_message if failure else last.error_message, last.invocation_id, last.status))
+            failure = None
+            if last is not None and last.epoch == current.epoch:
+                # 只有本代确实登记过 SDK 调用才需要修改 retryable。上一代已放行的记录保持原样。
+                if last.status is AttemptStatus.UNKNOWN and evidence:
+                    failure = evidence.failure
+                    failure.validate()
+                granted = db.execute("""
+                    UPDATE workflow_agent_turns SET status='FAILED', retryable=1, error_code=?, error_message=?
+                    WHERE invocation_id=? AND status=? AND retryable=0
+                """, (failure.error_code if failure else last.error_code,
+                      failure.error_message if failure else last.error_message, last.invocation_id, last.status))
+                if granted.rowcount != 1:
+                    raise RetryConflict("执行凭据已变化，请刷新任务")
+
+            # 两种失败共用同一个入队事务。这里不领取、不调用模型，下一次 claim 才递增 epoch。
             step = db.execute("""
                 UPDATE workflow_steps SET status='PENDING', error=NULL, next_retry_at=NULL, updated_at=?
                 WHERE run_id=? AND step_id=? AND epoch=? AND status='FAILED'
-            """, (timestamp, run_id, last.step_id, last.epoch))
+            """, (timestamp, run_id, current.step_id, current.epoch))
             updated = db.execute("""
                 UPDATE workflow_runs SET status=?, version=version+1, updated_at=?
                 WHERE run_id=? AND submitted_by=? AND version=?
             """, (state, timestamp, run_id, actor, expected_version))
-            if granted.rowcount != 1 or step.rowcount != 1 or updated.rowcount != 1:
+            if step.rowcount != 1 or updated.rowcount != 1:
                 raise RetryConflict("重试条件已变化，请刷新任务")
-            detail = f"手动重试已提交，步骤 {last.step_id} 等待领取"
+            detail = f"手动重试已提交，步骤 {current.step_id} 等待领取"
             if failure:
                 detail = f"已核实首次请求被拒绝。{failure.error_message}。{detail}"
             recorded = db.execute("""
