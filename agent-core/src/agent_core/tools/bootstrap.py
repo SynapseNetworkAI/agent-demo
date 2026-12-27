@@ -1,3 +1,4 @@
+from agent_core.tools.calculator import calculator
 from agent_core.tools.registry import ToolRegistry
 from agent_core.tools.system import system_info
 
@@ -6,7 +7,6 @@ def create_default_registry() -> ToolRegistry:
     # 创建注册中心
     registry = ToolRegistry()
 
-    # 注册磁盘查询工具
     # 注册磁盘查询工具
     registry.register(
 
@@ -30,6 +30,28 @@ def create_default_registry() -> ToolRegistry:
             "required": [],
 
             # 禁止传入额外参数
+            "additionalProperties": False
+        }
+    )
+
+    # 注册加法工具
+    registry.register(
+        name="add",
+        tool=calculator,
+        description="计算两个整数之和。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "a": {
+                    "type": "integer",
+                    "description": "第一个整数"
+                },
+                "b": {
+                    "type": "integer",
+                    "description": "第二个整数"
+                }
+            },
+            "required": ["a", "b"],
             "additionalProperties": False
         }
     )
