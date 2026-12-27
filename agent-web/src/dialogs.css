@@ -193,6 +193,94 @@ footer {
   margin-bottom: 0;
   border-bottom: none;
 }
+/* 费用按币种逐行对齐，明细折叠后为时间线留出空间。 */
+.task-cost {
+  font-variant-numeric: tabular-nums;
+}
+.cost-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.cost-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.cost-status[data-coverage='COMPLETE'] { color: var(--success); }
+.cost-status[data-coverage='PARTIAL'] { color: #f3c182; }
+.cost-totals {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr 1.15fr;
+  gap: 14px;
+  margin: 0;
+  padding: 14px 16px;
+  background: #16171e;
+  border-radius: 9px;
+}
+.cost-totals dt,
+.task-cost .cost-note,
+.cost-steps small {
+  font-size: 12px;
+  color: #afb1c2;
+}
+.cost-totals dd {
+  margin: 4px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.cost-money {
+  display: block;
+  color: #c4b6ff;
+}
+.task-cost .cost-note { margin-top: 8px; }
+.cost-steps {
+  margin: 0;
+  border: 0;
+}
+.cost-steps summary {
+  padding: 10px 0 0;
+  font-size: 13px;
+  color: var(--accent);
+}
+.cost-steps summary:hover { color: var(--text); }
+.cost-steps ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.cost-steps li {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  font-size: 13px;
+  border-bottom: 1px solid #30313a;
+}
+.cost-steps code { margin-left: 4px; }
+.cost-steps li > div:last-child { text-align: right; }
+.cost-steps small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 3px;
+}
+@media (max-width: 600px) {
+  .cost-totals {
+    grid-template-columns: 1.2fr 1fr;
+    gap: 12px;
+    padding: 12px;
+  }
+  .cost-totals dd { font-size: 14px; }
+  .cost-steps small { display: grid; }
+  .cost-steps li { align-items: start; }
+}
 .execution summary {
   font-size: 13px;
   color: #bfbed0;

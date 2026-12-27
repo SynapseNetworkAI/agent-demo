@@ -37,6 +37,8 @@ class SQLiteUsageStore:
     """只打开已有数据库。每次单独建立连接，多个 Worker 可安全并发重放。"""
 
     path: Path
+    # 看板传入服务端身份，命令行和 Worker 保持本机全库读取。仅用于报告查询。
+    read_as: str | None = None
 
     def save(self, batch: UsageBatch) -> int:
         """合并粒度、应有条数和明细。仅允许未知变已知，冲突时整个事务回滚。"""
@@ -103,7 +105,9 @@ class SQLiteUsageStore:
         with closing(open_database(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            if db.execute("SELECT 1 FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone() is None:
+            # 在同一读事务中确认归属再读用量。无权查看与任务不存在返回相同结果。
+            owner = db.execute("SELECT submitted_by FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
+            if owner is None or (self.read_as is not None and owner["submitted_by"] != self.read_as):
                 raise KeyError(run_id)
             rows = db.execute("""
                 SELECT t.invocation_id AS attempt_id, t.step_id, s.purpose, t.attempt_no,

@@ -2,7 +2,7 @@
 
 [运行说明](../README.md) · [完整进度](python-agent-plan.md) · [成本架构与流程图](metering.md) · [DeepSeek 回执](deepseek-usage.md)
 
-## 已完成 13.1～13.4
+## 已完成 13.1～13.5
 
 Worker 已对接两种 SDK。一次调用的计量范围保存在 `workflow_agent_turns`，明细保存在 `workflow_model_calls`。`UsageBatch` 是写入方法的参数，报告也可从查询结果还原该对象。
 
@@ -14,9 +14,11 @@ cd agent-workflow
 
 查询时将 2 换成目标任务号。先看 coverage 和 complete_attempts，再看按币种统计的金额。旧任务没有用量会显示 UNKNOWN。演示单价只存在于测试和注释示例中。
 
-## 下一步 13.5
+打开[任务详情](../../agent-web/docs/ui-design.md)展开「费用明细」，用相同任务号对照命令行。两者复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。[只读接口测试](../tests/api/test_task_cost.py)覆盖归属校验、重复上报、失败后重试和分币种金额。
 
-在任务详情展示同一份报告。服务端复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py) 并校验任务归属。界面需要区分“暂无计量”“已知小计”和“完整估算”。一次尝试重放不能增加金额，真实重试的两次费用都要保留。后续学习安排见[版本与回归计划](python-agent/04-evaluation.md)。
+## 下一步 13.6
+
+从开发、写测试和修复的提示词开始，记录每次执行实际采用的模板版本和内容摘要。再把模型、SDK、技能、验收器和执行策略纳入[版本快照](python-agent/04-evaluation.md)，让后续同题回归能够解释费用或通过率变化的原因。
 
 ## 已接通的 Workflow 复习入口
 

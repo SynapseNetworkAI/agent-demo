@@ -176,7 +176,7 @@ flowchart TD
 
 ## 查询任务模型用量
 
-在本目录运行 `../.venv/bin/python -B -m agent_workflow.metering 2` 读取指定任务的总览和步骤小计。先看 coverage，再看已知 Token 与按币种统计的费用。价格和时间口径见[计量文档](docs/metering.md)。
+打开任务详情的「模型用量与费用」，展开「费用明细」。`GET /api/tasks/{run_id}/cost` 与本目录的 `../.venv/bin/python -B -m agent_workflow.metering 2` 共用同一个报告器。先看 coverage，再看已知 Token 与按币种统计的费用。价格和时间口径见[计量文档](docs/metering.md)。
 
 ## 数据库时间格式
 

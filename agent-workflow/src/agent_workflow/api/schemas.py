@@ -6,8 +6,9 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
+from ..metering import Coverage
 from ..workflow.domain.repository import Repository, branch
 
 from ..workflow.domain.entities import (
@@ -122,6 +123,45 @@ class StepView(BaseModel):
     status: StepStatus
     turn_id: str | None
     error: str | None
+
+
+class MoneyView(BaseModel):
+    """费用来自写入时的价目快照。只返回币种和纳单位的精确值。"""
+
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    cost_amount: int = Field(ge=0, description="十亿分之一主币，JSON 使用十进制整数字符串")
+
+    @field_serializer("cost_amount", when_used="json")
+    def serialize_amount(self, amount: int) -> str:
+        # 避免 JSON.parse 将大于 2**53 - 1 的整数舍入，聚合和计价仍由 Python 完成。
+        return str(amount)
+
+
+class CostSummaryView(BaseModel):
+    """任务合计与每个步骤小计共用同一组字段。完整度只描述已经登记的尝试。"""
+
+    coverage: Coverage
+    attempt_count: int = Field(ge=0)
+    complete_attempts: int = Field(ge=0)
+    record_count: int = Field(ge=0, description="逐次调用明细和整轮汇总的合计行数")
+    call_records: int = Field(ge=0, description="有逐次明细的模型调用次数")
+    unpriced_records: int = Field(ge=0, description="已知用量中未计价的行数")
+    known_tokens: int = Field(ge=0)
+    known_costs: list[MoneyView]
+
+
+class StepCostView(BaseModel):
+    step_id: str
+    purpose: StepPurpose | None
+    summary: CostSummaryView
+
+
+class TaskCostView(BaseModel):
+    """只公开汇总值和步骤标识，不返回 SDK 消息或调用凭据。"""
+
+    run_id: RunId
+    summary: CostSummaryView
+    steps: list[StepCostView]
 
 
 class CheckView(BaseModel):

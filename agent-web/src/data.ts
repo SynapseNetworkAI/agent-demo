@@ -7,8 +7,10 @@ import {
   messages,
   page,
   receipt,
+  taskCost,
   taskInput,
   type CreateTask,
+  type TaskCost,
   type TaskEvent,
   type TaskReceipt,
   type TurnMessage,
@@ -27,6 +29,7 @@ export interface TaskApi {
   repositories(signal: AbortSignal): Promise<string[]>
   list(signal: AbortSignal): Promise<Task[]>
   get(id: number, signal: AbortSignal): Promise<TaskDetail>
+  cost(id: number, signal: AbortSignal): Promise<TaskCost>
   submit(input: CreateTask): Promise<TaskReceipt>
   send(id: number, command: Command): Promise<TaskReceipt>
   timeline(id: number, signal: AbortSignal): Promise<TaskEvent[]>
@@ -109,6 +112,12 @@ export class PythonTaskApi implements TaskApi {
     const task = await this.request('/' + id, detail, signal)
     if (task.run_id !== id) throw new ApiError(0, '返回的任务编号与请求不一致')
     return new TaskDetail(task)
+  }
+
+  async cost(id: number, signal: AbortSignal) {
+    const report = await this.request(`/${id}/cost`, taskCost, signal)
+    if (report.run_id !== id) throw new ApiError(0, '费用报告与当前任务不匹配')
+    return report
   }
 
   submit(input: CreateTask) {

@@ -7,6 +7,7 @@ from time import time_ns
 from fastapi import HTTPException
 
 from ..adapters.messages import TranscriptUnavailable, VisibleMessage
+from ..metering import SQLiteUsageStore, TaskCostReporter
 from ..workflow.diagnostics import exception_trace
 from ..workflow.domain.entities import TaskSpec, TurnReference, WorkflowRun, WorkflowStep
 from ..workflow.domain.repository import Repository
@@ -16,7 +17,7 @@ from ..workflow.domain.state import WorkflowState
 from ..workflow.domain.store import RunSnapshot
 from .schemas import (
     CreateTask, DeliveryView, EventView, MessageView, ReportView, RetryTask, StepView, TaskCard,
-    TaskDetail, TaskPage, TaskReceipt,
+    TaskCostView, TaskDetail, TaskPage, TaskReceipt,
 )
 
 
@@ -91,6 +92,15 @@ class LocalTaskBoard:
             diff=None, allowed_actions=["RETRY"] if manual_retry_allowed(snapshot, evidence) else [],
             last_seq=snapshot.last_seq,
         )
+
+    def cost(self, run_id: int, *, actor: str) -> TaskCostView:
+        # 与看板使用同一个数据库。仓储在读取明细前校验归属，计量规则与命令行共用。
+        reporter = TaskCostReporter(store=SQLiteUsageStore(path=self.store.path, read_as=actor))
+        try:
+            report = reporter.for_task(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, "没有找到该任务") from exc
+        return TaskCostView.model_validate(report, from_attributes=True)
 
     def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:
         snapshot = self._snapshot(run_id, actor)

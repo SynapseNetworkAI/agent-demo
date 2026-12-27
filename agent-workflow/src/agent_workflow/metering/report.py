@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from ..workflow.domain.entities import StepPurpose
-from .models import AttemptUsage, Coverage, Money, UsageConflict
+from .models import AttemptUsage, Coverage, Granularity, Money, UsageConflict
 from .recorder import UsageStore
 
 
@@ -16,6 +16,8 @@ class CostSummary:
     attempt_count: int             # 日志中的实际尝试次数，包含没有用量和执行失败的尝试。
     complete_attempts: int         # 已核实全部用量且已计价的尝试数，含有证据的零消耗。
     record_count: int              # 有效计量行数。TURN 一行可能涵盖多次模型调用。
+    call_records: int              # 只有 CALL 行能够逐次核实调用，剩余行是整轮汇总。
+    unpriced_records: int          # 有用量却没有价格的行数，与尚未收到的记录分开看。
     known_tokens: int              # 已知用量合计。缺少价格的记录也要统计。
     known_costs: tuple[Money, ...]  # 按币种升序排列的已定价小计，不自行换汇或补零。
 
@@ -54,7 +56,7 @@ class TaskCostReporter:
         """
         seen = set()
         costs: Counter[str] = Counter()
-        complete = records = tokens = 0
+        complete = records = calls = unpriced = tokens = 0
         for attempt in attempts:
             if attempt.invocation_id in seen:
                 raise UsageConflict("报告中重复出现同一次执行尝试")
@@ -66,6 +68,8 @@ class TaskCostReporter:
                 raise UsageConflict("用量与执行尝试不匹配")
             batch.validate()
             records += len(batch.records)
+            if batch.granularity is Granularity.CALL:
+                calls += len(batch.records)
             priced = 0
             for item in batch.records:
                 tokens += item.total_tokens
@@ -73,6 +77,7 @@ class TaskCostReporter:
                     money = item.charge.money
                     costs[money.currency] += money.cost_amount
                     priced += 1
+            unpriced += len(batch.records) - priced
             # 期望为 0 且记录为空时也完整。期望未知时即使已收到多行也不能宣称完整。
             if batch.expected_count == len(batch.records) == priced:
                 complete += 1
@@ -83,7 +88,7 @@ class TaskCostReporter:
             coverage = Coverage.PARTIAL
         return CostSummary(
             coverage=coverage, attempt_count=len(attempts), complete_attempts=complete,
-            record_count=records, known_tokens=tokens,
+            record_count=records, call_records=calls, unpriced_records=unpriced, known_tokens=tokens,
             known_costs=tuple(Money(currency=k, cost_amount=v) for k, v in sorted(costs.items())),
         )
 

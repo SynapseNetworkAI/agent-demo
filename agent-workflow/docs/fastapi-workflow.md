@@ -151,6 +151,7 @@ sequenceDiagram
 | `GET /api/tasks/repositories` | 无 | `200`，已登记的完整 Git 地址列表 |
 | `GET /api/tasks` | `status`、`q`、`offset=0`、`limit=20` | `200 TaskPage`，含 items 和 next_offset |
 | `GET /api/tasks/{run_id}` | 任务编号 | `200 TaskDetail`，步骤、差异、报告、交付、可执行动作 |
+| `GET /api/tasks/{run_id}/cost` | 任务编号 | `200 TaskCostView`，任务汇总及分步骤的[模型用量、计量缺口与分币种金额](metering.md)。无权读取和任务不存在均返回 404 |
 | `POST /api/tasks/{run_id}/retry` | `RetryTask`，仅含 request_id 和 expected_version | `202 TaskReceipt`，复用原任务、会话和执行步骤 |
 | `POST /api/tasks/{run_id}/decisions` | `DecideTask` | `200 TaskReceipt`，审批已持久化，拒绝为 CANCELLED |
 | `POST /api/tasks/{run_id}/reconcile` | `ReconcileTask` | `202 TaskReceipt`，受理对原操作的核对 |
@@ -268,7 +269,7 @@ flowchart TD
 
 ## 5. SQLite 数据模型
 
-[工作流 SQL](../sql/schema.sql) 管理 9 张业务表。模型用量通过 `invocation_id` 直接关联执行日志。已接入 Worker 采集和[命令行费用报告](metering.md)，当前任务 HTTP 接口保持原样。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
+[工作流 SQL](../sql/schema.sql) 管理 9 张业务表。模型用量通过 `invocation_id` 直接关联执行日志。Worker 采集后，命令行和任务详情读取[同一份费用报告](metering.md)。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
 
 ```mermaid
 erDiagram

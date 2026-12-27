@@ -46,6 +46,12 @@ npm run dev
 4. 在「失败」列打开原任务查看步骤和原因。只有后端确认执行步骤可安全重做且有剩余次数时，才显示「手动重试」。Git 拉取在模型调用前失败时也可重试。解决问题并确认后，原步骤重新排队，保留卡片、会话和历史事件。见[重试与预检流程](../agent-workflow/docs/execution-journal.md#manual-retry)。
 5. 在「待验收」列查看验收和 PR 核对进度。验收通过后由 Worker 自动创建草稿 PR，完成卡片可查看链接。详见[自动验收流程](docs/features.md)。
 
+### 查看模型用量与费用
+
+打开卡片，展开「模型用量与费用」下的「费用明细」。总览按币种展示估算费用，列出已知 Token、可逐次核实的模型调用和计量完整的尝试数。下方按步骤列出开发、写测试、修复及其重试的合计。
+
+旧任务没有用量时显示「暂无计量」。只有部分数据时显示「已知小计」，未配置匹配价目时保留 Token 并标明「未计价」。所有已登记尝试均可核实时显示「完整估算」。[查看界面截图](docs/ui-design.md)和[计费口径](../agent-workflow/docs/metering.md)。
+
 ### 查看本轮消息
 
 在「执行记录」中展开带轮次号的步骤，点击「查看本轮消息」。[TaskApi.turn](src/data.ts) 调用 `GET /api/tasks/{run_id}/turns/{turn_id}/messages`，按顺序展示脱敏的输入、回复与工具调用。每组工具调用按 `call_id` 关联，直接展示参数与文本结果。长输出可以在代码框内滚动查看。服务端遮盖常见凭据，将用户主目录缩写为 `~`。
@@ -73,4 +79,4 @@ npm run test:e2e
 
 Start the [Workflow API](../agent-workflow/README.md) on port 8000. Run `npm ci` and `npm run dev` from `agent-web/`, then open the [board](http://127.0.0.1:5173/). Vite forwards `/api/tasks` to the Python API. Use `AGENT_API_ORIGIN` to change the upstream. Keep this single-user instance on loopback.
 
-A separate Worker processes the queue. Open a card to review the timeline, sanitized turn messages and verification results. Retrying a message read only fetches history. A confirmed task retry requeues an eligible step. After verification, the Worker publishes the candidate and confirms a GitHub draft PR.
+A separate Worker processes the queue. Open a card to review the timeline, sanitized turn messages and verification results. Expand the cost breakdown to check recorded tokens, model calls, missing prices and per-step estimates by currency. Retrying a cost or message read only refreshes that section. A confirmed task retry requeues an eligible step. After verification, the Worker publishes the candidate and confirms a GitHub draft PR.

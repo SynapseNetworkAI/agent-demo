@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react'
 import { Agent, KindTag } from './Board'
+import { CostBreakdown, CostStatus } from './CostBreakdown'
 import {
   Action,
   DeliveryStatus,
@@ -306,6 +307,25 @@ const actions: Record<Action, string> = {
   [Action.Reconcile]: '核对原草稿',
 }
 
+const detailInterval = 8000
+
+function TaskCosts({ id }: { id: number }) {
+  // 计量可以在任务版本不变时补齐。只在打开详情时轮询，费用接口失败也能继续看任务动态。
+  const load = useCallback((signal: AbortSignal) => taskApi.cost(id, signal), [id])
+  const { data, error, refresh } = useResource(load, detailInterval)
+  return (
+    <section className="task-cost" aria-label="模型用量与费用">
+      <h3>
+        模型用量与费用
+        {data && !error && <CostStatus coverage={data.summary.coverage} />}
+      </h3>
+      {data && !error
+        ? <CostBreakdown report={data} />
+        : <LoadState error={error} refresh={refresh} />}
+    </section>
+  )
+}
+
 function Timeline({ id }: { id: number }) {
   const load = useCallback((signal: AbortSignal) => taskApi.timeline(id, signal), [id])
   const { data, error, refresh } = useResource(load)
@@ -428,6 +448,7 @@ function Summary({ task }: { task: TaskDetail }) {
           ))}
         </>
       )}
+      <TaskCosts id={task.id} />
       {t.last_seq > 0 && (
         <>
           <h3>任务动态</h3>
@@ -465,7 +486,7 @@ export function Details({
   const [accepted, setAccepted] = useState<TaskReceipt>()
   const [sending, setSending] = useState(false)
   const [failure, setFailure] = useState('')
-  const { data: task, error, refresh } = useDetail(id, command ? 0 : 8000)
+  const { data: task, error, refresh } = useDetail(id, command ? 0 : detailInterval)
   const stale = command && task && task.data.version !== command.expected_version
   async function confirm() {
     if (!command || sending || stale || error) return
@@ -568,7 +589,7 @@ export function Help({ close }: { close: () => void }) {
           <Terminal size={17} />
           agent-demo / agent-workflow
         </h3>
-        <p>提交后，任务保存在本机 SQLite。打开卡片可以查看验收条件、任务动态和执行记录。</p>
+        <p>提交后，任务保存在本机 SQLite。打开卡片可以查看验收条件、模型用量与费用、任务动态和执行记录。</p>
         <p>提交或手动重试后，任务等待 Worker 领取。重试会保留原任务和失败记录。</p>
         <p>
           <kbd>N</kbd> 新建任务　 <kbd>/</kbd> 搜索　 <kbd>Esc</kbd> 关闭

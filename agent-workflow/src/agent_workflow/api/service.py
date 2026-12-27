@@ -8,7 +8,8 @@ from typing import Protocol
 
 from ..workflow.domain.state import WorkflowState
 from .schemas import (
-    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, TaskDetail, TaskPage, TaskReceipt,
+    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, TaskCostView,
+    TaskDetail, TaskPage, TaskReceipt,
 )
 
 
@@ -26,6 +27,10 @@ class TaskBoard(Protocol):
 
     def detail(self, run_id: int, *, actor: str) -> TaskDetail:
         """读取 RunSnapshot，核对证据并计算当前身份在此版本可以执行的动作。"""
+        ...
+
+    def cost(self, run_id: int, *, actor: str) -> TaskCostView:
+        """只读取本人任务的模型用量和估算金额，保留未计价及失败尝试。"""
         ...
 
     def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:

@@ -2,7 +2,7 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**13.1～13.4 已完成。** [单任务成本报告](metering.md)已串起 SDK 回执、计价、SQLite 保存和查询。下一步是 13.5，在任务详情展示完整度和费用。
+**13.1～13.5 已完成。** [单任务成本报告](metering.md)已串起 SDK 回执、计价、SQLite 保存和看板展示。下一步是 13.6，记录每次执行使用的版本。
 
 ## 14 道题进度
 
@@ -29,21 +29,21 @@
 
 - [ ] 09:00–09:30 复习第 08、09 题。手算旧请求应被拒绝的条件和每次收取事件后的游标。
 - [ ] 09:30–10:30 复盘第 12 题。对照报告、候选和远端提交，找出不能交付的具体证据。
-- [ ] 10:30–12:30 跟踪一次 SDK 回执，核对任务报告、失败尝试和缺失价目。梳理 13.5 展示字段。
+- [ ] 10:30–12:30 跟踪一次 SDK 回执，在任务详情与命令行核对失败尝试、完整度和缺失价目。
 - [ ] 14:00–15:00 画第 14 题的两个循环，讲清开发与测试为什么要分会话。
 - [ ] 15:00–16:00 注入旧 Worker 接管与草稿响应丢失，核实外部写入次数。
 - [ ] 16:00–17:00 按[模拟面试](python-agent/04-evaluation.md)录一次完整讲解，记下三个薄弱点。
 
 ## 第 13 题分步计划
 
-13.1～13.4 已有实现和自动化回归。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
+13.1～13.5 已有实现和自动化回归。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
 
 - [x] 建立 [metering 包](../src/agent_workflow/metering/)、[适配器入口](../src/agent_workflow/adapters/usage/)、[离线表结构](../sql/schema.sql#L177)和[分步测试](../tests/metering/)。
 - [x] **13.1** [ModelUsage.validate](../src/agent_workflow/metering/models.py) 已校验四类互斥 Token、总数、缺失字段、计价结果和东八区日期文本。
 - [x] **13.2** [DeepSeek 最终响应与中断采集](deepseek-usage.md)和自研 SDK 整轮用量适配。
 - [x] **13.3** 按供应商、模型和事件时间选择价目版本。查不到价格保留已知用量。
 - [x] **13.4** 执行日志与模型明细直接关联。已验证并发重放、冲突回滚、补价、失败隔离和任务汇总。
-- [ ] **13.5** 给任务详情增加只读费用报告，分别展示币种、已知金额、完整尝试数和缺口。
+- [x] **13.5** [任务详情](../../agent-web/docs/ui-design.md)已展示按币种汇总的金额、已知 Token、模型调用次数、完整尝试数和各步骤的计量缺口。
 - [ ] **13.6** 固化开发、写测试和修复的 Prompt、模型、SDK、技能、验收器和执行策略版本。
 - [ ] **13.7** 从真实仓库任务建立带固定基线提交、可重复运行环境和风险边界的评估集。
 - [ ] **13.8** 用独立保留用例复核候选提交，阻止零测试、旧报告和擅自修改验收条件的候选通过。
@@ -231,4 +231,4 @@ uv sync --locked --all-packages --all-extras
 PYTHONPATH=src ../.venv/bin/python -B -m unittest discover -s tests -q
 ```
 
-**下一步**　先[查询一张任务卡的计量报告](next-steps.md)，再准备 13.5 看板展示。
+**下一步**　[13.6 记录提示词与执行配置版本](next-steps.md)。

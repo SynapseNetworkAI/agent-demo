@@ -71,6 +71,12 @@ export enum MessageRole {
   Assistant = 'assistant',
   Tool = 'tool',
 }
+// 这是已登记尝试的计量完整度，与 WorkflowState 以及任务是否成功无关。
+export enum Coverage {
+  Complete = 'COMPLETE',
+  Partial = 'PARTIAL',
+  Unknown = 'UNKNOWN',
+}
 
 // 与 FastAPI 的 schemas.py 一一对应。先校验服务端的字段，再把有类型的对象交给领域层。
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
@@ -169,6 +175,37 @@ export const detail = card.extend({
   last_seq: z.int().nonnegative(),
 })
 export type DetailData = z.infer<typeof detail>
+
+const count = z.int().nonnegative()
+export const costSummary = z.object({
+  coverage: z.enum(Coverage),
+  attempt_count: count,
+  complete_attempts: count,
+  record_count: count,
+  call_records: count,
+  unpriced_records: count,
+  known_tokens: count,
+  known_costs: z.array(z.object({
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    // 服务端已按币种求和。保留纳单位字符串，不能先转成浮点数。
+    cost_amount: z.string().regex(/^(0|[1-9]\d*)$/),
+  })),
+}).refine((s) => s.complete_attempts <= s.attempt_count &&
+  s.call_records <= s.record_count && s.unpriced_records <= s.record_count &&
+  s.known_costs.length <= s.record_count - s.unpriced_records)
+export type CostSummary = z.infer<typeof costSummary>
+
+export const taskCost = z.object({
+  run_id: positiveInt,
+  summary: costSummary,
+  steps: z.array(z.object({
+    step_id: z.string().min(1),
+    purpose: z.enum(StepPurpose).nullable(),
+    summary: costSummary,
+  })),
+})
+export type TaskCost = z.infer<typeof taskCost>
+
 export const events = z.array(
   z.object({
     event_id: z.string(),

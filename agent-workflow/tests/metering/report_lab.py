@@ -27,7 +27,8 @@ class ReportTests(unittest.TestCase):
         empty = replace(BATCH, expected_count=0, records=())
         summary = self.reporter.summarize((replace(FIRST, batch=empty),))
         self.assertEqual(summary, CostSummary(coverage=Coverage.COMPLETE, attempt_count=1,
-                                             complete_attempts=1, record_count=0, known_tokens=0,
+                                             complete_attempts=1, record_count=0, call_records=0,
+                                             unpriced_records=0, known_tokens=0,
                                              known_costs=()))
 
     def test_unpriced_or_incomplete_keeps_known_usage(self):
@@ -51,6 +52,7 @@ class ReportTests(unittest.TestCase):
                          ("execute-1", StepPurpose.DEVELOP, report.summary))
         self.assertEqual(report.summary, CostSummary(coverage=Coverage.COMPLETE, attempt_count=2,
                                                     complete_attempts=2, record_count=2,
+                                                    call_records=2, unpriced_records=0,
                                                     known_tokens=30, known_costs=(PRICE.money, usd)))
 
     def test_three_steps_only_repair_has_usage(self):
@@ -71,7 +73,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([s.step_id for s in report.steps], ["execute-1", "execute-2", "execute-3"])
         self.assertEqual(report.summary, CostSummary(
             coverage=Coverage.PARTIAL, attempt_count=3, complete_attempts=1, record_count=17,
-            known_tokens=467_479, known_costs=(Money(currency="CNY", cost_amount=71_257_000),)))
+            call_records=17, unpriced_records=0, known_tokens=467_479,
+            known_costs=(Money(currency="CNY", cost_amount=71_257_000),)))
 
     def test_duplicate_or_mismatched_attempt_is_rejected(self):
         for attempts in ((FIRST, FIRST), (replace(FIRST, invocation_id="i2"),)):

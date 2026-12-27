@@ -10,6 +10,7 @@ sequenceDiagram
     participant C as PythonTaskApi
     participant A as FastAPI 与 LocalTaskBoard
     participant D as SQLiteTaskStore
+    participant R as TaskCostReporter
     U->>C: CreateTask 对象，同一命令复用 request_id
     C->>A: POST /api/tasks
     A->>D: create，校验提交人和请求编号
@@ -22,6 +23,12 @@ sequenceDiagram
     A->>D: 查询已提交记录
     A-->>C: TaskPage 与 TaskDetail
     C-->>U: 校验后构造 Task 和 TaskDetail
+    U->>C: 打开详情时单独查询模型费用
+    C->>A: GET /api/tasks/{run_id}/cost
+    A->>R: 按服务端身份校验归属并汇总用量
+    R-->>A: 任务合计和各个执行步骤小计
+    A-->>C: 200 TaskCostView
+    C-->>U: 校验任务号和金额格式，按币种展示
     U->>C: 读取任务时间线
     C->>A: GET /api/tasks/{run_id}/events
     A-->>C: 按序号排列的事件
@@ -87,6 +94,7 @@ classDiagram
 | `POST /api/tasks` | 创建成功返回 202，重发相同命令复用原记录，同 ID 不同内容返回 409 |
 | `GET /api/tasks` | 查询卡片，支持 status、q、offset 和 limit。前端按 next_offset 读取全部页 |
 | `GET /api/tasks/{run_id}` | 返回会话、步骤、验收条件、当前证据和允许的操作 |
+| `GET /api/tasks/{run_id}/cost` | [任务与步骤费用](../../agent-workflow/docs/metering.md)。字段由 [Zod 契约](../src/contracts.ts) 校验，`cost_amount` 为纳单位整数字符串 |
 | `GET /api/tasks/{run_id}/events` | 按 after_seq 升序查询，limit 每页最多 100 |
 | `POST /api/tasks/{run_id}/retry` | 已接通。原命令重发复用请求编号，后端核实后仅重新排队 |
 | `POST /api/tasks/{run_id}/decisions` | 待手写，目前返回 501 |
@@ -94,6 +102,8 @@ classDiagram
 | `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 按步骤的轮次号查询脱敏消息。无可展示原文时显示空状态，读取失败时可重新查询 |
 
 状态名只在 [contracts.ts](../src/contracts.ts) 声明，卡片与详情复用 [domain.ts](../src/domain.ts) 中一份映射。列表每 15 秒重读，详情每 8 秒重读，事件序号变化后重新读取时间线。弹窗关闭时取消未完成的读取。表单失败后原样保留，修改输入后才换请求编号。
+
+费用可能在任务版本不变时补齐。[TaskCosts](../src/Dialogs.tsx) 在详情内每 8 秒独立查询一次，失败时单独提供重试。[CostBreakdown](../src/CostBreakdown.tsx) 复用任务和步骤的汇总类型，只显示服务端已确认的用量与价格，列表无需逐卡请求。
 
 ## 下一步手写
 

@@ -22,7 +22,7 @@ from .board import LocalTaskBoard
 from .service import TaskBoard
 from .schemas import (
     CreateTask, DecideTask, EventView, Identifier, MessageView, ReconcileTask,
-    RetryTask, RunId, TaskDetail, TaskPage, TaskReceipt,
+    RetryTask, RunId, TaskCostView, TaskDetail, TaskPage, TaskReceipt,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,14 @@ def list_tasks(
 def task_detail(run_id: RunId, board: Board, actor: Actor) -> TaskDetail:
     """返回同一版本的步骤、差异、报告、操作权限与交付状态。"""
     return board.detail(run_id, actor=actor)
+
+
+@router.get("/{run_id}/cost", response_model=TaskCostView, responses=NOT_FOUND,
+            summary="查看任务和各执行步骤的模型用量与估算费用")
+def task_cost(run_id: RunId, board: Board, actor: Actor, response: Response) -> TaskCostView:
+    """只读已保存的计量证据。没有明细时仍返回报告，不触发模型或重新计价。"""
+    response.headers["Cache-Control"] = "no-store"
+    return board.cost(run_id, actor=actor)
 
 
 @router.post("/{run_id}/retry", response_model=TaskReceipt, status_code=202,

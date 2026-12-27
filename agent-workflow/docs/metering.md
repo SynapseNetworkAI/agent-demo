@@ -2,7 +2,7 @@
 
 [学习进度](python-agent-plan.md) · [DeepSeek 真实事件](deepseek-usage.md) · [执行日志](execution-journal.md) · [完整实现](../src/agent_workflow/metering/) · [回归测试](../tests/metering/)
 
-**13.1～13.4 已接入 Worker。** 现在可以按任务查询开发、写测试、修复及其重试产生的模型用量和估算费用。独立验收调用测试命令，没有模型响应就不创建模型明细。费用只涵盖已观察到的模型 Token。外部工具费、机器和人工成本暂未纳入。
+**13.1～13.5 已接通。** 打开[任务详情](../../agent-web/docs/ui-design.md)或运行命令行，可查询开发、写测试、修复及其重试产生的模型用量和估算费用。独立验收调用测试命令，没有模型响应就不创建模型明细。费用只涵盖已观察到的模型 Token。外部工具费、机器和人工成本暂未纳入。
 
 ## 1. 怎样读一张任务报告
 
@@ -19,11 +19,50 @@
 | attempt_count | 实际登记的 SDK 输入尝试数，包括失败、超时、未采集和进行中的尝试 |
 | complete_attempts | 已确认范围、收齐记录且已计价的尝试数，包括已证实零消耗 |
 | record_count | 用量明细行数。整轮汇总一行可能包含多次模型调用 |
+| call_records | 能逐次核实的模型调用次数。`record_count - call_records` 是只有整轮汇总的记录数 |
+| unpriced_records | 已有用量但尚未计价的行数。缺失的响应没有记录，不计入该值 |
 | known_tokens | 已收到的总 Token 数量，尚未计价的记录也计入 |
 | known_costs | 按币种分别累计的已定价金额。cost_amount 除以十亿得到主币金额 |
 | coverage | COMPLETE 为当前已登记尝试的完整估算，PARTIAL 为部分已知，UNKNOWN 为暂无可核实证据 |
 
 旧任务没有自动回填。举例来说，假设开发和补测试的归档缺失，只有修复步骤能核实 17 个响应并完整计价，报告将显示 3 次尝试、1 次完整、17 行用量、467,479 个已知 Token，整体为 PARTIAL。这里用的是[三步骤报告测试](../tests/metering/report_lab.py)中的情景。仅能在 SDK 归档中看到用量并不会让旧任务的数据库报告自动变成 PARTIAL。
+
+### 13.5 在任务详情里核对费用
+
+打开卡片，找到「模型用量与费用」，展开「费用明细」。每行按步骤编号汇总，同一步的失败和重试都计入。任务金额已经包含下方步骤，不能再加一次。完整度只覆盖目前登记的尝试，运行中仍可能新增费用。
+
+| 看到的状态 | 如何判断 |
+| --- | --- |
+| 暂无计量 | 还未登记调用，或已有尝试但均缺少可核实的用量。界面明确区分这两种情况 |
+| 已知小计 | 已有部分证据。查看完整尝试数、缺口和未计价行数。没有已定价记录时可查看已有 Token |
+| 完整估算 | 所有已登记尝试的用量齐全且已计价，或有证据确认零消耗。实际扣款以供应商账单为准 |
+| 读取失败 | 在费用区点击「重试」只会重读报告，不影响任务状态、业务重试次数或执行记录 |
+
+例如开发步骤有 12,350 Token，估算 0.01235404 CNY，写测试有 15 Token 但没有价格。总览显示 12,365 Token、1 / 2 次计量完整、已知费用 0.01235404 CNY。按[浏览器测试](../../agent-web/tests/board.spec.ts)的练习费率补齐第二步后，完整估算变成 0.01237308 CNY，总 Token 和执行次数保持不变。
+
+```mermaid
+sequenceDiagram
+    participant UI as 任务详情
+    participant API as FastAPI 与 LocalTaskBoard
+    participant R as TaskCostReporter
+    participant DB as SQLiteUsageStore
+    UI->>API: GET /api/tasks/{run_id}/cost
+    API->>R: for_task(run_id)，仓储绑定服务端身份
+    R->>DB: 同一读事务先校验提交人再读取尝试与用量
+    alt 任务不存在或不属于该身份
+        DB-->>API: 未找到任务
+        API-->>UI: 404
+    else 数据库不可用
+        DB-->>API: 读取异常
+        API-->>UI: 503，允许单独重读
+    else 查询成功
+        DB-->>R: 保留无明细的尝试
+        R-->>API: 任务合计与各步骤小计
+        API-->>UI: 200 TaskCostView，金额按币种分别展示
+    end
+```
+
+[接口](../src/agent_workflow/api/main.py)与命令行使用同一个报告器。HTTP 将 `cost_amount` 的纳单位整数编码成十进制字符串，防止浏览器丢失精度。命令行仍返回整数。前端只做[格式化](../../agent-web/src/cost.ts)，不会读取 SDK 归档或用当前价目重新计价。弹窗打开期间每 8 秒独立刷新，关闭时取消请求。补价需要后端写入价格快照，仅刷新页面不会给旧任务补价。
 
 ## 2. 为什么只用两张表
 
@@ -165,6 +204,7 @@ flowchart TD
 
 ```sh
 ../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*.py' -v
+../.venv/bin/python -B -m unittest tests.api.test_task_cost -v
 ../.venv/bin/python -B -m unittest tests.workflow.test_harness tests.workflow.executor_lab.AdapterTests -v
 ```
 
