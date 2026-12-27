@@ -26,6 +26,7 @@ def _session_file(profile: DeepSeekProfile, sid: str, sdk_id: str) -> Path | Non
     folder = profile.home_root / str(UUID(sid)) / "sessions"
     if folder.resolve() != folder:
         raise ValueError("会话目录不合法")
+    # 目录按创建时间分层。同一个 SDK 编号若命中多份归档，不能按文件时间猜测哪份属于本任务。
     paths = list(folder.glob(f"*/{sdk_id}/session.v4.jsonl.zstd"))
     if not paths:
         return None
@@ -44,6 +45,7 @@ def _read_events(path: Path, *, limit: int = _MAX_BYTES) -> tuple[list[dict], st
     with path.open("rb") as source, subprocess.Popen(
         [zstd, "-qdc", "-M8MB"], stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
+        # 多读一个字节才能区分恰好达到上限和实际超限，避免将截断的归档当成完整证据。
         raw = process.stdout.read(limit + 1)
         if len(raw) > limit:
             process.kill()
@@ -99,6 +101,8 @@ def turn_events(profile: DeepSeekProfile, ref: TurnReference) -> list[tuple[int,
         raise ValueError("会话工作区与任务不符")
 
     selected = []
+    # active 表示正在读取目标轮，finished 表示已经收到成功终态。
+    # 成功后继续扫描，才能发现归档后面又出现同一轮编号的异常情况。
     active = finished = False
     for pos, event in enumerate(events[1:]):
         kind, data = event["type"], event.get("data")
@@ -111,6 +115,7 @@ def turn_events(profile: DeepSeekProfile, ref: TurnReference) -> list[tuple[int,
         elif active and kind in {"user/message", "assistant/message", "tool/call", "tool/result", "turn/end"}:
             if not isinstance(data, dict):
                 raise ValueError("消息事件格式不正确")
+            # 用户输入可以只靠起止事件确定归属。其他事件必须带有匹配的轮次号，避免混入相邻轮。
             if kind != "user/message" or "turn" in data:
                 if type(data.get("turn")) is not int or data["turn"] != ref.external_turn:
                     raise ValueError("事件轮次与执行记录不符")
@@ -131,6 +136,7 @@ def verify_paused(snapshot: RunSnapshot, settings: WorkflowSettings) -> RetryEvi
     这是旧格式的可选只读入口。新失败由适配器当场归类，不依赖本机解压工具。
     GET 只显示核实结果，POST 在事务外重新核实，写事务内还会比对原尝试和版本。
     """
+    # 只补查旧版首次失败且尚未绑定外部会话的任务。重复尝试或已绑定的会话可能有历史副作用。
     run, last = snapshot.run, snapshot.failed_attempt
     profile = settings.profiles.get(run.harness_profile)
     if (not isinstance(profile, DeepSeekProfile) or not last or run.external_session_id is not None
@@ -160,5 +166,6 @@ def verify_paused(snapshot: RunSnapshot, settings: WorkflowSettings) -> RetryEvi
         return None
     if not any(e["type"] == "turn/start" and e.get("data") == {"turn": 1} for e in turn):
         return None
+    # 复用在线执行时的拒绝判定。证据不足就不开放重试，读取归档本身也不会修改任务状态。
     failure = describe_failure(turn, "error", contexts[0]["model"])
     return RetryEvidence(last, failure) if failure.status is AttemptStatus.FAILED else None

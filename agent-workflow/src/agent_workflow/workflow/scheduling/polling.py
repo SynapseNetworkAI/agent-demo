@@ -18,7 +18,7 @@ class PollingWorker:
 
     worker_id: str  # 本次进程的唯一标识，写入步骤的 owner，不能用 session_id 代替。
     runner: WorkflowRunner
-    idle_wait_ms: int = 1_000  # 空闲轮询间隔。Event.wait 的单位为秒，调用前需换算。
+    idle_wait_ms: int = 10_000  # 空闲轮询间隔。Event.wait 的单位为秒，调用前需换算。
     error_wait_ms: int = 5_000  # 例如数据库短暂不可用时的等待，防止连续空转并刷日志。
 
     def __post_init__(self) -> None:

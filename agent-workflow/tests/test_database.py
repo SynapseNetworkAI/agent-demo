@@ -15,11 +15,13 @@ class DatabaseTests(unittest.TestCase):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "工作流.sqlite3"
 
     def test_missing_file_is_not_created(self):
+        """运行时连接不存在的工作流库要明确报错，不允许 SQLite 隐式创建空文件。"""
         with self.assertRaises(FileNotFoundError):
             open_database(self.path)
         self.assertFalse(self.path.exists())
 
     def test_connect_only_enables_foreign_keys(self):
+        """连接已有库时只启用外键检查，不执行建表或改表操作。"""
         # 故意只创建空文件。若连接时提前查询任何工作流表，这里就会报错。
         self.path.touch()
         statements = []

@@ -8,7 +8,7 @@ from tempfile import gettempdir
 from uuid import UUID, uuid4
 
 from agent_workflow.config import get_settings
-from agent_workflow.metering import CostCalculator, SQLiteUsageStore, UsageRecorder, VersionedPriceCatalog
+from agent_workflow.metering import CostCalculator, RepricingService, SQLiteUsageStore, UsageRecorder, VersionedPriceCatalog
 from agent_workflow.workflow.domain.entities import Candidate
 from agent_workflow.workflow.domain.state import WorkflowEvent
 from agent_workflow.workflow.domain.store import StepResult
@@ -53,7 +53,7 @@ if __name__ == "__main__":
     priced = UsageRecorder(store=usage, calculator=CostCalculator(catalog=VersionedPriceCatalog(rules=(RULE,))))
     if sys.argv[2:] == ["--price"]:
         # 补价不会改变任务版本，也不会增加调用行数。费用区域应单独刷新。
-        _, pending = usage.load_task(task)
-        assert priced.record(pending.batch) == 0
+        service = RepricingService(store=usage, calculator=priced.calculator)
+        assert service.run(run_id=task, apply=True).updated == 1
     else:
         prepare(database, task, priced)

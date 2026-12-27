@@ -1,22 +1,27 @@
 """看板应用服务。提交和重试均只入队，执行权始终由 Worker 领取。"""
 
 import logging
+import re
 from collections.abc import Callable
+from pathlib import Path
 from time import time_ns
 
 from fastapi import HTTPException
 
 from ..adapters.messages import TranscriptUnavailable, VisibleMessage
+from ..adapters.verification import loader_diagnosis
+from ..adapters.workspace import WorkspaceError, WorkspaceManager
 from ..metering import SQLiteUsageStore, TaskCostReporter
 from ..workflow.diagnostics import exception_trace
-from ..workflow.domain.entities import TaskSpec, TurnReference, WorkflowRun, WorkflowStep
+from ..workflow.domain.entities import TaskSpec, TurnReference, VerificationReport, WorkflowRun, WorkflowStep
+from ..workflow.domain.verification import loader_failure, reverify_allowed
 from ..workflow.domain.repository import Repository
 from ..workflow.domain.recovery import RetryEvidence, manual_retry_allowed
 from ..workflow.persistence.sqlite_tasks import RetryConflict, SQLiteTaskStore, SubmissionConflict
 from ..workflow.domain.state import WorkflowState
 from ..workflow.domain.store import RunSnapshot
 from .schemas import (
-    CreateTask, DeliveryView, EventView, MessageView, ReportView, RetryTask, StepView, TaskCard,
+    Action, CreateTask, DeliveryView, EventView, MessageView, ReportView, RetryTask, ReverifyTask, StepView, TaskCard,
     TaskCostView, TaskDetail, TaskPage, TaskReceipt,
 )
 
@@ -28,9 +33,11 @@ class LocalTaskBoard:
     """本机单用户看板。注入存储实例，测试时可以安全指向独立数据库。"""
 
     def __init__(self, store: SQLiteTaskStore, *, repositories: tuple[str, ...] = (),
+                 workspace_root: Path | None = None,
                  read_turn: Callable[[TurnReference], list[VisibleMessage]] | None = None,
                  verify_paused: Callable[[RunSnapshot], RetryEvidence | None] = lambda _: None) -> None:
         self.store = store
+        self.workspace_root = workspace_root
         self.read_turn = read_turn
         self.repositories = repositories
         self.verify_paused = verify_paused
@@ -69,6 +76,30 @@ class LocalTaskBoard:
             raise HTTPException(404, "没有找到该任务")
         return snapshot
 
+    def _base_sha(self, snapshot: RunSnapshot) -> str | None:
+        """优先读已落库的 git:基线..候选。没有候选时只读本地固定引用，绝不 fetch。"""
+        candidate = snapshot.candidate
+        if candidate:
+            match = re.fullmatch(r"git:([0-9a-f]{40}|[0-9a-f]{64})\.\." + re.escape(candidate.candidate_sha),
+                                 candidate.diff_ref)
+            if match:
+                return match[1]
+        if self.workspace_root and any(s.epoch for s in snapshot.steps):
+            spaces = WorkspaceManager(self.workspace_root, self.repositories, lambda: time_ns() // 1_000_000)
+            try:
+                if spaces.cache(snapshot.run).is_dir():
+                    return spaces.base(snapshot.run)
+            except (WorkspaceError, ValueError):
+                # 工作树准备中、旧缓存丢失都可能还没有基线，不用远程分支的新值代替。
+                logger.debug("任务基线暂不可读 | run_id=%s", snapshot.run.run_id)
+        return None
+
+    def _report_view(self, report: VerificationReport) -> ReportView:
+        view = ReportView.model_validate(report, from_attributes=True)
+        if loader_failure(report):
+            view.diagnosis = loader_diagnosis(self.workspace_root, report)
+        return view
+
     def detail(self, run_id: int, *, actor: str) -> TaskDetail:
         snapshot = self._snapshot(run_id, actor)
         run = snapshot.run
@@ -78,18 +109,25 @@ class LocalTaskBoard:
         if evidence and steps:
             # GET 只展示补充核实的结果，不改变历史数据。确认重试时再核实一次。
             steps[-1].error = card.error = evidence.failure.error_message
+        actions: list[Action] = []
+        if reverify_allowed(snapshot):
+            actions.append("REVERIFY")
+        elif manual_retry_allowed(snapshot, evidence):
+            actions.append("RETRY")
+        previous = self.store.previous_reports(snapshot.report, actor=actor) if snapshot.report else ()
         return TaskDetail(
             **card.model_dump(), session_id=run.session_id, criteria=run.criteria,
             repository=run.repository, target_branch=run.target_branch,
-            retries_left=run.retries_left, steps=steps, candidate_sha=run.candidate_sha,
+            retries_left=run.retries_left, steps=steps, base_sha=self._base_sha(snapshot),
+            candidate_sha=run.candidate_sha,
             source_branch=snapshot.candidate.source_branch if snapshot.candidate else None,
-            report=ReportView.model_validate(snapshot.report, from_attributes=True)
-            if snapshot.report else None,
+            report=self._report_view(snapshot.report) if snapshot.report else None,
+            previous_reports=[self._report_view(report) for report in previous],
             decision=snapshot.approval.decision if snapshot.approval else None,
             delivery=DeliveryView.model_validate(snapshot.operation, from_attributes=True)
             if snapshot.operation else None,
             # diff_ref 是内部引用。这里只展示报告和交付回执，不把 Git 工作区路径发给浏览器。
-            diff=None, allowed_actions=["RETRY"] if manual_retry_allowed(snapshot, evidence) else [],
+            diff=None, allowed_actions=actions,
             last_seq=snapshot.last_seq,
         )
 
@@ -101,6 +139,16 @@ class LocalTaskBoard:
         except KeyError as exc:
             raise HTTPException(404, "没有找到该任务") from exc
         return TaskCostView.model_validate(report, from_attributes=True)
+
+    def reverify(self, run_id: int, command: ReverifyTask, *, actor: str) -> TaskReceipt:
+        snapshot = self._snapshot(run_id, actor)
+        try:
+            version = self.store.reverify(run_id, actor=actor, now=time_ns() // 1_000_000,
+                                          **command.model_dump())
+        except RetryConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return TaskReceipt(run_id=run_id, session_id=snapshot.run.session_id,
+                           status=WorkflowState.VERIFYING, version=version)
 
     def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:
         snapshot = self._snapshot(run_id, actor)

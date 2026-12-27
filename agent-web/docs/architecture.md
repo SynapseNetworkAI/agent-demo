@@ -97,6 +97,7 @@ classDiagram
 | `GET /api/tasks/{run_id}/cost` | [任务与步骤费用](../../agent-workflow/docs/metering.md)。字段由 [Zod 契约](../src/contracts.ts) 校验，`cost_amount` 为纳单位整数字符串 |
 | `GET /api/tasks/{run_id}/events` | 按 after_seq 升序查询，limit 每页最多 100 |
 | `POST /api/tasks/{run_id}/retry` | 已接通。原命令重发复用请求编号，后端核实后仅重新排队 |
+| `POST /api/tasks/{run_id}/reverify` | `ReverifyTask` 绑定请求号、任务版本、候选 SHA 和报告号。确认后新建独立验收步骤，通过后自动交付 |
 | `POST /api/tasks/{run_id}/decisions` | 待手写，目前返回 501 |
 | `POST /api/tasks/{run_id}/reconcile` | 待手写，目前返回 501 |
 | `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 按步骤的轮次号查询脱敏消息。无可展示原文时显示空状态，读取失败时可重新查询 |
@@ -104,6 +105,22 @@ classDiagram
 状态名只在 [contracts.ts](../src/contracts.ts) 声明，卡片与详情复用 [domain.ts](../src/domain.ts) 中一份映射。列表每 15 秒重读，详情每 8 秒重读，事件序号变化后重新读取时间线。弹窗关闭时取消未完成的读取。表单失败后原样保留，修改输入后才换请求编号。
 
 费用可能在任务版本不变时补齐。[TaskCosts](../src/Dialogs.tsx) 在详情内每 8 秒独立查询一次，失败时单独提供重试。[CostBreakdown](../src/CostBreakdown.tsx) 复用任务和步骤的汇总类型，只显示服务端已确认的用量与价格，列表无需逐卡请求。
+
+[TaskDetail](../src/domain.ts) 校验后端允许的动作及证据是否匹配。重验和审批都携带候选和报告，`commandAction` 先区分审批的 `decision` 字段，再选择重验接口，避免误发至执行重试。详情按原值展示 `base_sha` 与 `candidate_sha`，保留失败诊断和[同一候选的历史报告](../../agent-workflow/docs/reverification.md)。
+
+费用进度以服务端的 [CostSummaryView](../../agent-workflow/src/agent_workflow/api/schemas.py) 为准。用量采集计算已收齐的执行尝试比例，计价计算已定价的用量记录比例。无分母时显示破折号。[Zod 契约](../src/contracts.ts) 校验两组数量，防止未计价行与已计价行的合计超出实际记录数。前端不根据任务成功或失败估算金额。
+
+```mermaid
+flowchart LR
+    R["任务和步骤的费用快照"] --> A["已收齐尝试 / 全部尝试"]
+    R --> B["已计价行 / 实际记录"]
+    A --> C["用量采集完整度"]
+    B --> D["计价完成度"]
+    C --> E["同一弹窗展示小计和缺口"]
+    D --> E
+    F["后台补价"] --> G["下次轮询读取新快照"]
+    G --> R
+```
 
 ## 下一步手写
 

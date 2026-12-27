@@ -44,6 +44,7 @@ class WorkerTests(unittest.TestCase):
         )
 
     def test_empty_queue_stops_before_claim(self):
+        """队列为空时只查询候选，跳过领取、模型探测和业务执行。"""
         self.store.next_step.return_value = None
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
         # 精确比较调用列表，同时排除 claim、get 和 finish。
@@ -52,6 +53,7 @@ class WorkerTests(unittest.TestCase):
         self.executor.execute.assert_not_called()
 
     def test_lost_claim_does_not_execute_or_commit(self):
+        """其他 Worker 抢先领取同一步骤时返回领取冲突，不能继续执行或提交结果。"""
         # 模拟 A 看到旧快照后，B 先领走该步骤。即使查到了编号也没有执行权。
         self.store.next_step.return_value = Mock(spec=WorkflowStep, run_id=17, step_id="execute-1")
         self.store.claim.return_value = None
@@ -83,6 +85,7 @@ class WorkerEntryTests(unittest.TestCase):
         ).stdout
 
     def test_direct_script_defaults_to_watch_and_honors_explicit_checks(self):
+        """直接运行脚本默认轮询，显式检查数据库时只执行检查，不能消耗已有任务。"""
         # 以 PyCharm 脚本方式加载真实入口，拦截轮询和单步执行，不接触开发队列。
         script = Path(__file__).resolve().parents[2] / "src/agent_workflow/workflow/worker.py"
         settings = replace(get_settings(), database=self.path)
@@ -107,6 +110,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.old), self.before)
 
     def test_database_override_only_changes_the_workflow_store(self):
+        """临时覆盖数据库路径时工作流和执行日志指向同一新库，自研 Harness 仍使用自己的会话库。"""
         # 在真正调度前停下，检查 --database 只影响任务库。
         # 启动阶段无需模型密钥，不能因为仅仅构造 Worker 就开始一轮对话。
         with patch.object(DefaultWorkflowRunner, "run_once", autospec=True, return_value=WorkerOutcome.IDLE) as once, \
@@ -125,6 +129,7 @@ class WorkerEntryTests(unittest.TestCase):
         ask.assert_not_called()
 
     def test_removed_add_option_is_rejected_before_scheduling(self):
+        """使用已移除的添加任务参数时启动即报错，已有任务保持原状态。"""
         # 旧 PyCharm 参数应明确报错，避免有人误以为创建了新任务，却执行了队列中的旧任务。
         with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
             main(["--profile", "local_v1", "--database", str(self.path), "--add"])
@@ -132,6 +137,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.old), self.before)
 
     def test_default_entry_consumes_only_the_oldest_existing_task(self):
+        """单步启动只处理队列中最早的已有任务，保留外部会话与轮次，不改动较新任务。"""
         # 两张任务已在队列中。仅用离线模型代替网络，真实执行领取、SDK、状态机和 finish。
         newer = submit_task(self.store, "later", now=2000)
         queued = self.store.get(newer)
@@ -169,6 +175,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertEqual(self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0), ())
 
     def test_empty_queue_stays_empty_on_script_and_module_start(self):
+        """空库通过脚本或模块启动时都不能自动创建调试任务。"""
         empty = self.path.with_name("empty.sqlite3")
         prepare_database(empty)
         for args in (("src/agent_workflow/workflow/worker.py",), ("-m", "agent_workflow.workflow.worker")):
@@ -179,6 +186,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIsNone(SQLiteWorkerStore(empty).next_step(now=1000))
 
     def test_claim_success_alone_does_not_mean_finish_succeeded(self):
+        """领取成功后若提交结果被拒，返回租约已丢失，步骤不能被误报为完成。"""
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         with patch.object(DefaultWorkflowRunner, "_process", return_value=StepResult(event=None)), \
                 patch.object(self.store, "finish", return_value=False) as finish:
@@ -187,21 +195,25 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
 
     def test_import_does_not_start_worker(self):
+        """其他模块导入 Worker 时不能启动轮询或产生运行输出。"""
         self.assertEqual(self.run_python("-c", "import agent_workflow.workflow.worker"), "")
 
     def test_missing_executor_cannot_drain_the_queue(self):
+        """执行器未配置时拒绝启动处理，队列里的原任务仍可供正确配置的 Worker 领取。"""
         runner = DefaultWorkflowRunner(store=self.store, executor=None, now_ms=lambda: 100)
         with self.assertRaises(ValueError):
             runner.run_once("A")
         self.assertEqual(self.store.get(self.old), self.before)
 
     def test_expired_snapshot_is_not_dispatched(self):
+        """准备分派时若领取快照已过期，直接报告租约丢失，避免旧持有人运行任务。"""
         # 第三个时间点正好为领取截止时间。模拟断点停留太久，虽有票据也不能继续。
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor,
                                        now_ms=Mock(side_effect=[10, 20, 30_020]))
         self.assertIs(runner.run_once("A"), WorkerOutcome.LEASE_LOST)
 
     def test_claim_returns_the_committed_snapshot(self):
+        """领取返回已提交的运行中快照，票据上的代次和版本要与数据库一致。"""
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         work = runner._claim_one("A")
         self.assertEqual(work.snapshot, self.store.get(self.old))
@@ -210,6 +222,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertEqual(work.ticket.run_version, work.snapshot.run.version)
 
     def test_process_error_never_submits_a_success(self):
+        """业务处理抛出未处理的超时异常时向上传播，不调用完成接口伪造成功。"""
         # 领取已经提交。处理阶段抛异常时，run_once 不能拿一个空结果去 finish。
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         with patch.object(DefaultWorkflowRunner, "_process", side_effect=TimeoutError), \
@@ -220,6 +233,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertIs(self.store.get(self.old).steps[0].status, StepStatus.RUNNING)
 
     def test_engine_turn_can_be_saved_before_workflow_finish(self):
+        """引擎可先保存包含工具往返的完整轮次，工作流只接受真实轮次凭据且只能完成一次。"""
         # 真实领取与真实 SDK 执行，使用两份独立临时库。Workflow 不查询消息表。
         runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 100)
         work = runner._claim_one("A")

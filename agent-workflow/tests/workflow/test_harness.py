@@ -80,6 +80,7 @@ class ExecutorTests(unittest.TestCase):
         return work
 
     def test_profile_is_pinned_on_create_and_rechecked_on_claim(self):
+        """切换默认 Harness 后，已入队的任务仍归原配置处理，其他配置的 Worker 无权领取。"""
         old = submit_task(self.local, "old", now=1)
         new = submit_task(self.worker, "new", now=2)
         # 默认配置切换后，重发旧请求不能给老任务换 SDK。队首是别人负责的任务时跳过。
@@ -92,6 +93,7 @@ class ExecutorTests(unittest.TestCase):
         self.factory.assert_not_called()
 
     def test_submit_to_worker_persists_turn_before_reporting_no_candidate(self):
+        """SDK 已回答但没有可验收的 Git 提交时，保存会话和轮次，将任务标为受阻并释放租约。"""
         run_id = submit_task(self.worker, "new", now=1)
 
         def observe(prompt, *, on_notification):
@@ -126,7 +128,7 @@ class ExecutorTests(unittest.TestCase):
         self.factory.return_value.__exit__.assert_called_once()
 
     def test_run_once_queues_test_authoring_for_confirmed_candidate(self):
-        """从 run_once 单步调试到真实的 finish。只替换 SDK 和 Git 工作区读取器。"""
+        """开发候选经 Git 取证后，完成开发步骤并排队编写测试，任务仍处于执行中。"""
         run_id = submit_task(self.worker, "patch", now=1)
         reader = Mock(spec=CandidateReader)
         reader.find.return_value = Candidate(
@@ -147,6 +149,7 @@ class ExecutorTests(unittest.TestCase):
         reader.find.assert_called_once()
 
     def test_crash_after_complete_recovers_same_candidate_without_resending_prompt(self):
+        """轮次已完成但步骤提交前进程退出，接管者核对同一候选后继续排队，业务输入只发送一次。"""
         run_id = submit_task(self.worker, "recover", now=1)
         reader = Mock(spec=CandidateReader)
         reader.find.return_value = Candidate(
@@ -171,6 +174,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(snapshot.steps[0].turn_id, first.turn_id)
 
     def test_changed_candidate_pauses_without_adopting_or_calling_sdk_again(self):
+        """接管时 Git 候选与原回执不一致，暂停任务，既不采纳变更也不再次调用 SDK。"""
         work = self.claim()
         reader = Mock(spec=CandidateReader)
         original = Candidate(run_id=work.step.run_id, step_id=work.step.step_id, candidate_sha="a" * 40,
@@ -186,6 +190,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertIsNone(self.worker.get(work.step.run_id).candidate)
 
     def test_followup_restores_same_session_instead_of_starting_another(self):
+        """收到带外部会话编号的后续请求时恢复原会话，重新指定只读权限并发送一次新提示词。"""
         work = self.claim()
         # 模拟一张已经绑定外部会话的卡。恢复时强制只读，不额外创建会话。
         self.db.execute("UPDATE workflow_runs SET external_session_id='remote-17'")
@@ -201,6 +206,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(result.answer, "完成")
 
     def test_workspace_write_applies_to_both_fresh_and_restored_sessions(self):
+        """配置工作区可写时，新建和恢复会话都应用相同权限，每次只发送业务提示词。"""
         # 不能只改首次启动的默认值，否则恢复时可能静默沿用旧权限。
         executor = replace(self.executor, profile=replace(self.profile, permission_mode=PermissionMode.WORKSPACE_WRITE))
         first = self.claim()
@@ -219,6 +225,7 @@ class ExecutorTests(unittest.TestCase):
         remote.run.assert_called_once_with("继续", on_notification=ANY)
 
     def test_rejects_returned_diagnostics_and_refuses_replay(self):
+        """SDK 以错误结束时不能把诊断文本当成答案，也不能在同一租约内再次发送输入。"""
         work = self.claim()
         self.session.run.return_value = response("错误信息", "error")
         with self.assertRaisesRegex(HarnessFailure, "结束原因=error"):
@@ -230,6 +237,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
     def test_first_request_rejection_blocks_until_manual_retry(self):
+        """首个模型请求明确被拒后，保存脱敏原因并等待人工重试，等待再久也不会自动重试。"""
         run_id = submit_task(self.worker, "model", now=1)
         self.session.run.return_value = rejected_input(self.profile.model)
         with self.assertLogs("agent_workflow.workflow.worker", level="WARNING"):
@@ -245,6 +253,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertNotIn("不能公开", attempt.error_message)
 
     def test_same_rejection_after_a_tool_is_uncertain(self):
+        """工具已被调用后再遇到请求拒绝，无法排除写入副作用，记录结果未知并暂停。"""
         run_id = submit_task(self.worker, "after-tool", now=1)
         self.session.run.return_value = rejected_input(self.profile.model, after_tool=True)
         with self.assertLogs("agent_workflow.workflow.worker", level="WARNING"):
@@ -254,6 +263,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertIn("INVALID_REQUEST", attempt.error_message)
 
     def test_terminal_error_is_paused_without_exposing_raw_diagnostics(self):
+        """缺少首步拒绝证据时暂停任务，仅展示终态认证错误，不泄露原始诊断或先前错误。"""
         # SDK 内部可能先遇到 429，最后才遇到 401。只采用最后的终态，绝不写入原文。
         run_id = submit_task(self.worker, "auth", now=1)
         failed = response("敏感回答", "error")
@@ -280,6 +290,7 @@ class ExecutorTests(unittest.TestCase):
         ).fetchone(), ("UNKNOWN", 0, step.error, "error"))
 
     def test_timeout_keeps_partial_usage_without_replaying_agent(self):
+        """超时前已收到模型响应时保留已知用量，整次采集标为不完整，不能再次提交业务输入。"""
         run_id = submit_task(self.worker, "partial", now=1)
 
         def interrupted(prompt, *, on_notification):
@@ -303,6 +314,7 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_called_once()
 
     def test_metering_failure_keeps_sdk_result_and_logs_context(self):
+        """计量组件出错时保留 SDK 的成功结果，记录调用编号和异常堆栈供排查，不重跑模型。"""
         work = self.claim()
         with patch("agent_workflow.metering.UsageRecorder.record", side_effect=OSError("写入失败")), \
                 self.assertLogs("agent_workflow.adapters.usage", level="ERROR") as logs:
@@ -315,6 +327,7 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_called_once()
 
     def test_transport_timeout_after_input_pauses_and_redacts_sensitive_data(self):
+        """输入发出后连接超时，日志保留调用链，看板只显示安全原因，其他 Worker 不能自动重发。"""
         run_id = submit_task(self.worker, "timeout", now=1)
         self.session.run.side_effect = TimeoutError("敏感请求原文")
         with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
@@ -336,12 +349,14 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_called_once()
 
     def test_empty_text_has_its_own_failure_reason(self):
+        """SDK 声称已完成却没有有效正文时，明确报告最终回答为空。"""
         work = self.claim()
         self.session.run.return_value = response("  ")
         with self.assertRaisesRegex(HarnessFailure, "最终回答为空"):
             self.executor.execute(work.snapshot.run, work.step, prompt="分析")
 
     def test_expired_after_begin_never_sends_task(self):
+        """尝试登记后租约到期，保留已开始的记录，禁止把任务发给 SDK。"""
         work = self.claim()
         # 第一次读取时间发生在 begin，第二次发生在 check_before_input。
         self.clock.side_effect = [50, work.ticket.lease_until]
@@ -351,6 +366,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
     def test_restored_session_also_checks_lease_immediately_before_input(self):
+        """恢复旧会话也必须在发送前复核租约，已失去执行权的 Worker 不能续写历史。"""
         work = self.claim()
         with self.db:
             self.db.execute("UPDATE workflow_runs SET external_session_id='remote-17'")
@@ -361,6 +377,7 @@ class ExecutorTests(unittest.TestCase):
         self.sdk.resume_session.return_value.run.assert_not_called()
 
     def test_resume_error_never_opens_a_new_session(self):
+        """恢复外部会话失败时停止执行，不新开会话、不登记输入，也不公开本机诊断信息。"""
         work = self.claim()
         self.db.execute("UPDATE workflow_runs SET external_session_id='remote-17'")
         self.db.commit()
@@ -373,11 +390,13 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone(), (0,))
 
     def test_unknown_profile_does_not_fall_back(self):
+        """配置名无法识别时拒绝执行，不自动切换到其他 Harness。"""
         with self.assertRaises(ValueError):
             self.settings.profile("removed")
         self.factory.assert_not_called()
 
     def test_lease_expired_after_call_leaves_unknown_result(self):
+        """模型返回时原租约已失效，旧 Worker 不能确认回执或提交步骤结果。"""
         work = self.claim()
 
         def answer(prompt, *, on_notification):
@@ -393,6 +412,7 @@ class ExecutorTests(unittest.TestCase):
                                            result=StepResult(event=WorkflowEvent.EXECUTION_BLOCKED)))
 
     def test_runtime_start_failure_prevents_task_input(self):
+        """运行时启动失败时暂停任务，保留脱敏异常链，不产生虚假的模型调用记录。"""
         task = submit_task(self.worker, "denied", now=1)
         self.factory.return_value.__enter__.side_effect = PermissionError("敏感诊断")
         with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
@@ -410,6 +430,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertIsNone(self.worker.next_step(now=100000))
 
     def test_wrong_owner_and_native_commands_never_submit_input(self):
+        """原生控制命令或非当前持有人的执行请求都不得到达模型。"""
         work = self.claim()
         with self.assertRaises(ValueError):
             self.executor.execute(work.snapshot.run, work.step, prompt=" /permission workspace-write")
@@ -419,6 +440,7 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_not_called()
 
     def test_failure_to_write_event_rolls_back_all_step_changes(self):
+        """写入任务动态失败时回滚步骤变更，允许用原结果重新提交且只生效一次。"""
         work = self.claim()
         result = self.runner._process(work)
         self.db.execute("""CREATE TRIGGER fail_event BEFORE INSERT ON workflow_outbox
@@ -433,6 +455,7 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.assert_called_once()
 
     def test_no_binding_when_result_belongs_to_another_session(self):
+        """SDK 回执属于另一会话时拒绝绑定，原尝试不能被标记为成功。"""
         work = self.claim()
         self.session.run.return_value = response(session_id="other")
         with self.assertRaisesRegex(HarnessFailure, "会话编号"):
@@ -441,6 +464,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
     def test_binding_failure_also_rolls_back_completed_receipt(self):
+        """首次绑定外部会话写库失败时，完成回执也须一起回滚。"""
         work = self.claim()
         self.db.execute("""CREATE TRIGGER deny_binding BEFORE UPDATE OF external_session_id ON workflow_runs
                            BEGIN SELECT RAISE(ABORT, '模拟映射写入失败'); END""")
@@ -450,6 +474,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
     def test_one_external_session_cannot_attach_to_two_tasks(self):
+        """同一个 SDK 会话已归属另一任务时，拒绝第二次绑定并阻止跨任务发送提示词。"""
         first = self.claim()
         self.executor.execute(first.snapshot.run, first.step, prompt="首次执行")
         submit_task(self.worker, "another", now=2)

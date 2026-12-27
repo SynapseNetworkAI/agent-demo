@@ -35,6 +35,7 @@ class DeepSeekUsageAdapter:
         timed = []
         ended = False
         for event in events:
+            # 结束事件只证明这一轮有终点。完整性还取决于调用方是否观察到中断、子会话或缺失的时间。
             if event.get("type") == "turn/end":
                 ended = True
             if event.get("type") != "assistant/message":
@@ -53,6 +54,8 @@ class DeepSeekUsageAdapter:
                      usage: Mapping[str, object]) -> ModelUsage:
         """普通输入已扣除缓存。仅缓存字段允许省略为零，显式 null 代表异常数据。"""
         def count(name: str, default: int | None = None) -> int:
+            """仅在字段缺失时使用约定的默认值，返回可参与汇总的非负整数。"""
+            # 显式传入 null 时 get 不回退到默认值。严格判断 int 也能拒绝 Python 中可当作 1 的 True。
             value = usage.get(name, default)
             if type(value) is not int or value < 0:
                 raise ValueError(f"DeepSeek 用量字段 {name} 必须是非负整数")
@@ -70,6 +73,7 @@ class DeepSeekUsageAdapter:
             cache_write_tokens=write, output_tokens=output,
             total_tokens=count("totalTokens", uncached + read + write + output),
         )
+        # 供应商给出了 totalTokens 时以原值参与校验，分项不符就报错，避免自行加总掩盖异常。
         item.validate()
         return item
 
@@ -109,6 +113,8 @@ class DeepSeekUsageAdapter:
             if not isinstance(origin, Mapping) or (origin.get("provider", source.provider) != source.provider
                                                    or origin.get("model", source.model) != source.model):
                 raise UsageConflict("响应的供应商或模型与本次输入不一致")
+            # 一轮可能调用模型多次，同一响应也可能重复送达。用会话与消息编号去重，
+            # 即使暂缺 usage 也先占位，后续收到完整回执时可补齐同一笔。
             key = f"{source.session_id}:{ident}"
             previous = seen.setdefault(key, None)
             usage = data.get("usage")
@@ -120,6 +126,8 @@ class DeepSeekUsageAdapter:
             if previous is not None and previous != item:
                 raise UsageConflict("同一模型响应出现互相矛盾的用量")
             seen[key] = item
+        # 已知有几笔和已经拿到几笔是两个数。缺用量的占位计入应有笔数，不产生零费用明细。
+        # 范围无法核实时保留已有明细，将应有笔数设为未知。
         return UsageBatch(
             invocation_id=invocation_id, granularity=Granularity.CALL,
             expected_count=len(seen) if complete and seen else None,

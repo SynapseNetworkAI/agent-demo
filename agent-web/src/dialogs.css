@@ -216,13 +216,40 @@ footer {
 .cost-status[data-coverage='PARTIAL'] { color: #f3c182; }
 .cost-totals {
   display: grid;
-  grid-template-columns: 1.5fr 1fr 1fr 1.15fr;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 14px;
   margin: 0;
   padding: 14px 16px;
   background: #16171e;
   border-radius: 9px;
 }
+.cost-totals > div { grid-column: span 2; }
+.cost-totals .cost-progress {
+  grid-column: span 3;
+  padding-top: 10px;
+  border-top: 1px solid #30313a;
+}
+.cost-progress dd {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+}
+.cost-progress progress {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+  border: 0;
+  appearance: none;
+  border-radius: 5px;
+  background: #373844;
+  overflow: hidden;
+  --meter: #f3c182;
+}
+.cost-progress[data-complete='true'] progress { --meter: var(--success); }
+.cost-progress progress::-webkit-progress-bar { background: #373844; }
+.cost-progress progress::-webkit-progress-value { background: var(--meter); }
+.cost-progress progress::-moz-progress-bar { background: var(--meter); }
 .cost-totals dt,
 .task-cost .cost-note,
 .cost-steps small {
@@ -273,10 +300,12 @@ footer {
 }
 @media (max-width: 600px) {
   .cost-totals {
-    grid-template-columns: 1.2fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
     padding: 12px;
   }
+  .cost-totals > div, .cost-totals .cost-progress { grid-column: span 1; }
+  .cost-totals > div:first-child { grid-column: span 2; }
   .cost-totals dd { font-size: 14px; }
   .cost-steps small { display: grid; }
   .cost-steps li { align-items: start; }
@@ -379,6 +408,23 @@ footer {
   color: #ffc790;
   background: #3b322b;
 }
+.verification-refs {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 14px;
+  color: #a5a8ba;
+  font-size: 13px;
+  margin: 0 0 12px;
+}
+.verification-refs dd {
+  color: #c6c8d6;
+  margin: 0;
+  user-select: all;
+}
+.verification-refs code, .check span, .confirm p {
+  overflow-wrap: anywhere;
+}
+.check svg { flex-shrink: 0; }
 .diff {
   border: 1px solid #33353f;
   border-radius: 9px;

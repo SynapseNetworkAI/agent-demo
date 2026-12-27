@@ -12,6 +12,7 @@ from tests.workflow.test_execution_journal import JournalFixture
 
 class MeteringPipelineTests(JournalFixture):
     def test_replaying_one_input_with_two_responses_does_not_double_cost(self):
+        """同一业务输入有两次模型响应，重复回放后仍只计两笔，任务与步骤的 Token 和费用汇总一致。"""
         # begin 建立一个真实的尝试号。用本地构造的两个 SDK 响应代替付费调用。
         invocation = self.begin()
         turn = DeepSeekTurn(session_id="sdk-A", provider="demo", model="flash",

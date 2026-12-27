@@ -44,6 +44,7 @@ class ManualRetryTests(JournalFixture):
         self.assertTrue(self.store.finish(ticket, now=now, result=result))
 
     def test_workspace_failure_requeues_without_inventing_a_model_attempt(self):
+        """Git 准备阶段失败后重试原步骤，保留错误记录，首次真正调用 SDK 时才登记第一次尝试。"""
         self.block_preparation(self.ticket, 4_000)
         detail = self.http.get(self.path_url).json()
         self.assertEqual(detail["allowed_actions"], ["RETRY"])
@@ -75,6 +76,7 @@ class ManualRetryTests(JournalFixture):
         self.assertEqual(self.store.get(self.run_id), current)
 
     def test_workspace_failure_after_previous_authorized_retry_keeps_original_attempt(self):
+        """人工重试后再次卡在工作区准备阶段，重新排队不能改写先前的调用证据。"""
         self.record_sdk_failure()
         self.assertEqual(self.retry().status_code, 202)
         first = self.journal.latest(self.run_id, self.step.step_id)
@@ -84,18 +86,21 @@ class ManualRetryTests(JournalFixture):
         self.assertEqual(self.journal.latest(self.run_id, self.step.step_id), first)
 
     def test_workspace_retry_never_replays_paused_work(self):
+        """已暂停且结果不明的任务不能借工作区重试入口再次执行。"""
         self.assertTrue(self.store.finish(self.ticket, now=4_000,
                                          result=StepResult(event=None, error="结果不确定，待核对")))
         self.assertEqual(self.http.get(self.path_url).json()["allowed_actions"], [])
         self.assertEqual(self.retry().status_code, 409)
 
     def test_blocked_after_model_success_cannot_retry_even_if_no_candidate(self):
+        """模型已成功返回但缺少 Git 候选时，不能按调用前准备失败重新发送任务。"""
         self.complete(self.begin())
         self.block_preparation(self.ticket, 5_000)
         self.assertEqual(self.http.get(self.path_url).json()["allowed_actions"], [])
         self.assertEqual(self.retry().status_code, 409)
 
     def test_concurrent_workspace_retry_only_enqueues_once(self):
+        """两个请求同时重试工作区故障时只有一个生效，不能生成虚假的模型调用记录。"""
         self.block_preparation(self.ticket, 4_000)
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(self.retry, request_id=f"retry-{n}") for n in range(2)]
@@ -104,6 +109,7 @@ class ManualRetryTests(JournalFixture):
         self.assertIsNone(self.journal.latest(self.run_id, self.step.step_id))
 
     def test_requeue_preserves_original_evidence_and_next_claim_counts_once(self):
+        """明确拒绝后人工重试保留原错误，新尝试只在再次领取并登记时产生，重复请求不重复计数。"""
         self.record_sdk_failure()
         detail = self.http.get(self.path_url).json()
         self.assertEqual(detail["allowed_actions"], ["RETRY"])
@@ -134,6 +140,7 @@ class ManualRetryTests(JournalFixture):
         self.assertEqual(self.retry(expected_version=5).status_code, 409)
 
     def test_retry_requires_fresh_model_check_before_claim(self):
+        """人工修正配置后仍要重新检查模型，检查失败保持待领取状态且不消耗下一次尝试。"""
         self.record_sdk_failure()
         self.assertEqual(self.retry().status_code, 202)
         before = self.store.get(self.run_id)
@@ -149,6 +156,7 @@ class ManualRetryTests(JournalFixture):
         executor.execute.assert_not_called()
 
     def test_concurrent_commands_create_one_event(self):
+        """两个不同请求并发重试同一失败任务，只有一个成功并且只追加一条重试事件。"""
         self.record_sdk_failure()
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(self.retry, request_id=f"button-{n}") for n in range(2)]
@@ -156,6 +164,7 @@ class ManualRetryTests(JournalFixture):
         self.assertEqual(len(self.store.events(self.run_id, after_seq=3, limit=10)), 1)
 
     def test_stale_snapshot_forged_actor_and_budget_exhaustion(self):
+        """版本过期、伪造重试权限、无权访问或耗尽次数时拒绝重试，队列不产生新候选。"""
         self.record_sdk_failure()
         self.assertEqual(self.retry(expected_version=2).status_code, 409)
         self.assertEqual(self.retry(retryable=True).status_code, 422)
@@ -169,6 +178,7 @@ class ManualRetryTests(JournalFixture):
         self.assertIsNone(self.store.next_step(now=99999))
 
     def test_unknown_and_active_attempts_cannot_be_replayed(self):
+        """正在运行或执行结果未知的尝试均不允许人工重发，保留原有未知状态。"""
         self.assertEqual(self.retry(expected_version=2).status_code, 409)
         self.record_sdk_failure(unknown=True)
         self.assertEqual(self.http.get(self.path_url).json()["allowed_actions"], [])
@@ -176,6 +186,7 @@ class ManualRetryTests(JournalFixture):
         self.assertEqual(self.journal.latest(self.run_id, self.step.step_id).status, "UNKNOWN")
 
     def test_event_failure_rolls_back_release_and_authorization(self):
+        """记录重试事件失败时，步骤重新排队和允许再次执行的授权必须一起回滚。"""
         self.record_sdk_failure()
         before = self.store.get(self.run_id)
         self.db.execute("""CREATE TRIGGER reject_retry BEFORE INSERT ON workflow_outbox

@@ -146,6 +146,8 @@ flowchart TD
 
 ## 失败、重试与接管
 
+若验收详情显示 `ModuleNotFoundError`，先对照基线和候选 SHA 检查测试目录及依赖。修好环境并重启使用旧代码的 Worker 后，点击「重新验收」。该操作只排队独立验收，保留失败记录，不重新调用开发 Agent。通过后仍自动创建草稿 PR。详见 [AG-3 重验复盘与流程图](docs/reverification.md)。
+
 [Worker](src/agent_workflow/workflow/scheduling/runner.py) 先通过 `next_step()` 找候选。执行类步骤在领取前检查模型服务，`claim()` 在写事务中重新检查资格，领取后由心跳续租。最终提交会再次核对持有人、代次和租约。`run_once()` 返回 [WorkerOutcome](src/agent_workflow/workflow/execution/contracts.py)，其中 `COMPLETED` 表示这一步已提交，整张工单是否完成要看 `workflow_runs.status`。
 
 | 问题 | 应怎样处理 |
@@ -176,7 +178,15 @@ flowchart TD
 
 ## 查询任务模型用量
 
-打开任务详情的「模型用量与费用」，展开「费用明细」。`GET /api/tasks/{run_id}/cost` 与本目录的 `../.venv/bin/python -B -m agent_workflow.metering 2` 共用同一个报告器。先看 coverage，再看已知 Token 与按币种统计的费用。价格和时间口径见[计量文档](docs/metering.md)。
+打开任务详情的「模型用量与费用」，展开「费用明细」。`GET /api/tasks/{run_id}/cost` 与本目录的 `../.venv/bin/python -B -m agent_workflow.metering 4` 共用一个报告器。用量采集按执行尝试统计，计价按已知记录统计。任务失败也保留已知费用。
+
+[配置文件](config/application.toml) 已包含 DeepSeek Flash、V4 Pro 的人民币分时价。按原始事件时间匹配，金额为估算。更新规则后重启常驻 Worker，历史记录可通过[补价命令](docs/metering.md#reprice)单独处理。先检查缺口，再明确选择任务或全库。
+
+```sh
+../.venv/bin/python -B -m agent_workflow.metering check-prices
+../.venv/bin/python -B -m agent_workflow.metering reprice --all --dry-run
+../.venv/bin/python -B -m agent_workflow.metering reprice --run-id 4
+```
 
 ## 数据库时间格式
 

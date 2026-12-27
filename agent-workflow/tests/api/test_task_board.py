@@ -35,6 +35,7 @@ class TaskBoardTests(unittest.TestCase):
         return TaskReceipt.model_validate(result.json())
 
     def test_real_submission_snapshot_and_events(self):
+        """提交后可查询同一会话的待执行任务、首个步骤和提交事件，按游标增量读取不重复返回。"""
         self.assertEqual(self.http.get("/api/tasks").json()["items"], [])
         created = self.submit()
         self.assertEqual(created.status, WorkflowState.PENDING)
@@ -55,6 +56,7 @@ class TaskBoardTests(unittest.TestCase):
         self.assertEqual(self.http.get(path + "/events?after_seq=1").json(), [])
 
     def test_concurrent_retries_have_one_task_step_and_event(self):
+        """相同请求并发提交只创建一份任务、步骤和事件，同一请求号携带不同内容时报告冲突。"""
         with ThreadPoolExecutor(max_workers=2) as workers:
             first, second = [job.result() for job in [workers.submit(self.submit) for _ in range(2)]]
         self.assertEqual(first, second)
@@ -63,6 +65,7 @@ class TaskBoardTests(unittest.TestCase):
             self.assertEqual(self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 1)
 
     def test_failure_registering_event_rolls_back_task_and_step(self):
+        """初始提交事件写入失败时同步回滚任务和步骤，避免看板出现缺少动态的任务。"""
         # 临时库中人为拒绝最后一条写入，检验真实事务边界。
         self.db.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON workflow_outbox
                            BEGIN SELECT RAISE(ABORT, 'event rejected'); END""")
@@ -72,6 +75,7 @@ class TaskBoardTests(unittest.TestCase):
             self.assertEqual(self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
 
     def test_list_filters_and_pagination(self):
+        """看板按新到旧分页，支持关键词与状态联合筛选，列表不公开会话编号。"""
         old = self.submit()
         new = self.submit(title="测试接口", request_id="submit-2")
         first = TaskPage.model_validate(self.http.get("/api/tasks?limit=1").json())
@@ -85,6 +89,7 @@ class TaskBoardTests(unittest.TestCase):
         self.assertNotIn("session_id", second["items"][0])
 
     def test_wrong_repository_and_unknown_or_invisible_tasks(self):
+        """拒绝未登记仓库，隐藏不属于当前用户的任务，避免通过详情接口猜测任务是否存在。"""
         self.assertEqual(self.http.post("/api/tasks", json=self.form | {"repository": "https://github.com/another/repo.git"}).status_code, 403)
         created = self.submit()
         app.dependency_overrides[local_actor] = lambda: "different"
@@ -93,6 +98,7 @@ class TaskBoardTests(unittest.TestCase):
             self.assertEqual(self.http.get("/api/tasks/" + suffix).status_code, 404)
 
     def test_database_missing_never_triggers_runtime_creation(self):
+        """工作流库缺失时接口返回服务不可用，日志可定位异常，响应不泄露路径且不自动建库。"""
         other = self.path.with_name("missing.sqlite3")
         app.dependency_overrides[database_path] = lambda: other
         with self.assertLogs("agent_workflow.api.main", level="ERROR") as logs:

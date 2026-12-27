@@ -19,6 +19,8 @@ class TranscriptUnavailable(Exception):
 
 @dataclass(frozen=True, slots=True)
 class VisibleMessage:
+    """任务详情的一条可见消息。position 保留源记录顺序，call_id 关联工具请求和返回。"""
+
     position: int
     role: Literal["user", "assistant", "tool"]
     text: str
@@ -54,6 +56,7 @@ def _preview(text: str) -> str:
 
 def _safe_argument(value: object) -> object:
     """逐字段脱敏，避免一个 token 字段让同一条命令的其他参数也无法查看。"""
+    # 字典按键判断敏感项，列表逐个递归。嵌套对象中的密钥也要在转回展示文本前处理。
     if isinstance(value, dict):
         return {_redact(key): "[敏感内容已隐藏]" if _SECRET.search(key + "=") else _safe_argument(item)
                 for key, item in value.items()}
@@ -80,9 +83,11 @@ def _text_blocks(content: str | list[dict]) -> str:
 
 
 def _tool(position: int, call_id: str, name: str, content: object, *, result: bool) -> VisibleMessage:
+    """把工具请求映射为 assistant，把对应输出映射为 tool，保留共同的调用编号。"""
     # 两种 Harness 统一在这里生成展示文本，原始 SDK 消息始终留在服务端。
     if not re.fullmatch(r"[\w.:-]{1,128}", call_id) or _SECRET.search(call_id):
         raise ValueError("工具调用编号无效")
+    # 名称只用于展示，异常时可用通用名称。编号用于关联请求与返回，无法用占位符替换。
     if not re.fullmatch(r"[\w.:-]{1,128}", name) or _SECRET.search(name):
         name = "tool"
     if result:
@@ -93,6 +98,7 @@ def _tool(position: int, call_id: str, name: str, content: object, *, result: bo
 
 
 def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleMessage]:
+    """按归档顺序生成指定轮次的可见对话，只展示实际发生的工具事件。"""
     # 一条 assistant/message 里可能有多个工具请求。以真正的 tool/call 事件为准，
     # 通过 callId 配对并行返回的结果，不重复显示模型内容块里的 tool-call。
     calls: dict[str, str] = {}
@@ -107,6 +113,7 @@ def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleM
         elif kind == "tool/result":
             call_id = data["message"]["toolCallId"]
             output = _text_blocks(data["message"]["content"])
+            # 返回顺序可能与调用顺序相反。按编号取出并移除，孤立或重复的返回会触发读取错误。
             yield _tool(position, call_id, calls.pop(call_id), output, result=True)
         else:
             user = kind == "user/message"
@@ -120,6 +127,7 @@ def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleM
 
 
 def _local(ref: TurnReference) -> Iterator[VisibleMessage]:
+    """用外部会话编号和本地轮次 ID 精确读取一轮，工具文本统一在展示前脱敏。"""
     # 自研 SDK 是可选依赖，DeepSeek 部署不需要安装，也不需要连接自研会话库。
     from agent_harness import AgentHarness
 
@@ -134,6 +142,8 @@ def _local(ref: TurnReference) -> Iterator[VisibleMessage]:
 def read_messages(settings: WorkflowSettings, ref: TurnReference) -> list[VisibleMessage]:
     """只使用执行时的配置。缺失的历史可以为空，损坏的归档不能假装是空对话。"""
     try:
+        # 执行后系统默认配置可能已经切换，回放仍要查原记录指向的存储。
+        # 在 try 内用 list 消费生成器，确保最后一条损坏时也能统一报错，避免展示半截对话。
         profile = settings.profile(ref.harness_profile)
         if isinstance(profile, DeepSeekProfile):
             return list(_deepseek(profile, ref))

@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
-from ..metering import Coverage
+from ..metering import Coverage, PricingStatus, UsageStatus
 from ..workflow.domain.repository import Repository, branch
 
 from ..workflow.domain.entities import (
@@ -21,7 +21,7 @@ RunId = Annotated[int, Field(gt=0, description="任务编号，对应看板 Task
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
 CommitSha = Annotated[str, Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$",
                                  description="完整的小写提交 SHA，不能只传展示用的缩写")]
-Action = Literal["APPROVE", "REJECT", "RECONCILE", "RETRY"]
+Action = Literal["APPROVE", "REJECT", "RECONCILE", "RETRY", "REVERIFY"]
 
 
 class Command(BaseModel):
@@ -66,11 +66,20 @@ class RetryTask(VersionedCommand):
     """重试当前失败的执行步骤。步骤、尝试、权限和配置均由服务端从快照恢复。"""
 
 
-class DecideTask(VersionedCommand):
-    """审批时明确说明用户看到的候选和报告，以免旧页面批准新版本。"""
+class CandidateCommand(VersionedCommand):
+    """所有针对验收证据的命令均绑定弹窗里看到的版本、候选和报告。"""
 
     candidate_sha: CommitSha
-    report_id: Identifier = Field(description="本次查看的通过报告编号")
+    report_id: Identifier = Field(description="本次查看的验收报告编号")
+
+
+class ReverifyTask(CandidateCommand):
+    """重验原候选。请求不能指定测试命令、目录、分支或额外的修复次数。"""
+
+
+class DecideTask(CandidateCommand):
+    """审批时明确说明用户看到的候选和报告，以免旧页面批准新版本。"""
+
     decision: Decision = Field(description="批准或拒绝该候选")
     comment: str | None = Field(default=None, max_length=800, description="可选审批意见")
 
@@ -142,7 +151,12 @@ class CostSummaryView(BaseModel):
 
     coverage: Coverage
     attempt_count: int = Field(ge=0)
-    complete_attempts: int = Field(ge=0)
+    complete_attempts: int = Field(ge=0, description="已完整采集且已全部计价的尝试数，保留原口径")
+    usage_status: UsageStatus
+    collected_attempts: int = Field(ge=0, description="已完整采集的尝试数，分母为 attempt_count")
+    pricing_status: PricingStatus
+    priced_records: int = Field(ge=0, description="有价格快照的记录数，分母为 record_count")
+    missing_breakdown_records: int = Field(ge=0, description="未计价记录中缺少缓存拆分的条数")
     record_count: int = Field(ge=0, description="逐次调用明细和整轮汇总的合计行数")
     call_records: int = Field(ge=0, description="有逐次明细的模型调用次数")
     unpriced_records: int = Field(ge=0, description="已知用量中未计价的行数")
@@ -176,6 +190,8 @@ class ReportView(BaseModel):
     candidate_sha: CommitSha
     verdict: Verdict
     checks: list[CheckView]
+    created_at: int = Field(description="生成报告的 Unix 毫秒，区分同一候选的多次验收")
+    diagnosis: str | None = Field(default=None, description="旧报告的加载错误摘要，不含原始日志")
 
 
 class DeliveryView(BaseModel):
@@ -197,10 +213,12 @@ class TaskDetail(TaskCard):
     target_branch: str
     retries_left: int
     steps: list[StepView]
+    base_sha: CommitSha | None = Field(description="任务首次开发时固定的基线，未固定或不可读时为空")
     candidate_sha: CommitSha | None
     source_branch: str | None
     diff: str | None = Field(description="已脱敏的候选差异，不能返回任意文件地址")
     report: ReportView | None
+    previous_reports: list[ReportView] = Field(default_factory=list, description="同一候选最近五份历史报告")
     decision: Decision | None
     delivery: DeliveryView | None
     allowed_actions: list[Action] = Field(description="当前用户在这个版本上可以操作的按钮")

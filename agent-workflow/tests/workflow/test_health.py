@@ -42,6 +42,7 @@ class ModelProbeTests(unittest.TestCase):
                                    model="demo", timeout=90)
 
     def test_get_only_with_bounded_timeout(self):
+        """模型探测只向模型列表发起带超时限制的 GET 请求，不发起对话。"""
         self.get.return_value = httpx.Response(200, json={"data": [{"id": "demo"}]})
         self.assertTrue(self.probe().healthy)
         self.get.assert_called_once_with("https://example.invalid/v1/models",
@@ -49,11 +50,13 @@ class ModelProbeTests(unittest.TestCase):
                                          timeout=5.0, follow_redirects=False)
 
     def test_missing_credentials_do_not_send_requests(self):
+        """缺少 API 凭据时在本地返回不健康，避免发送无效的网络请求。"""
         os.environ.pop("PROBE_TEST_KEY")
         self.assertFalse(self.probe().healthy)
         self.get.assert_not_called()
 
     def test_error_responses_and_network_failures_are_safe_to_log(self):
+        """鉴权失败、限流和网络异常应区分可重试性，诊断信息不得包含密钥。"""
         for status in (301, 401, 403, 429, 503):
             with self.subTest(status=status):
                 self.get.return_value = httpx.Response(status, text="offline-secret")
@@ -70,6 +73,7 @@ class ModelProbeTests(unittest.TestCase):
                 self.assertNotIn("offline-secret", result.message)
 
     def test_bad_payload_and_unlisted_models_are_rejected(self):
+        """模型列表格式异常或找不到配置的模型 ID 时拒绝放行，并给出可用 ID 提示。"""
         for data in (None, {}, {"data": []}, {"data": [{}]}, {"data": [{"id": " "}]}, {"data": "demo"}):
             with self.subTest(data=data):
                 self.get.return_value = httpx.Response(200, json=data)
@@ -82,6 +86,7 @@ class ModelProbeTests(unittest.TestCase):
         self.assertIn("new-alias", result.message)
 
     def test_display_name_mismatch_stops_before_claim(self):
+        """把展示名误填为模型 ID 时，在领取前报告配置错误，保留原队列和步骤状态。"""
         # 即使列表接口正常，也不能把展示名、大小写近似的编号当成精确匹配。
         self.get.return_value = httpx.Response(200, json={"data": [
             {"id": "deepseek-flash", "name": "demo"}, {"id": "Demo"}, {"id": "bad\nheader"},
@@ -101,6 +106,7 @@ class ModelProbeTests(unittest.TestCase):
         executor.execute.assert_not_called()
 
     def test_cached_failure_keeps_probe_frames_without_request_or_response(self):
+        """探测超时命中失败缓存时仍可定位原异常栈，日志不泄露请求凭据。"""
         self.get.side_effect = httpx.ReadTimeout("offline-secret")
         failure = self.probe()
         fake = create_autospec(AgentExecutor, instance=True)
@@ -126,6 +132,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.executor = create_executor(self.settings, self.profile, lambda: 100)
 
     def test_deepseek_initialize_does_not_start_a_session(self):
+        """DeepSeek 初始化只检查本机环境，显式健康检查才探测服务，两者都不创建会话或数据库。"""
         with patch("agent_workflow.adapters.deepseek.DeepSeekHarness") as sdk, \
                 patch("agent_workflow.adapters.deepseek.resolve_bundled_launch_args") as resolve, \
                 patch("agent_workflow.adapters.deepseek.check_model_service", return_value=UP) as probe, \
@@ -142,6 +149,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertFalse(self.settings.database.exists())
 
     def test_local_uses_sdk_config_and_never_calls_model(self):
+        """自研执行器使用 SDK 的模型配置检查服务，会话库缺失时不自动建库，也不启动推理。"""
         config = harness_settings()
         session = replace(config.session, database=self.root / "session.db", storage="sqlite", auto_save=True)
         config = replace(config, session=session, model=replace(config.model, provider="deepseek",
@@ -163,6 +171,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             replace(executor, journal=ExecutionJournal(session.database)).initialize()
 
     def test_local_injected_model_never_probes_configured_service(self):
+        """注入本地模型后，健康检查不访问另一个配置的远端模型，也不调用模型决策。"""
         # 自研 SDK 可以直接使用调用者传入的离线模型。此时 TOML 中的服务不参与执行。
         config = harness_settings()
         session = replace(config.session, database=self.root / "session.db", storage="sqlite", auto_save=True)
@@ -181,6 +190,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             model.decide.assert_not_called()
 
     def test_disabling_automatic_checks_still_initializes_before_claim(self):
+        """关闭自动健康检查仍须在领取任务前初始化执行器，退出时释放资源。"""
         # 某些网关没有模型列表接口。关闭自动探测后，保留启动检查和正常竞争领取。
         prepare_database(self.settings.database)
         settings = replace(self.settings, default_profile=self.profile.name,
@@ -196,6 +206,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             self.assertEqual(fake.method_calls, [call.initialize(), call.close()])
 
     def test_manual_check_ignores_auto_switch_without_opening_queue(self):
+        """显式健康检查不受自动开关影响，失败时输出原因并以非零状态退出，全程不打开队列。"""
         # 即使没有任务库也能单独诊断模型服务。检查结束后进程用退出码表示是否可用。
         settings = replace(self.settings, default_profile=self.profile.name,
                            profiles={self.profile.name: replace(self.profile, health_check_enabled=False)})
@@ -220,6 +231,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 store.assert_not_called()
 
     def test_close_even_when_initialize_or_processing_raises(self):
+        """执行器初始化或处理步骤抛错时仍须关闭资源，初始化失败不能继续处理任务。"""
         # 普通启动会真实预检数据库。不要让这个测试依赖开发机的工作流库。
         prepare_database(self.settings.database)
         for failed_method in ("initialize", "run_once"):
@@ -238,6 +250,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
 
 class HealthMonitorTests(unittest.TestCase):
     def test_failure_does_not_claim_or_mutate_and_recovers_at_deadline(self):
+        """服务不可用期间保持任务未领取，到达复查时间后重新探测，恢复时首次领取代次为一。"""
         path = Path(self.enterContext(TemporaryDirectory())) / "queue.db"
         prepare_database(path)
         store = SQLiteWorkerStore(path)
@@ -264,6 +277,7 @@ class HealthMonitorTests(unittest.TestCase):
         self.assertEqual(executor.health_check.call_count, 2)
 
     def test_success_is_cached_for_one_executor_and_can_be_disabled(self):
+        """健康检查缓存只属于当前执行器，切换实例需要重新探测，关闭检查则跳过探测。"""
         clock = Mock(return_value=0.0)
         monitor = HealthMonitor(interval=30, clock=clock)
         first = create_autospec(AgentExecutor, instance=True)

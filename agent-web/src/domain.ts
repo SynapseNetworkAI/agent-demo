@@ -16,6 +16,7 @@ import {
   type TaskInput,
   type DecideTask,
   type ReconcileTask,
+  type ReverifyTask,
   type RetryTask,
 } from './contracts'
 
@@ -136,11 +137,12 @@ export class Task<T extends CardData = CardData> {
   }
 }
 
-export type Command = DecideTask | ReconcileTask | RetryTask
+export type Command = DecideTask | ReconcileTask | ReverifyTask | RetryTask
 
-// 三类命令的字段互斥。统一在这里确定弹窗文案和 API 路由需要的动作。
+// 审批也绑定候选 SHA，必须先判断 decision。弹窗和 HTTP 路由共用此处的动作。
 export function commandAction(command: Command): Action {
   if ('decision' in command) return command.decision
+  if ('candidate_sha' in command) return Action.Reverify
   if ('operation_id' in command) return Action.Reconcile
   return Action.Retry
 }
@@ -157,6 +159,12 @@ export class TaskDetail extends Task<DetailData> {
   allows(action: Action) {
     const t = this.data
     if (!t.allowed_actions.includes(action)) return false
+    if (action === Action.Reverify) {
+      // 只接受服务端认定的环境故障。详情轮询期间也不能把旧报告用于另一个提交。
+      return t.status === WorkflowState.Blocked && t.step_status === StepStatus.Failed &&
+        t.report !== null && t.report.verdict !== Verdict.Pass &&
+        t.report.candidate_sha === t.candidate_sha && !t.decision && !t.delivery
+    }
     if (action === Action.Retry) {
       // 失败列涵盖多个阶段。当前重试接口只能重排执行步骤，不能重发交付请求。
       const step = t.steps.at(-1)
@@ -189,11 +197,11 @@ export class TaskDetail extends Task<DetailData> {
     if (action === Action.Reconcile) {
       return { ...base, operation_id: this.data.delivery!.operation_id }
     }
-    return {
+    const candidate = {
       ...base,
-      decision: action,
       report_id: this.data.report!.report_id,
       candidate_sha: this.data.report!.candidate_sha,
     }
+    return action === Action.Reverify ? candidate : { ...candidate, decision: action }
   }
 }

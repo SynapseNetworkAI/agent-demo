@@ -156,6 +156,7 @@ class RuntimeTests(unittest.TestCase):
         return http, run_id, requests, db, profile, endpoint
 
     def test_first_rejection_manual_retry_and_fresh_claim(self):
+        """首步被拒后重复提交同一人工重试只排队一次，再次领取使用新代次并保留两次执行记录。"""
         http, run_id, requests, db, _, _ = self.start_board(reject_first=True)
         url = f"/api/tasks/{run_id}"
         with self.assertLogs("agent_workflow.workflow.worker", level="WARNING") as logs:
@@ -179,6 +180,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(http.get(url).json()["allowed_actions"], [])
 
     def test_http_submit_run_once_and_resume_after_restart(self):
+        """通过接口提交任务并运行后，重启可恢复原会话进入第二轮，空队列不触发额外模型请求。"""
         http, run_id, requests, db, profile, endpoint = self.start_board()
         main([])  # 正常的队列查询和领取，不指定任务号。
         self.assertEqual(requests[0], ("GET", "/models"))
@@ -221,7 +223,7 @@ class RuntimeTests(unittest.TestCase):
                          (10, 1, 11))
 
     def test_official_runtime_writes_code_then_tests_in_separate_checkouts(self):
-        """HTTP 受理后连续调度两步，模型端回放工具指令，其余使用真实 SDK、工作区和 Git。"""
+        """开发和测试在独立目录依次提交后进入验收，回看两轮工具消息不会再次调用模型。"""
         zstd = shutil.which("zstd")
         http, run_id, requests, db, profile, _ = self.start_board(edit_files=True)
         origin = db.parent / "example"

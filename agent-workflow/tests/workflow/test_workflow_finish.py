@@ -68,6 +68,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.run_id), after)
 
     def test_stale_or_expired_ticket_cannot_publish_a_candidate(self):
+        """过期或已被替换的票据不能把原 Worker 的候选提交登记到任务中。"""
         self.confirm_turn(self.result)
         before = self.store.get(self.run_id)
         for change in (dict(owner="B"), dict(epoch=2), dict(run_version=1), dict(lease_until=5002)):
@@ -79,6 +80,7 @@ class FinishTests(unittest.TestCase):
         self.assertTrue(self.store.finish(self.ticket, now=5000, result=self.result))
 
     def test_patch_needs_a_confirmed_turn_for_this_execution(self):
+        """提交代码候选必须有本次执行已确认的轮次凭据，不能借用其他步骤的回执。"""
         with self.assertRaisesRegex(ValueError, "轮次凭据"):
             self.store.finish(self.ticket, now=4000, result=self.result)
         self.confirm_turn(self.result)
@@ -89,6 +91,7 @@ class FinishTests(unittest.TestCase):
         self.assertIsNone(self.store.get(self.run_id).candidate)
 
     def test_invalid_evidence_cannot_advance_the_task(self):
+        """无效的候选或执行证据不能推进任务状态，也不能产生后续步骤。"""
         self.confirm_turn(self.result)
         before = self.store.get(self.run_id)
         for invalid in (
@@ -106,6 +109,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.run_id), before)
 
     def test_concurrent_finish_only_one_commits(self):
+        """两个持有人同时尝试完成同一步骤时，仅允许一份结果提交成功。"""
         self.confirm_turn(self.result)
         barrier = Barrier(2)
 
@@ -121,6 +125,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual((after.run.version, after.last_seq, len(after.steps)), (3, 3, 2))
 
     def test_event_failure_rolls_back_candidate_and_next_step(self):
+        """写入完成事件失败时，新增候选和下一步调度都必须回滚。"""
         self.confirm_turn(self.result)
         before = self.store.get(self.run_id)
         # 故意让最后一条 SQL 失败，前面已经成功的 INSERT 和 UPDATE 都应撤销。
@@ -134,6 +139,7 @@ class FinishTests(unittest.TestCase):
         self.assertTrue(self.store.finish(self.ticket, now=4001, result=self.result))
 
     def test_repair_keeps_previous_candidate_and_does_not_spend_another_retry(self):
+        """修复产生新候选后保留旧版本记录，完成修复本身不重复扣减修复机会。"""
         self.confirm_turn(self.result)
         self.store.finish(self.ticket, now=4000, result=self.result)
         # 单测只关注修复事务。将后续步骤设置为已扣减预算的修复，完整流程由交付集成测试覆盖。

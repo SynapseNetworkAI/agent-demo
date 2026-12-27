@@ -52,6 +52,7 @@ class LegacyRetryTests(JournalFixture):
         self.archive.write_bytes(subprocess.check_output(["zstd", "-qc"], input=raw.encode()))
 
     def test_verify_then_recheck_on_post_and_preserve_the_pause_event(self):
+        """查看旧任务只核实重试资格，提交时重新检查归档，授权成功后仍保留原暂停事件。"""
         self.write_events()
         detail = self.http.get(self.url).json()
         self.assertEqual(detail["allowed_actions"], ["RETRY"])
@@ -67,6 +68,7 @@ class LegacyRetryTests(JournalFixture):
                          ["STEP_PAUSED", "MANUAL_RETRY"])
 
     def test_missing_corrupt_or_different_session_never_grants_a_retry(self):
+        """旧归档丢失、损坏或来自其他会话时不提供重试入口，直接提交重试也会被拒绝。"""
         self.assertEqual(self.http.get(self.url).json()["allowed_actions"], [])
         self.archive.write_bytes(b"bad")
         self.assertEqual(self.http.get(self.url).json()["allowed_actions"], [])

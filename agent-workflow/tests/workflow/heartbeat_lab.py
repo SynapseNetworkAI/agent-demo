@@ -89,6 +89,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
             thread.join(TIMEOUT)
 
     def test_stop_before_first_tick_returns_original_ticket(self):
+        """首次心跳前任务已完成时，停止线程后可用仍有效的原票据提交，不需要额外续租。"""
         # 第一个断点。短任务在首次等待期间结束，不能为了收尾再续租一次。
         heartbeat = self.make_heartbeat()
         heartbeat.start()
@@ -100,6 +101,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.store.renew.assert_not_called()
 
     def test_invalid_interval_is_rejected_before_start(self):
+        """无效的心跳间隔必须在启动线程前被拒绝，避免空转或错过续租期限。"""
         # 周期为零会空转。等到租期结束才发第一次心跳已经太晚。
         # 不让错误实现真的启动一个零间隔循环。
         self.enterContext(patch.object(LeaseHeartbeat, "_renew_loop"))
@@ -112,6 +114,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.store.renew.assert_not_called()
 
     def test_start_twice_cannot_replace_running_thread(self):
+        """同一个心跳对象重复启动时不能替换正在运行的线程，避免多线程争用同一票据。"""
         # 第二次 start 不能覆盖第一次的线程句柄，否则 stop 无法回收原线程。
         heartbeat = self.make_heartbeat()
         heartbeat.start()
@@ -123,6 +126,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.assertFalse(first.is_alive())
 
     def test_clock_error_before_renew_must_not_return_old_ticket(self):
+        """续租前读取时钟失败时不能退回旧票据，主线程应获知心跳故障。"""
         # 读取当前时间时已经失败，不能拿旧时间续租，也不能把原票据交回主线程。
         heartbeat = self.make_heartbeat(11_125)
         failed = Event()
@@ -141,6 +145,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.assertFalse(self.signal.thread.is_alive())
 
     def test_clock_error_during_stop_prevents_submission(self):
+        """停止心跳时无法获取当前时间就不能证明租约有效，必须阻止结果提交。"""
         # 正常唤醒后还要检查票据是否到期。时钟不可用时必须保守地拒绝提交。
         heartbeat = self.make_heartbeat()
         heartbeat.start()
@@ -153,6 +158,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.store.renew.assert_not_called()
 
     def test_two_ticks_use_latest_ticket_and_fresh_time(self):
+        """连续两次续租分别读取当前时间，第二次使用上次续租返回的最新票据。"""
         # 改变时间参数，检查循环确实使用传入的 policy。第二次必须拿到第一次的返回值。
         self.policy = LeasePolicy(ttl_ms=45_000, renew_interval_ms=2_500)
         self.ticket = replace(self.ticket, lease_until=46_125)
@@ -171,6 +177,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.assertFalse(self.signal.thread.is_alive())
 
     def test_stop_waits_for_an_inflight_renewal(self):
+        """停止时若续租写入已经开始，必须等待写入结束并返回更新后的票据。"""
         # 模拟数据库正在写入，只有 stop 发出停止信号后才允许这次 renew 返回。
         # 若主线程提前读票据，会拿到旧的 31_125，正确结果应为 41_125。
         entered = Event()
@@ -235,12 +242,15 @@ class LeaseHeartbeatTests(unittest.TestCase):
         ])
 
     def test_lost_lease_exits_without_reclaiming(self):
+        """续租被拒绝后线程主动退出，不能自行重新领取或交回上一张仍在有效期内的票据。"""
         self.check_lost(None)
 
     def test_database_error_prevents_submission(self):
+        """续租写库异常时阻止提交，主线程能够定位子线程异常来源，日志隐藏敏感细节。"""
         self.check_lost(sqlite3.OperationalError("模拟数据库不可用"))
 
     def test_ticket_expires_while_stopping(self):
+        """等待停止期间恰好到期的原票据应作废，不能在关闭时补一次续租。"""
         heartbeat = self.make_heartbeat()
         heartbeat.start()
         self.assertTrue(self.signal.parked.wait(TIMEOUT))
@@ -249,6 +259,7 @@ class LeaseHeartbeatTests(unittest.TestCase):
         self.store.renew.assert_not_called()
 
     def test_sqlite_finish_accepts_only_the_last_ticket(self):
+        """真实数据库只接受最后一张续租票据，旧票据不能完成同一步骤。"""
         # 用真实 SQLite 衔接上一项练习。在旧票据仍未到期时提交，排除时间过期这个原因。
         path = Path(self.enterContext(TemporaryDirectory())) / "heartbeat.sqlite3"
         prepare_database(path)
@@ -297,12 +308,14 @@ class RunnerHeartbeatTests(unittest.TestCase):
         self.trace.attach_mock(self.store.finish, "finish")
 
     def test_no_claim_does_not_create_heartbeat(self):
+        """没有领取到任务时不创建心跳线程，避免无任务的后台续租。"""
         self.claim.return_value = WorkerOutcome.IDLE
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
         self.factory.assert_not_called()
         self.assertEqual(self.trace.mock_calls, [])
 
     def test_finish_uses_latest_ticket_and_new_time(self):
+        """业务完成后先停止心跳，再使用最新票据和重新读取的时间提交结果。"""
         # stop 可能需要等一次写事务。让时钟在此时跳过原租约的到期点。
         def stopped():
             self.clock.return_value = 35_000
@@ -318,12 +331,14 @@ class RunnerHeartbeatTests(unittest.TestCase):
         ])
 
     def test_lost_lease_skips_finish_even_with_a_result(self):
+        """即使业务结果已返回，停止心跳时发现失租也必须放弃提交。"""
         self.heartbeat.stop.return_value = None
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)
         self.assertEqual(self.trace.mock_calls, [call.start(), call.process(self.work), call.stop()])
         self.store.finish.assert_not_called()
 
     def test_interruption_still_stops_before_saving_pause(self):
+        """SDK 中断时先收回心跳线程，再以最新票据提交暂停原因。"""
         # 适配器能识别的中断仍按原设计请求暂停，只有最新票据才允许提交。
         self.process.side_effect = ExecutionInterrupted("SDK 返回结果不确定")
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
@@ -334,6 +349,7 @@ class RunnerHeartbeatTests(unittest.TestCase):
         ])
 
     def test_unexpected_error_stops_and_propagates(self):
+        """未预期的业务异常仍须停止心跳，即使已失租也要向调用方传递原异常。"""
         # 即使 stop 告知失租，也不能用 finally 中的 return 吞掉业务代码异常。
         self.process.side_effect = ValueError("步骤参数不合法")
         self.heartbeat.stop.return_value = None
@@ -343,6 +359,7 @@ class RunnerHeartbeatTests(unittest.TestCase):
         self.store.finish.assert_not_called()
 
     def test_finish_can_still_reject_the_ticket(self):
+        """停止心跳后到实际提交前仍可能丢失租约，数据库拒绝时返回失租结果。"""
         # 停止心跳与提交之间仍有时间差，是否提交成功最终由数据库决定。
         self.store.finish.return_value = False
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)

@@ -46,6 +46,7 @@ class SnapshotTests(unittest.TestCase):
         self.store.finish.assert_not_called()
 
     def test_inconsistent_snapshot_raises_data_error(self):
+        """领取后的任务与步骤快照不一致时抛出数据异常，避免按错误状态调度。"""
         snap = self.work.snapshot
         for detail, snapshot in (
             ("缺少任务快照", None),
@@ -59,6 +60,7 @@ class SnapshotTests(unittest.TestCase):
                 self.assertIn("run_id=17", str(caught.exception))
 
     def test_wrong_ticket_identity_is_not_a_race(self):
+        """票据身份与领取请求不符属于数据异常，不能当成普通的并发竞争。"""
         # 数据库中当前 owner 可能已改变。刚返回给 A 的票据自身却必须写着 A。
         for changed in ({"run_id": 99}, {"step_id": "execute-2"}, {"owner": "B"}):
             with self.subTest(changed=changed):
@@ -67,11 +69,13 @@ class SnapshotTests(unittest.TestCase):
                     self.runner.run_once("A")
 
     def test_newer_snapshot_means_the_lease_was_lost(self):
+        """快照显示另一名 Worker 已取得更高代次的租约，原持有人应停止分派业务。"""
         current = replace(self.work.step, owner="B", epoch=2)
         self.store.get.return_value = replace(self.work.snapshot, steps=(current,))
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.LEASE_LOST)
 
     def test_database_fault_is_not_an_empty_queue(self):
+        """查询队列遇到数据库故障时必须传播错误，不能把查询失败当作空队列。"""
         self.store.next_step.side_effect = sqlite3.OperationalError("模拟缺表")
         with self.assertRaises(sqlite3.OperationalError):
             self.runner.run_once("A")
@@ -79,6 +83,7 @@ class SnapshotTests(unittest.TestCase):
         self.executor.health_check.assert_not_called()
 
     def test_stop_error_forbids_finish_even_if_process_returned(self):
+        """即使已取得业务结果，停止心跳时发生系统故障也不得提交步骤。"""
         with patch.object(DefaultWorkflowRunner, "_process"), \
                 patch.object(LeaseHeartbeat, "start"), \
                 patch.object(LeaseHeartbeat, "stop", side_effect=LeaseRenewalError("读时钟失败")):
@@ -86,6 +91,7 @@ class SnapshotTests(unittest.TestCase):
                 self.runner.run_once("A")
 
     def test_cleanup_error_does_not_mask_programming_error(self):
+        """处理过程和清理心跳同时出错时，仍能定位原始业务代码异常。"""
         original = TypeError("处理阶段类型错误")
         with patch.object(DefaultWorkflowRunner, "_process", side_effect=original), \
                 patch.object(LeaseHeartbeat, "start"), \
@@ -98,6 +104,7 @@ class SnapshotTests(unittest.TestCase):
 
 class WorkerCommandTests(unittest.TestCase):
     def test_missing_key_exits_one_but_empty_queue_exits_zero(self):
+        """启动时缺少模型凭据以失败状态退出，正常扫描到空队列则成功退出。"""
         # 复现曾经被误报为空闲的故障。让真正的 Python 子进程给出退出码，绝不继承真实密钥。
         root = Path(self.enterContext(TemporaryDirectory()))
         config = root / "application.toml"
@@ -141,6 +148,7 @@ request_timeout_seconds = 10
                 self.assertEqual(store.get(run_id), before)
 
     def test_config_and_database_errors_are_reported_once_without_raw_sql(self):
+        """配置或数据库故障在命令入口只报告一次，日志中不能泄露原始 SQL。"""
         for failure in (ConfigurationError("请检查配置"), sqlite3.OperationalError("敏感 SQL 内容")):
             with self.subTest(failure=type(failure)), \
                     patch("agent_workflow.workflow.worker.get_settings", side_effect=failure), \
@@ -155,6 +163,7 @@ request_timeout_seconds = 10
             self.assertNotIn("敏感 SQL 内容", messages.output[0])
 
     def test_database_failure_shows_failing_column_and_caller_without_sql_text(self):
+        """数据库缺列时日志保留出错列和调用位置，排查问题无需暴露完整查询语句。"""
         # 真实 SQLite 抛出 no such column，模拟旧版 next_step 查询。日志不能带出 SQL 其他部分。
         def read_queue():
             with closing(sqlite3.connect(":memory:")) as db:
@@ -171,6 +180,7 @@ request_timeout_seconds = 10
         self.assertNotIn("secret-value", message)
 
     def test_heartbeat_error_keeps_both_stacks_without_leaking_the_raw_cause(self):
+        """心跳异常同时保留子线程和主线程的调用位置，不公开底层敏感异常正文。"""
         # 心跳线程捕获底层异常，stop 在主线程用 raise ... from 重新关联。
         def renew():
             raise sqlite3.OperationalError("private-sql-content")
@@ -203,6 +213,7 @@ class PollingWorkerTests(unittest.TestCase):
         self.stop = Mock(spec=Event)
 
     def test_only_idle_or_conflict_or_lost_waits(self):
+        """轮询仅在空闲、领取冲突或失租后等待，排好重试后立即寻找其他任务。"""
         # 分开断言每种结果。重试时间已写入队列，Worker 应立即寻找其他可做的步骤。
         waiting = {WorkerOutcome.IDLE, WorkerOutcome.CLAIM_CONFLICT, WorkerOutcome.LEASE_LOST}
         for outcome in WorkerOutcome:
@@ -216,6 +227,7 @@ class PollingWorkerTests(unittest.TestCase):
                 self.assertEqual(self.stop.wait.call_args_list, [call(0.25)] if outcome in waiting else [])
 
     def test_invalid_wait_time_or_legacy_return_cannot_spin(self):
+        """不合法的等待间隔或旧版布尔返回值应立即报错，防止 Worker 陷入无等待循环。"""
         for value in (0, -1, True, 0.1):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 replace(self.worker, error_wait_ms=value)
@@ -226,6 +238,7 @@ class PollingWorkerTests(unittest.TestCase):
                 self.worker.run_forever(self.stop)
 
     def test_retryable_probe_and_busy_database_back_off_until_stopped(self):
+        """探测限流或数据库短暂繁忙时记录原因并按错误间隔退避，等待期间允许停止。"""
         busy = sqlite3.OperationalError("模拟写锁竞争")
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
         self.stop.is_set.side_effect = [False, False, True]
@@ -238,6 +251,7 @@ class PollingWorkerTests(unittest.TestCase):
         self.assertEqual(self.stop.wait.call_args_list, [call(2.0), call(2.0)])
 
     def test_permanent_failure_is_never_an_idle_loop(self):
+        """永久配置错误、数据损坏或代码异常直接向上抛出，不能反复当作空队列等待。"""
         for failure in (ExecutorUnavailableError("HTTP 401"), sqlite3.OperationalError("缺表"),
                         LeaseRenewalError("心跳失败"), WorkflowDataError("任务缺失"), TypeError("代码错误")):
             with self.subTest(failure=type(failure)):

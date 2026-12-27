@@ -35,6 +35,7 @@ class WorkerStoreInitTests(unittest.TestCase):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "tasks.sqlite3"
 
     def test_default_supports_only_execute_without_creating_database(self):
+        """默认 Worker 只处理执行步骤，构造存储对象不会自行创建数据库。"""
         store = SQLiteWorkerStore(self.path)
 
         self.assertEqual(store.path, self.path)
@@ -57,11 +58,13 @@ class WorkerStoreInitTests(unittest.TestCase):
         self.assertEqual(snapshot.steps[0].step_id, "execute-1")
 
     def test_rejects_empty_supported_kinds(self):
+        """未声明任何可执行步骤类型时拒绝构造 Worker 存储，避免启动后永远空转。"""
         # 空集合会让 Worker 永远查不到工作，应该在启动时就暴露配置错误。
         with self.assertRaises(ValueError):
             SQLiteWorkerStore(self.path, supported_kinds=())
 
     def test_supports_all_implemented_handlers(self):
+        """显式配置多种步骤类型时，允许选择所有已提供处理器的类型。"""
         # 显式能力列表支持把测试和交付分配到单独的进程。
         for kinds in (
             (StepKind.VERIFY,),
@@ -137,6 +140,7 @@ class NextStepTests(unittest.TestCase):
         self.assertIs(actual.status, expected.status)
 
     def test_empty_queue_returns_none(self):
+        """队列中没有可领取步骤时返回空结果，由上层决定是否等待。"""
         self.assertIsNone(self.worker.next_step(now=1000))
 
     def test_two_workers_can_read_the_same_step_without_claiming_it(self):
@@ -154,6 +158,7 @@ class NextStepTests(unittest.TestCase):
         self.assertEqual(self.tasks.events(run_id, after_seq=0, limit=20), events)
 
     def test_skips_unsupported_kinds_before_taking_one_row(self):
+        """先过滤当前 Worker 不支持的步骤，再选择最早的可执行候选，避免被队首阻塞。"""
         # 特意只改变步骤类型，保留可执行的任务阶段，单独检查 supported_kinds 过滤。
         # 若先取队首再判断类型，就会漏掉排在后面的可执行任务。
         for kind in (StepKind.VERIFY, StepKind.DELIVER, StepKind.RECONCILE):
@@ -164,6 +169,7 @@ class NextStepTests(unittest.TestCase):
         self.assert_candidate(available)
 
     def test_skips_pending_step_of_blocked_task(self):
+        """任务已受阻时，即使还留有待执行步骤也不能再次被领取。"""
         # 即使步骤表里还残留 PENDING，需要人工介入的任务也不能自动恢复。
         run_id = submit_task(self.tasks, "blocked", now=10)
         with self.db:
@@ -196,6 +202,7 @@ class NextStepTests(unittest.TestCase):
                 self.assertIsNone(self.worker.next_step(now=1000))
 
     def test_finished_steps_are_not_candidates(self):
+        """成功或失败的终态步骤不参与候选扫描，不能被当成未处理任务。"""
         # 保留 EXECUTING 阶段，避免仅靠任务阶段过滤就碰巧通过测试。
         for status in (StepStatus.SUCCEEDED, StepStatus.FAILED):
             run_id = submit_task(self.tasks, status.value, now=10)
@@ -206,6 +213,7 @@ class NextStepTests(unittest.TestCase):
         self.assertIsNone(self.worker.next_step(now=1000))
 
     def test_pending_repair_is_eligible_even_with_no_retries_left(self):
+        """修复步骤已排队时即使剩余修复次数为零，仍允许执行这次已分配的修复。"""
         # 验收失败时已扣掉最后一次修复机会。execute-2 正是这次获准的修复工作。
         run_id = submit_task(self.tasks, "repair", now=10)
         with self.db:
@@ -217,6 +225,7 @@ class NextStepTests(unittest.TestCase):
         self.assert_candidate(run_id, "execute-2")
 
     def test_lease_expires_exactly_at_deadline_without_changing_owner(self):
+        """恰好到期的运行中步骤可以被查询到，但查询本身不会改变租约持有人。"""
         run_id = submit_task(self.tasks, "expiry", now=10)
         self.mark_running(run_id)
         before = self.tasks.get(run_id)
@@ -228,6 +237,7 @@ class NextStepTests(unittest.TestCase):
         self.assertEqual(self.tasks.get(run_id), before)
 
     def test_running_step_blocks_only_its_own_task(self):
+        """同一任务的运行中步骤会阻止本任务其他步骤，其他任务仍可调度。"""
         busy = submit_task(self.tasks, "busy", now=10)
         self.mark_running(busy)
         self.add_pending_step(busy, "execute-2", created_at=20)
@@ -238,6 +248,7 @@ class NextStepTests(unittest.TestCase):
         self.assert_candidate(free)
 
     def test_expired_step_takes_precedence_over_its_pending_sibling(self):
+        """同任务同时存在到期步骤和待执行步骤时，优先接管已到期的原步骤。"""
         # 人工制造一条更早的待执行记录，避免错误实现仅靠排序也能选中到期的原步骤。
         run_id = submit_task(self.tasks, "recover", now=10)
         self.add_pending_step(run_id, "execute-2", created_at=20)
@@ -245,6 +256,7 @@ class NextStepTests(unittest.TestCase):
         self.assert_candidate(run_id, "execute-2", now=30000)
 
     def test_orders_by_step_creation_time_before_run_id(self):
+        """调度顺序先比较步骤创建时间，较早创建的步骤优先于任务编号较小的步骤。"""
         first = submit_task(self.tasks, "first", now=10)
         second = submit_task(self.tasks, "second", now=20)
         # 第一张卡创建较早，但它的步骤较晚入队。排序必须取步骤表的时间。
@@ -254,6 +266,7 @@ class NextStepTests(unittest.TestCase):
         self.assert_candidate(second)
 
     def test_equal_times_use_run_id_then_step_id(self):
+        """创建时间相同时按任务号、步骤号稳定排序，保证多次查询结果一致。"""
         # 三条候选的入队时间相同。先比较 run_id，再按 step_id 排序，不能依赖插入顺序。
         first = submit_task(self.tasks, "tie-1", now=10)
         submit_task(self.tasks, "tie-2", now=20)
@@ -281,6 +294,7 @@ class ClaimTests(unittest.TestCase):
         return self.store.events(self.run_id, after_seq=0, limit=10)
 
     def test_two_workers_read_one_candidate_but_only_one_gets_a_lease(self):
+        """两个 Worker 都能读到同一个候选，但只有一方能取得有效租约并登记领取事件。"""
         # 让两个线程先查到同一条 PENDING，再同时尝试写入。等待点不能放在写锁内部。
         ready = Barrier(2, timeout=5)
 
@@ -303,6 +317,7 @@ class ClaimTests(unittest.TestCase):
                          [(1, "SUBMITTED", 1), (2, "CLAIMED", 2)])
 
     def test_only_expired_original_can_be_reclaimed(self):
+        """到期前不得接管，到期后也只能领取原步骤，不能跳到同任务的其他待执行步骤。"""
         self.store.claim(self.run_id, "execute-1", "A", now=10, ttl=100)
         with self.db:
             self.db.execute("""
@@ -316,6 +331,7 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual([e.event_type for e in self.events()], ["SUBMITTED", "CLAIMED", "STEP_RECLAIMED"])
 
     def test_repair_keeps_executing_without_repeating_claimed(self):
+        """领取修复步骤时任务仍处于执行中，记录步骤领取事件，不重复触发首次任务领取。"""
         with self.db:
             self.db.execute("UPDATE workflow_runs SET status='EXECUTING', retries_left=0 WHERE run_id=?",
                             (self.run_id,))
@@ -332,6 +348,7 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(self.events()[-1].event_type, "STEP_CLAIMED")
 
     def test_claim_checks_eligibility_again_after_query(self):
+        """读到候选后若任务状态变化，领取事务重新判断资格，不能直接相信旧快照。"""
         step = self.store.next_step(now=10)
         with self.db:
             self.db.execute("UPDATE workflow_runs SET status='BLOCKED' WHERE run_id=?", (self.run_id,))
@@ -340,12 +357,14 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.run_id), before)
 
     def test_invalid_owner_or_duration_cannot_claim(self):
+        """持有人标识或租约时长非法时拒绝领取，避免产生无法管理的租约。"""
         for owner, ttl in ((" ", 10), ("A", 0), ("A", -1)):
             with self.subTest(owner=owner, ttl=ttl), self.assertRaises(ValueError):
                 self.store.claim(self.run_id, "execute-1", owner, now=10, ttl=ttl)
         self.assertEqual(len(self.events()), 1)
 
     def test_missed_run_update_rolls_back_the_step(self):
+        """更新任务记录没有命中时，同一事务中的步骤领取也必须回滚。"""
         # 让第二次 UPDATE 命中零行。返回 None 之前必须撤销已写入的步骤租约。
         before = self.store.get(self.run_id)
         with self.db:
@@ -357,6 +376,7 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(self.store.get(self.run_id), before)
 
     def test_failed_event_insert_rolls_back_step_and_task(self):
+        """领取事件插入失败时同步撤销任务和步骤变更，避免留下没有事件记录的租约。"""
         before = self.store.get(self.run_id)
         # 人为让第三次写入失败。前两次 UPDATE 必须一起回滚，并向上抛出真实数据库异常。
         with self.db:

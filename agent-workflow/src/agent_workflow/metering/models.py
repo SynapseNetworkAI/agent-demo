@@ -40,6 +40,23 @@ class UsageConflict(ValueError):
     """同一执行尝试的计量范围或已确认事实冲突，调用方不能覆盖旧凭据。"""
 
 
+class UsageStatus(StrEnum):
+    """采集完整度的分母是已登记的执行尝试，与是否查到单价无关。"""
+
+    COMPLETE = "COMPLETE"  # 每次尝试的应有条数均已确认且收到相应明细，含已确认零消耗。
+    PARTIAL = "PARTIAL"    # 收到部分明细，或某些尝试的范围未知。
+    UNKNOWN = "UNKNOWN"    # 没有可核实的用量证据。
+
+
+class PricingStatus(StrEnum):
+    """只评价已经收到的记录。已知记录全部定价也不能证明用量采集完整。"""
+
+    PRICED = "PRICED"
+    PARTIAL = "PARTIAL"
+    UNPRICED = "UNPRICED"
+    UNKNOWN = "UNKNOWN"  # 无记录时没有计价分母，包括确认零请求的情况。
+
+
 class Coverage(StrEnum):
     """任务模型费用的完整性，和工作流是否成功交付互相独立。"""
 

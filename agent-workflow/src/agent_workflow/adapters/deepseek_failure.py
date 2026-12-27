@@ -26,6 +26,7 @@ def _first_request_rejected(events: Sequence[dict], error: dict) -> bool:
     """
     metadata = {"agent/inbox/spliced", "system/message", "user/message", "request/header",
                 "request/context", "session/title"}
+    # 只剔除已知的准备事件。保留原有顺序，后面的精确匹配会拒绝额外的模型响应和工具调用。
     core = [e for e in events if e.get("type") not in metadata]
     if [e.get("type") for e in core] != [
         "turn/start", "step/start", "assistant/attempt", "step/end", "turn/end",
@@ -34,11 +35,13 @@ def _first_request_rejected(events: Sequence[dict], error: dict) -> bool:
     data = [e.get("data") for e in core]
     if not all(isinstance(item, dict) for item in data):
         return False
+    # 即使事件类型和顺序相符，也要排除跨轮拼接，以及第一步已成功、第二步才被拒绝的情况。
     turn = data[0].get("turn")
     if type(turn) is not int or turn < 1 or any(item.get("turn") != turn for item in data):
         return False
     if any(item.get("step") != 1 for item in data[1:4]):
         return False
+    # 流里只能有一条失败结束记录，且原因须与整轮终态一致。出现部分输出就无法证明首步被拒。
     match data[2].get("stream"):
         case [{"type": "chunk", "chunk": {"type": "finish", "reason":
               {"kind": "error", "failure": failure}}}]:
@@ -74,6 +77,7 @@ def describe_failure(events: Sequence[dict], finish_reason: str, model: str) -> 
         return AttemptFailure(status=AttemptStatus.FAILED, error_code=AttemptErrorCode.SDK_REJECTED,
                               error_message=message, finish_reason=finish)
 
+    # 超时只解释了为何失去回执。工具可能已经修改文件，保留 UNKNOWN 让恢复流程核实副作用。
     timed_out = finish == "timeout" or code == "TIMEOUT"
     return AttemptFailure(status=AttemptStatus.UNKNOWN,
                           error_code=AttemptErrorCode.TIMEOUT if timed_out else AttemptErrorCode.INTERRUPTED,

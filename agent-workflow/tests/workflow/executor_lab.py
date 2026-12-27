@@ -47,6 +47,7 @@ class AdapterTests(unittest.TestCase):
                                             candidates=self.reader, journal=self.journal, now_ms=lambda: 50)
 
     def test_forwards_prompt_and_session_then_attaches_verified_candidate(self):
+        """首次执行时将工作区和业务输入交给自研 SDK，登记外部会话并返回独立核实的提交。"""
         result = self.executor.execute(RUN, EXECUTE, prompt="检查边界")
         self.harness.start_session.assert_called_once_with(workspace=self.workspace)
         self.harness.resume_session.assert_not_called()
@@ -56,6 +57,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result, AgentResult(turn_id="t2", answer="检查完毕", candidate=CANDIDATE))
 
     def test_no_reader_or_workspace_does_not_turn_text_into_a_commit(self):
+        """恢复会话后即使回答中带有提交信息，缺少 Git 取证也只能返回文本和空候选。"""
         answer = "已提交 " + "a" * 40
         self.handle.run.return_value = replace(self.result, final_response=answer)
         run = replace(RUN, external_session_id="sdk-17")
@@ -65,6 +67,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result, AgentResult(turn_id="t2", answer=answer, candidate=None))
 
     def test_local_metering_uses_one_turn_for_multiple_model_calls(self):
+        """一轮包含多次模型请求时只登记一份整轮用量，缺少输入拆分时保持未计价。"""
         self.handle.run.return_value = replace(
             self.result, model_calls=4, usage=TokenUsage(input_tokens=13, output_tokens=2, total_tokens=15))
         recorder = create_autospec(UsageRecorder, instance=True)
@@ -81,6 +84,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual((usage.source_call_id, usage.total_tokens, usage.charge), ("@turn", 15, None))
 
     def test_wrong_session_or_blank_turn_stops_before_candidate_lookup(self):
+        """SDK 返回错误会话或无有效轮次标识时立即中断，不查候选也不确认成功。"""
         for invalid, reason in (
             (replace(self.result, session_id=RUN.session_id), "会话编号"),
             (replace(self.result, turn_id="  "), "轮次编号"),
@@ -95,6 +99,7 @@ class AdapterTests(unittest.TestCase):
                 self.journal.complete.assert_not_called()
 
     def test_sdk_failure_is_not_retried_or_reported_as_a_candidate(self):
+        """SDK 超时时只调用一次，保留原始异常链，不能查询候选或写入成功回执。"""
         self.handle.run.side_effect = TimeoutError("模型超时")
         with self.assertRaisesRegex(ExecutionInterrupted, "TimeoutError") as caught:
             self.executor.execute(RUN, EXECUTE, prompt="检查边界")
@@ -141,6 +146,7 @@ class ExecutorCase(ConfigTestCase):
 
 class EngineExecutorTests(ExecutorCase):
     def test_saved_before_candidate_lookup_and_reuses_history(self):
+        """后续修复复用已保存的历史，新问题和工具往返共用新轮次号，并在核对候选前完成会话保存。"""
         self.model.decide.side_effect = [Answer("旧回答"), Call("c1", "read_limit", "{}"), Answer("检查完毕")]
         first = replace(self.executor, candidates=None).execute(self.task, self.step, prompt="旧问题")
         external = self.store.get(self.run_id).run.external_session_id
@@ -179,6 +185,7 @@ class EngineExecutorTests(ExecutorCase):
         ).fetchall(), [("execute-1", external, first.turn_id), ("execute-2", external, result.turn_id)])
 
     def test_answer_without_reader_is_not_a_candidate(self):
+        """未提供候选读取器时仍保留回答和轮次号，不能把文本回复当成可验收的提交。"""
         self.model.decide.return_value = Answer("已提交 " + "a" * 40)
         result = replace(self.executor, candidates=None).execute(self.task, self.step, prompt="检查边界")
         self.assertIsNone(result.candidate)
@@ -186,6 +193,7 @@ class EngineExecutorTests(ExecutorCase):
         self.assertEqual(result.answer, self.saved()[-1].text)
 
     def test_engine_error_skips_save_and_candidate_lookup(self):
+        """引擎执行异常时不绑定会话、不查询候选，同一尝试也不能再次调用模型。"""
         self.model.decide.side_effect = TimeoutError("模型超时")
         with self.assertRaises(ExecutionInterrupted):
             self.executor.execute(self.task, self.step, prompt="检查边界")
@@ -196,6 +204,7 @@ class EngineExecutorTests(ExecutorCase):
         self.reader.find.assert_not_called()
 
     def test_save_failure_prevents_candidate_lookup(self):
+        """保存会话失败时保留已开始的尝试，不绑定外部会话或继续确认候选。"""
         self.model.decide.return_value = Answer("检查完毕")
         with patch.object(SQLiteSessionStore, "save_turn", side_effect=sqlite3.OperationalError("写入失败")):
             with self.assertRaises(ExecutionInterrupted):
@@ -205,6 +214,7 @@ class EngineExecutorTests(ExecutorCase):
         self.reader.find.assert_not_called()
 
     def test_missing_bound_session_does_not_fall_back_to_fresh_context(self):
+        """已绑定的外部会话丢失时中断，保留原绑定且不使用空历史重新提问。"""
         with self.db_work as db:
             db.execute("UPDATE workflow_runs SET external_session_id='missing'")
         run = self.store.get(self.run_id).run
@@ -216,6 +226,7 @@ class EngineExecutorTests(ExecutorCase):
 
 class ProcessEngineTests(ExecutorCase):
     def test_local_receipt_can_be_adopted_without_running_the_engine_twice(self):
+        """接管者重新核对候选后可采纳原本地回执，沿用原轮次且只执行一次模型决策。"""
         # 真实引擎已保存两条消息，但 A 在提交工作流结果前退出。B 只读核对同一个 SHA。
         self.model.decide.return_value = Answer("完成")
         self.reader.find.return_value = replace(CANDIDATE, run_id=self.run_id)
@@ -237,6 +248,7 @@ class ProcessEngineTests(ExecutorCase):
             self.assertEqual({m.turn_id for m in messages}, {first.turn_id})
 
     def test_git_read_failure_keeps_sdk_receipt_without_approval_to_replay(self):
+        """Git 取证失败仍保留 SDK 完成回执，接管时缺少可靠候选便暂停，不重复执行。"""
         self.model.decide.return_value = Answer("已完成")
         self.reader.find.side_effect = OSError("无法读取工作区")
         with self.assertRaisesRegex(OSError, "无法读取工作区"):
@@ -248,6 +260,7 @@ class ProcessEngineTests(ExecutorCase):
         self.model.decide.assert_called_once()
 
     def test_answer_without_a_patch_blocks_the_step_but_keeps_the_turn(self):
+        """模型有回答但没有代码补丁时保留本轮消息，将执行步骤标为受阻。"""
         self.model.decide.return_value = Answer("已经修好了")
         self.reader.find.return_value = None
         result = self.runner._process(self.work)

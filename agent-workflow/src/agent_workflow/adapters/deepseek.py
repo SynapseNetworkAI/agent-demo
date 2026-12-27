@@ -83,8 +83,10 @@ class DeepSeekHarnessExecutor:
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
         """一次已领取的 EXECUTE 只提交一条业务输入，不允许前端切换原生权限。"""
+        # 先校验任务、步骤和配置的归属，避免拿另一张工单的提示词恢复本任务的会话。
         if run.harness_profile != self.profile.name or step.run_id != run.run_id:
             raise ValueError("任务与执行配置或步骤不匹配")
+        # SDK 把斜杠开头的内容当成控制命令。去掉前导空白后再判断，防止任务文本改变权限。
         if not prompt.strip() or prompt.lstrip().startswith("/"):
             raise ValueError("任务输入必须是普通文本，不能直接执行 Harness 命令")
         try:
@@ -94,6 +96,9 @@ class DeepSeekHarnessExecutor:
             raise HarnessFailure(f"DeepSeek 运行中断，原因类型={type(exc).__name__}，请核对执行记录") from exc
 
     def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
+        """在一次步骤租约下运行一轮对话，将 SDK 回执转换为工作流可核实的结果。"""
+        # 同一工单用 Workflow 的 session_id 定位归档目录，目录中可以有多个独立的 SDK 会话。
+        # 实际改代码时使用本次领取的工作树，接管者和旧 Worker 不共用同一份文件。
         home = _task_dir(self.profile.home_root, run.session_id)
         workspace = self.workspace or _task_dir(self.profile.workspace_root, run.session_id)
         # 新会话在创建时确定权限。仅给本次 SDK 子进程注入预设，不改变进程全局环境，
@@ -112,6 +117,8 @@ class DeepSeekHarnessExecutor:
             request_timeout_seconds=self.profile.request_timeout_seconds,
             env=env,
         ) as sdk:
+            # 当前步骤没有外部绑定时由 SDK 创建会话，例如进入独立测试阶段。
+            # 已绑定时只用 external_session_id 恢复，不能把工单的本地 UUID 当成 SDK 会话编号。
             if run.external_session_id is None:
                 session = sdk.start_session()
             else:
@@ -121,6 +128,7 @@ class DeepSeekHarnessExecutor:
 
             # 先登记，再复核执行权。权限已在初始化时设置，新会话与恢复会话共用这一条路径。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+            # 启动或恢复 SDK 期间租约可能已经失效。登记尝试后，在发送有副作用的输入前再查一次。
             self.journal.check_before_input(run, step, self.now_ms)
             # SDK 若中途抛错就没有 RunResult。回调只缓存在本次输入内，绝不逐条写库。
             # 正常返回只解析 result.events，避免把同一响应的事件和通知重复计入。
@@ -128,10 +136,12 @@ class DeepSeekHarnessExecutor:
             has_children = False
 
             def on_notification(note: Notification) -> None:
+                """仅收集本次根会话的响应，用于 SDK 没有返回完整结果时补记用量。"""
                 nonlocal has_children
                 if note.method != "session.event":
                     return
                 if note.payload.get("sessionId") != session.id:
+                    # 其他会话的模型和计费归属尚未核实。保留根会话明细，整次尝试标记为采集不完整。
                     has_children = True
                     return
                 event = note.payload.get("event")
@@ -139,6 +149,7 @@ class DeepSeekHarnessExecutor:
                     pending.append(event)
 
             def record(events: list[dict], *, complete: bool) -> None:
+                """将收到的事件按本次调用编号汇成一批，计量故障由 observe_usage 单独记录。"""
                 if self.recorder is not None:
                     observe_usage(self.recorder, invocation, lambda: DeepSeekUsageAdapter().from_events(
                         events, session_id=session.id, invocation_id=invocation,
@@ -148,6 +159,7 @@ class DeepSeekHarnessExecutor:
             try:
                 result = session.run(prompt, on_notification=on_notification)
             except (HarnessError, TimeoutError, OSError) as exc:
+                # 超时前可能已执行工具并消耗 Token。只登记已收到的通知，交给上层核实执行结果。
                 record(pending, complete=False)
                 raise interrupted_input(invocation, "DeepSeek", exc) from exc
             # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
@@ -160,6 +172,8 @@ class DeepSeekHarnessExecutor:
                 raise AttemptInterrupted(invocation, failure)
             if not result.final_response or not result.final_response.strip():
                 raise AttemptInterrupted.unknown(invocation, "DeepSeek 最终回答为空")
+            # 到这里已确认 SDK 正常结束且回答非空。提交是否存在由共用的 Git 取证流程核对，
+            # 再由执行日志关联本次尝试、外部会话和轮次，供 Worker 接管或回放。
             return confirm_result(
                 self, run, step, invocation, session_id=result.session_id, answer=result.final_response,
                 external_turn=_external_turn(result), clock=self.now_ms,

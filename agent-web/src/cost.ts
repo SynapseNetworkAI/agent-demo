@@ -32,11 +32,18 @@ export function coverageNote(summary: CostSummary): string {
       ? `已登记 ${summary.attempt_count} 次尝试，均缺少可核实的用量。`
       : '尚未登记 Agent 调用。'
   }
-  const gaps = summary.attempt_count - summary.complete_attempts
+  // 不能使用 complete_attempts。它还要求每条都已定价，会把缺价误报为缺用量。
+  const gaps = summary.attempt_count - summary.collected_attempts
   const turns = summary.record_count - summary.call_records
   const notes = []
-  if (gaps) notes.push(`${gaps} 次尝试计量不完整`)
-  if (summary.unpriced_records) notes.push(`${summary.unpriced_records} 条用量未计价`)
+  if (gaps) notes.push(`${gaps} 次尝试的用量采集不完整`)
+  if (summary.unpriced_records) {
+    const split = summary.missing_breakdown_records
+    const pending = summary.unpriced_records - split
+    // 这里只知道有没有价格快照。价目可能刚配置、还没补价，不能断言用户漏配。
+    if (pending) notes.push(`${pending} 条用量未计价，请检查价目并补价`)
+    if (split) notes.push(`${split} 条用量未计价，缺少输入拆分`)
+  }
   if (turns) notes.push(`${turns} 轮仅有汇总，未计入调用次数`)
   if (!summary.record_count && !gaps) notes.push('已确认没有模型消耗')
   return notes.join('。') + (notes.length ? '。' : '')

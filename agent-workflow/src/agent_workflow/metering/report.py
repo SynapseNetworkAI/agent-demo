@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from ..workflow.domain.entities import StepPurpose
-from .models import AttemptUsage, Coverage, Granularity, Money, UsageConflict
+from .models import AttemptUsage, Coverage, Granularity, Money, PricingStatus, UsageConflict, UsageStatus
 from .recorder import UsageStore
 
 
@@ -15,6 +15,11 @@ class CostSummary:
     coverage: Coverage             # 完整、部分已知或未知。与任务的业务状态无关。
     attempt_count: int             # 日志中的实际尝试次数，包含没有用量和执行失败的尝试。
     complete_attempts: int         # 已核实全部用量且已计价的尝试数，含有证据的零消耗。
+    usage_status: UsageStatus      # 用量采集以尝试为单位，适用于逐次明细和整轮汇总。
+    collected_attempts: int        # 应有记录数已确认，且已全部收到的尝试数。
+    pricing_status: PricingStatus  # 计价只以实际收到的记录为分母。
+    priced_records: int            # 含已确认零元的价格快照，不能按金额是否大于零判断。
+    missing_breakdown_records: int  # 未计价行中缺少输入拆分的数量，不能通过补价解决。
     record_count: int              # 有效计量行数。TURN 一行可能涵盖多次模型调用。
     call_records: int              # 只有 CALL 行能够逐次核实调用，剩余行是整轮汇总。
     unpriced_records: int          # 有用量却没有价格的行数，与尚未收到的记录分开看。
@@ -56,7 +61,7 @@ class TaskCostReporter:
         """
         seen = set()
         costs: Counter[str] = Counter()
-        complete = records = calls = unpriced = tokens = 0
+        complete = collected = records = calls = unpriced = tokens = missing_split = 0
         for attempt in attempts:
             if attempt.invocation_id in seen:
                 raise UsageConflict("报告中重复出现同一次执行尝试")
@@ -73,21 +78,46 @@ class TaskCostReporter:
             priced = 0
             for item in batch.records:
                 tokens += item.total_tokens
+                if item.input_tokens is None:
+                    missing_split += 1
                 if item.charge is not None:
                     money = item.charge.money
                     costs[money.currency] += money.cost_amount
                     priced += 1
             unpriced += len(batch.records) - priced
-            # 期望为 0 且记录为空时也完整。期望未知时即使已收到多行也不能宣称完整。
-            if batch.expected_count == len(batch.records) == priced:
-                complete += 1
+            # 采集成立只要求应有条数与实际条数相符。数量未知的中断尝试即使已知
+            # 明细全都定了价，也不能算作完整采集。确认零消耗则 0 == 0，正常计入。
+            if batch.expected_count == len(batch.records):
+                collected += 1
+                if priced == len(batch.records):
+                    complete += 1
+
+        usage_status = UsageStatus.UNKNOWN
+        if attempts and collected == len(attempts):
+            usage_status = UsageStatus.COMPLETE
+        elif records or collected:
+            usage_status = UsageStatus.PARTIAL
+
+        pricing_status = PricingStatus.UNKNOWN
+        if records:
+            if not unpriced:
+                pricing_status = PricingStatus.PRICED
+            elif unpriced == records:
+                pricing_status = PricingStatus.UNPRICED
+            else:
+                pricing_status = PricingStatus.PARTIAL
+
+        # 原 coverage 和 complete_attempts 继续表示金额可信范围，供原 API 调用方使用。
         coverage = Coverage.UNKNOWN
-        if attempts and complete == len(attempts):
+        if usage_status is UsageStatus.COMPLETE and not unpriced:
             coverage = Coverage.COMPLETE
-        elif records or complete:
+        elif usage_status is not UsageStatus.UNKNOWN:
             coverage = Coverage.PARTIAL
         return CostSummary(
             coverage=coverage, attempt_count=len(attempts), complete_attempts=complete,
+            usage_status=usage_status, collected_attempts=collected,
+            pricing_status=pricing_status, priced_records=records - unpriced,
+            missing_breakdown_records=missing_split,
             record_count=records, call_records=calls, unpriced_records=unpriced, known_tokens=tokens,
             known_costs=tuple(Money(currency=k, cost_amount=v) for k, v in sorted(costs.items())),
         )

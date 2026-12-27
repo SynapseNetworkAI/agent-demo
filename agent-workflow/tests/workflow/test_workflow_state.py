@@ -25,6 +25,7 @@ class WorkflowStateTests(unittest.TestCase):
                 self.assertIs(state, WorkflowState.EXECUTING)
 
     def test_manual_retry_only_reopens_execution(self):
+        """人工重试事件只能从执行中或受阻状态回到执行阶段，其他阶段禁止重新启动开发。"""
         # 是否真的能重试还需看步骤和尝试证据。这里仅验证状态机允许的来源。
         for state in WorkflowState:
             with self.subTest(state=state):

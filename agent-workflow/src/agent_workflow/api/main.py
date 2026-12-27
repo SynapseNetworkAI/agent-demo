@@ -22,7 +22,7 @@ from .board import LocalTaskBoard
 from .service import TaskBoard
 from .schemas import (
     CreateTask, DecideTask, EventView, Identifier, MessageView, ReconcileTask,
-    RetryTask, RunId, TaskCostView, TaskDetail, TaskPage, TaskReceipt,
+    RetryTask, ReverifyTask, RunId, TaskCostView, TaskDetail, TaskPage, TaskReceipt,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ def database_path() -> Path:
 def get_board(path: Annotated[Path, Depends(database_path)]) -> TaskBoard:
     settings = get_settings()
     return LocalTaskBoard(SQLiteTaskStore(path, profile=settings.default_profile),
+                          workspace_root=settings.workspace_root,
                           read_turn=lambda ref: read_messages(settings, ref),
                           repositories=settings.slugs, verify_paused=lambda snapshot: verify_paused(snapshot, settings))
 
@@ -114,6 +115,13 @@ def task_cost(run_id: RunId, board: Board, actor: Actor, response: Response) -> 
     """只读已保存的计量证据。没有明细时仍返回报告，不触发模型或重新计价。"""
     response.headers["Cache-Control"] = "no-store"
     return board.cost(run_id, actor=actor)
+
+
+@router.post("/{run_id}/reverify", response_model=TaskReceipt, status_code=202,
+             responses=NOT_FOUND | CONFLICT, summary="修正验收环境后重新验收原候选")
+def reverify_task(run_id: RunId, command: ReverifyTask, board: Board, actor: Actor) -> TaskReceipt:
+    """只排队 VERIFY。通过后按既有自动交付流程推送任务分支并创建草稿 PR。"""
+    return board.reverify(run_id, command, actor=actor)
 
 
 @router.post("/{run_id}/retry", response_model=TaskReceipt, status_code=202,

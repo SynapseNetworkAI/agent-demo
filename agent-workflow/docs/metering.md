@@ -9,14 +9,19 @@
 在 `agent-workflow/` 运行以下命令。替换末尾的任务号即可。该命令只读取 Workflow 数据库，不启动 Worker 或模型。
 
 ```sh
-../.venv/bin/python -B -m agent_workflow.metering 2
+../.venv/bin/python -B -m agent_workflow.metering 4
 ```
 
-[命令入口](../src/agent_workflow/metering/__main__.py)调用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。返回 `summary` 和 `steps`。先读 `coverage`，再看费用。汇总中的 `known_tokens=0` 和 `known_costs=[]` 本身无法证明任务免费。
+[命令入口](../src/agent_workflow/metering/__main__.py)调用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)，返回 `summary` 和 `steps`。先看用量是否收齐，再看已知记录是否定价。要排查历史空金额，见[价目和补价命令](#reprice)。`known_tokens=0` 和 `known_costs=[]` 本身无法证明任务免费。
 
 | 字段 | 含义 |
 | --- | --- |
 | attempt_count | 实际登记的 SDK 输入尝试数，包括失败、超时、未采集和进行中的尝试 |
+| usage_status | 采集状态。`COMPLETE` 全部收齐，`PARTIAL` 只有部分证据，`UNKNOWN` 暂无证据 |
+| collected_attempts | 已确认应有条数并收齐记录的尝试数。采集完整度为 `collected_attempts / attempt_count` |
+| pricing_status | 已有记录的计价状态。`PRICED` 全部已计价，`PARTIAL` 部分已计价，`UNPRICED` 全部未计价，`UNKNOWN` 没有记录 |
+| priced_records | 已保存价格快照的记录数，包括零元。计价完成度为 `priced_records / record_count` |
+| missing_breakdown_records | 未计价中缺少输入拆分的条数。其他未计价行可先检查费率与生效时间 |
 | complete_attempts | 已确认范围、收齐记录且已计价的尝试数，包括已证实零消耗 |
 | record_count | 用量明细行数。整轮汇总一行可能包含多次模型调用 |
 | call_records | 能逐次核实的模型调用次数。`record_count - call_records` 是只有整轮汇总的记录数 |
@@ -38,7 +43,21 @@
 | 完整估算 | 所有已登记尝试的用量齐全且已计价，或有证据确认零消耗。实际扣款以供应商账单为准 |
 | 读取失败 | 在费用区点击「重试」只会重读报告，不影响任务状态、业务重试次数或执行记录 |
 
-例如开发步骤有 12,350 Token，估算 0.01235404 CNY，写测试有 15 Token 但没有价格。总览显示 12,365 Token、1 / 2 次计量完整、已知费用 0.01235404 CNY。按[浏览器测试](../../agent-web/tests/board.spec.ts)的练习费率补齐第二步后，完整估算变成 0.01237308 CNY，总 Token 和执行次数保持不变。
+例如开发步骤有 12,350 Token，估算 0.01235404 CNY，写测试有 15 Token 但尚未计价。两次尝试都已收齐，**用量采集 2 / 2，计价 1 / 2**。按[浏览器测试](../../agent-web/tests/board.spec.ts)的练习费率补齐第二步后，采集仍为 2 / 2，计价升至 2 / 2，完整估算变成 0.01237308 CNY。总量仍为 12,365 Token。
+
+```mermaid
+flowchart TD
+    A["读取一次任务快照，保留失败和中断尝试"] --> B["按 invocation_id 核对 expected_count"]
+    A --> C["逐条检查已收到的用量"]
+    B --> D["用量采集完整度 · 收齐的尝试 / 全部尝试"]
+    C --> E["计价完成度 · 有价格的记录 / 已知记录"]
+    D --> F{"所有尝试已收齐且无未计价行？"}
+    E --> F
+    F -->|是| G["完整估算，按币种显示"]
+    F -->|否| H["区分暂无证据、待计价和已知小计"]
+```
+
+`expected_count=None` 代表范围未知。假如超时前收到一条有价回执，采集为 0 / 1，计价为 1 / 1，费用仍是已知小计。若只有一次尝试且确认 `expected_count=0`，采集为 1 / 1，计价没有分母，显示破折号，费用为零。为已有客户端保留 `coverage` 和 `complete_attempts` 的综合口径。
 
 ```mermaid
 sequenceDiagram
@@ -184,7 +203,16 @@ flowchart TD
 
 ## 5. 计价和时间口径
 
-[application.toml](../config/application.toml) 中的 `[[metering.prices]]` 为注释示例。**默认只记录用量，未提供真实价目时费用未知。** 按实际计费合同配置版本号、供应商、模型、币种、生效区间与四项每百万 Token 单价，重启 Worker 生效。数字支持十进制字符串或 TOML 数值。不同版本不能重名，同一模型的时间窗口不能重叠，结束时刻不包含在旧版本内。
+[application.toml](../config/application.toml) 的 `[[metering.prices]]` 已配置 `deepseek-official` 的两个模型。下表按[官方人民币价目](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)整理，核对日期为 2026-12-27。单位为元 / 百万 Token。
+
+| 模型 | 时段 | 缓存命中输入 | 未命中输入 | 输出 |
+| --- | --- | ---: | ---: | ---: |
+| `deepseek-flash` | 空闲 / 高峰 | 0.02 / 0.04 | 1 / 2 | 4 / 8 |
+| `deepseek-v4-pro` | 空闲 / 高峰 | 0.15 / 0.30 | 4.5 / 9 | 13.5 / 27 |
+
+按北京时间，周一至周五 09:00 至 12:00、14:00 至 18:00 为高峰，包含起点，排除终点。周末和放假日全天按空闲价。项目用 `off_peak_dates` 保存[2027 年放假日期](https://gaj.wuhan.gov.cn/jmzx/gwyxx/202611/t20261106_2875651.html)，周末调休上班也按周末计算。`peak_multiplier` 默认 1，这两个模型配 2。高峰记录的版本号追加 `-peak`。官方价目没有独立缓存写入费率，若 SDK 将写入单列，本项目把这部分互斥用量按未命中价估算。
+
+当前项目估价窗口为 `[2026-12-01, 2028-01-01)`，覆盖现有用量和已配置假期。调价时截断旧版本，追加新版本，更新放假日期并重启常驻 Worker。超出窗口或模型不匹配时保留用量，等待有依据的补价。只有匹配的官方 API 路由使用这些价格。事件时间可能与实际计费时刻有差异，优惠、余额和实际扣费以供应商账单为准。
 
 [ModelUsage](../src/agent_workflow/metering/models.py) 的 `created_at` 与 SQLite 均使用东八区时间，例如 `2026-12-26 16:43:19`。按原始事件时间转换到整秒，查价时 `created_at_ms` 还原整秒对应的毫秒数。价目使用相同时间精度。`duration_ms` 仍代表耗时。
 
@@ -198,9 +226,57 @@ flowchart TD
 
 同价例子合并手算。实际由 [CostCalculator](../src/agent_workflow/metering/calculator.py) 逐条查价。四项相加后用 Decimal 和 ROUND_HALF_UP 舍入一次，单位为十亿分之一主币。例子合计 71,257,000 纳元，单个缓存命中值 20 纳元。总 Token 不重复计价，币种之间不自动换算。新增价目不会自动覆写历史记录。
 
-## 6. 如何验证
+<a id="reprice"></a>
 
-在 `agent-workflow/` 运行默认回归即可覆盖计量和官方 SDK 本机回放。要单独复查计量，可以按下列命令运行。使用临时数据库和虚构费率，不发送付费请求。
+## 6. 历史补价和重复执行保护
+
+[RepricingService](../src/agent_workflow/metering/repricing.py) 只处理已有用量、价格为空的记录。查询报告和补价都不需要启动 SDK。在 `agent-workflow/` 目录执行以下命令，写入前建议用 SQLite 在线备份保留副本。
+
+```sh
+# 扫描全部未计价行，或只检查单个任务
+../.venv/bin/python -B -m agent_workflow.metering check-prices
+../.venv/bin/python -B -m agent_workflow.metering check-prices --run-id 4
+../.venv/bin/python -B -m agent_workflow.metering reprice --all --dry-run
+
+# 写入时按需选择一个范围
+../.venv/bin/python -B -m agent_workflow.metering reprice --run-id 4
+../.venv/bin/python -B -m agent_workflow.metering reprice --all
+```
+
+`unpriced` 为扫描时未计价的记录数，`matched` 为能计价的记录数，`updated` 为本次实际更新数。`matched_costs` 按币种给出匹配记录的估算小计，金额采用整数纳单位。预览时 `updated=0`。`gaps` 按供应商、模型和原因汇总，`NO_PRICE` 表示没有匹配价目，`MISSING_BREAKDOWN` 需要补充输入拆分证据。旧任务没有用量时，补价不能恢复丢失的事件。
+
+```mermaid
+flowchart TD
+    A["读取指定任务或全库中缺价的记录"] --> B["按原供应商、模型和 SDK 事件时间查价"]
+    B --> C{"拆分完整且价目匹配？"}
+    C -->|否| D["保留空金额，按原因汇总"]
+    C -->|是| E["复用 CostCalculator 逐行估算"]
+    E --> F{"选择预览还是写入？"}
+    F -->|预览| G["返回匹配条数与小计"]
+    F -->|写入| H["BEGIN IMMEDIATE，重读用量核对身份和事实"]
+    H -->|其他进程已补价| I["跳过已计价行"]
+    H -->|原始用量一致且价格为空| J["更新 price_version、currency、cost_amount"]
+    H -->|原记录变化或写入出错| K["整批回滚"]
+    I --> L["全部处理成功后提交，返回实际更新数"]
+    J --> L
+```
+
+一次补价扫描在事务外完成报价，写入时通过 `invocation_id + source_call_id` 重新定位。预览不锁定后续范围，执行时会重新扫描。新调用与补价共用[条件更新](../src/agent_workflow/metering/sqlite_store.py)，不改已有价格或工作流状态。重复执行不会重复累计金额。大库可以分任务执行以缩短写锁时间。
+
+### 真实任务复算
+
+两张任务卡的调用都发生在北京时间 2026-12-27 周日，使用 Flash 空闲价，独立缓存写入为 0。AG-4 虽然验收失败，两次模型执行已经产生 28 条可计价明细。补价不触发 Agent、验收或重试。
+
+| 任务 | 未缓存输入 | 缓存读取 | 输出 | 用量采集 | 计价前 → 后 | 估算费用 CNY |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AG-3 | 71,381 | 435,328 | 8,187 | 3 / 3 | 0 / 23 → 23 / 23 | 0.11283556 |
+| AG-4 | 43,895 | 736,896 | 10,799 | 2 / 2 | 0 / 28 → 28 / 28 | 0.10182892 |
+
+AG-4 的手算结果为 `(43895 × 1 + 736896 × 0.02 + 10799 × 4) / 1000000 = 0.10182892` 元。两张卡共 51 条，合计估算 0.21466448 元。再次运行补价写入 0 条。
+
+## 7. 如何验证
+
+在 `agent-workflow/` 运行默认回归即可覆盖计量和官方 SDK 本机回放。也可单独执行以下命令。[分时和补价测试](../tests/metering/test_repricing.py) 校验项目价目、并发、回滚与命令行预览。写入测试使用临时数据库，不发送付费请求。
 
 ```sh
 ../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*.py' -v

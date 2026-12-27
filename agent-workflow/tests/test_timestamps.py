@@ -14,11 +14,13 @@ from tests.workflow.test_workflow_lease import submit_task
 
 class TimestampTests(unittest.TestCase):
     def test_text_time_preserves_whole_seconds(self):
+        """数据库时间采用东八区可读文本，普通时间保留到秒，租约另存三位毫秒尾数。"""
         self.assertEqual(db_time(0), "1970-01-01 08:00:00")
         self.assertEqual(unix_ms(db_time(1234)), 1000)
         self.assertEqual(lease_parts(1007), ("1970-01-01 08:00:01", "007"))
 
     def test_exact_lease_boundary(self):
+        """租约到期前一毫秒不可接管，恰好到期时允许新 Worker 领取并递增代次。"""
         path = Path(self.enterContext(TemporaryDirectory())) / "workflow.sqlite3"
         prepare_database(path)
         store = SQLiteWorkerStore(path)

@@ -140,6 +140,7 @@ class DeliveryTests(unittest.TestCase):
         return ready
 
     def test_git_failure_requeues_same_step_and_runs_first_attempt(self):
+        """Git 准备失败后手动重试仍领取原步骤，租约代次递增，首次真正调用 Agent 的尝试号仍为一。"""
         # 第一次领取时访问一个不存在的本地仓库，触发真实 Git 错误。恢复地址后走原队列。
         with patch.object(LocalRepo, "remote", return_value=str(self.root / "missing.git")):
             blocked = self.step(WorkflowState.BLOCKED)
@@ -156,6 +157,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual([s.purpose for s in developed.steps], [StepPurpose.DEVELOP, StepPurpose.WRITE_TESTS])
 
     def test_full_flow_verified_head_and_one_pr(self):
+        """开发、补测试、验收完成后只创建一个草稿 PR，远端提交与验收版本一致，目标分支保持不变。"""
         ready = self.through_verification()
         done = self.step(WorkflowState.READY)
         self.assertEqual(done.operation.remote_sha, ready.report.candidate_sha)
@@ -172,6 +174,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_response_loss_only_reads_original_operation(self):
+        """创建 PR 后响应丢失时，接管者按原操作编号回读，不能再发一次创建请求。"""
         ready = self.through_verification()
         self.lose_reply = True
         self.step(WorkflowState.UNKNOWN)
@@ -180,6 +183,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.posted), 1)
 
     def test_missing_target_from_main_reaches_pr_without_pushing_code_into_target(self):
+        """只有 main 时从它建立缺失的目标分支，开发代码通过独立任务分支发起 PR。"""
         # 模拟从看板提交 codex/test01。这个临时远端只有 main，没有 master。
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE workflow_runs SET target_branch='codex/test01' WHERE run_id=1")
@@ -193,6 +197,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(git(self.origin, "rev-parse", "main"), self.base)
 
     def test_existing_target_wins_and_missing_target_prefers_master(self):
+        """已存在的目标分支优先使用，缺失时若 master 和 main 都存在则从 master 建立。"""
         # 三个分支的内容不同，防止测试仅凭分支名就误判基线正确。
         seed = self.root / "source"
         for name in ("master", "topic/existing"):
@@ -208,6 +213,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(git(self.origin, "rev-parse", target), self.manager.base(run))
 
     def test_no_master_or_main_blocks_before_agent_without_using_default_branch(self):
+        """目标、master 和 main 都不存在时，在调用模型前阻止执行，不能擅自改用其他默认分支。"""
         # 即使 HEAD 指向有效的 develop，也不能自行决定用它创建目标分支。
         git(self.origin, "branch", "-m", "main", "develop")
         with closing(sqlite3.connect(self.db)) as db, db:
@@ -220,6 +226,7 @@ class DeliveryTests(unittest.TestCase):
                          "refs/heads/develop")
 
     def test_concurrent_create_uses_other_writers_commit_even_on_fast_forward(self):
+        """并发创建目标分支时保留抢先创建者的提交，即使可快进也不能强推覆盖。"""
         # 在查询和推送之间，另一位开发者从较早的提交创建了目标。普通 push 会快进它。
         seed = self.root / "source"
         git(seed, "commit", "--allow-empty", "-m", "new main")
@@ -241,6 +248,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(git(self.origin, "rev-parse", "topic/race"), self.base)
 
     def test_failed_remote_query_never_creates_target(self):
+        """远端引用查询失败时不能推断分支不存在，不执行创建分支的推送。"""
         snap = self.store.get(1)
         run = replace(snap.run, target_branch="topic/new")
         with patch.object(LocalRepo, "remote", return_value=str(self.root / "missing.git")), \
@@ -250,6 +258,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotIn("push", [call.args[1] for call in commands.call_args_list])
 
     def test_failed_push_does_not_pin_parent_or_start_development(self):
+        """分支保护导致创建失败时不固定基线，解除限制后可以从实际远端提交重新准备。"""
         snap = self.store.get(1)
         run = replace(snap.run, target_branch="topic/denied")
 
@@ -268,6 +277,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(git(self.origin, "rev-parse", run.target_branch), self.base)
 
     def test_expired_lease_prevents_remote_creation_after_slow_fetch(self):
+        """拉取主干期间租约到期，旧 Worker 不得创建远端分支或登记 Agent 调用。"""
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE workflow_runs SET target_branch='topic/expired' WHERE run_id=1")
 
@@ -283,6 +293,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertIsNone(self.runner.executor.journal.latest(1, "execute-1"))
 
     def test_deleted_target_is_not_recreated_after_baseline_was_pinned(self):
+        """基线固定后目标分支被删除，后续准备仍复用基线，交付前检查阻断发布且不重建分支。"""
         snap = self.store.get(1)
         run = replace(snap.run, target_branch="topic/temp")
         with self.manager.prepare(run, snap.steps[0]):
@@ -296,12 +307,14 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(git(self.origin, "for-each-ref", "refs/heads/topic/temp"))
 
     def test_wrong_pr_head_blocks(self):
+        """回读的 PR 源提交与验收结果不符时阻止交付，不能通过重复建 PR 消除冲突。"""
         self.through_verification()
         self.wrong_sha = True
         self.step(WorkflowState.BLOCKED)
         self.assertEqual(len(self.posted), 1)
 
     def test_lost_sender_cannot_acquire_another_post(self):
+        """创建 PR 的发送权只能取得一次，原持有人和接管者都不能重复取得。"""
         ready = self.through_verification()
         op = ready.operation.operation_id
         old = self.store.claim(1, ready.steps[-1].step_id, "a", now=self.now, ttl=100)
@@ -312,6 +325,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.store.authorize_send(new, op, now=self.now, claim_send=True))
 
     def test_test_agent_cannot_modify_code(self):
+        """测试 Agent 越权修改业务代码时拒绝提交，工作区中不能留下可采纳的候选引用。"""
         snap = self.step(WorkflowState.EXECUTING)
         step = replace(snap.steps[-1], epoch=1)
         with self.manager.prepare(snap.run, step) as path:
@@ -321,6 +335,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertIsNone(self.manager.find(snap.run, step))
 
     def test_reject_invalid_names_and_unregistered_repository(self):
+        """非法仓库地址、分支名称以及未登记的仓库都不能进入受控工作区。"""
         for address in ("file:///etc/passwd", "https://token@github.com/demo/test.git",
                         "https://github.com/demo/../x", "https://other/demo/repo.git"):
             with self.assertRaises(ValueError):
@@ -332,6 +347,7 @@ class DeliveryTests(unittest.TestCase):
             self.manager.cache(replace(self.store.get(1).run, repository="git@github.com:bad/repo"))
 
     def test_base_moves_before_publish_no_push_or_pr(self):
+        """发布前发现目标分支已有新提交时立即停止，不能推送任务分支或创建 PR。"""
         ready = self.through_verification()
         # 等待验收期间有人更新了 main。旧报告不再能为新的合并基线授权。
         seed = self.root / "source"
@@ -343,6 +359,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(git(self.origin, "for-each-ref", "refs/heads/" + ready.candidate.source_branch))
 
     def test_cache_pins_base_per_session_and_isolates_attempts(self):
+        """同仓库任务共享 Git 缓存但各自固定基线。每次尝试的临时文件相互隔离并在退出后清理。"""
         run = self.store.get(1).run
         step = replace(self.store.get(1).steps[0], epoch=1)
         with self.manager.prepare(run, step) as first:
@@ -363,6 +380,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(self.manager.base(run), self.base)
 
     def test_no_repair_budget_blocks_without_delivery(self):
+        """验收确认业务失败且修复次数已耗尽时停止调度，不启动交付或访问 GitHub。"""
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE workflow_runs SET retries_left=0")
         self.step(WorkflowState.EXECUTING)
@@ -374,12 +392,14 @@ class DeliveryTests(unittest.TestCase):
         self.transport.assert_not_called()
 
     def test_no_executed_new_tests_retries_only_verification_then_stops(self):
+        """没有实际运行新增用例时只重试验收，达到上限后停止，保留开发修复次数。"""
         self.step(WorkflowState.EXECUTING)
         self.step(WorkflowState.VERIFYING)
         with patch.object(type(self.runner.verifier.tests), "run",
-                          return_value=(0, '{"count":5,"added":0,"failed":[]}')) as command:
+                          return_value=(0, '{"count":5,"added":0,"failed":[],"errors":[]}')) as command:
             one = self.step(WorkflowState.VERIFYING)
             self.assertIs(one.report.verdict, Verdict.INCONCLUSIVE)
+            self.assertIn("未运行有效的新增测试", one.report.checks[0].label)
             self.assertEqual(self.runner.run_once("other"), WorkerOutcome.IDLE)
             self.step(WorkflowState.VERIFYING)
             final = self.step(WorkflowState.BLOCKED)
@@ -391,6 +411,7 @@ class DeliveryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("WORKFLOW_SANDBOX_TEST"), "设置 WORKFLOW_SANDBOX_TEST=1 验证平台沙箱")
     def test_sandbox_denies_sibling_read_and_source_write(self):
+        """真实沙箱允许执行新增用例，但禁止读取工作树外的相邻文件或改写候选源码。"""
         # 即使测试代码知道绝对路径，也不能读取工作区外的文件或改写被验收的提交。
         secret = self.root / "sibling.txt"
         secret.write_text("fixture")

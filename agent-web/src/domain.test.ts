@@ -12,7 +12,7 @@ import {
   detail,
   Verdict,
 } from './contracts'
-import { blank, columns, Lane, Task, TaskDetail } from './domain'
+import { blank, columns, commandAction, Lane, Task, TaskDetail } from './domain'
 
 // 仅验证对象不变量和输入约束，不替换 API 客户端，也不拦截网络。
 const input = { ...blank, repository: 'https://github.com/example/board.git', title: '检查分页', criteria: '按更新时间排列' }
@@ -104,12 +104,14 @@ it('只有服务端授权且当前候选与通过报告匹配，才能构造审�
     session_id: 's1',
     retries_left: 1,
     steps: [],
+    base_sha: null,
     candidate_sha: sha,
     source_branch: null,
     diff: null,
     report: {
       candidate_sha: sha,
       report_id: 'r1',
+      created_at: 123000,
       verdict: Verdict.Pass,
       checks: [{ label: '边界', passed: true }],
     },
@@ -133,13 +135,35 @@ it('只有服务端授权且当前候选与通过报告匹配，才能构造审�
     expect(new TaskDetail({ ...row, ...update }).allows(Action.Approve)).toBe(false)
 })
 
+it('原候选重验冻结当前报告和版本，不能退回到执行重试或借用其他提交的报告', () => {
+  const sha = 'c'.repeat(40)
+  const row = detail.parse({
+    ...card, status: WorkflowState.Blocked, session_id: 's1', retries_left: 0,
+    step: 'verify-1', step_status: StepStatus.Failed,
+    steps: [{ step_id: 'verify-1', status: StepStatus.Failed, kind: StepKind.Verify,
+              error: '缺少模块', turn_id: null }],
+    base_sha: 'a'.repeat(40), candidate_sha: sha, source_branch: null, diff: null,
+    report: { candidate_sha: sha, report_id: 'r2', verdict: Verdict.Inconclusive,
+              created_at: 123000, checks: [{ label: '缺少模块', passed: false }] },
+    decision: null, delivery: null, allowed_actions: [Action.Reverify], last_seq: 4,
+  })
+  const command = new TaskDetail(row).command(Action.Reverify)
+  expect(commandAction(command)).toBe(Action.Reverify)
+  expect(command).toEqual({ expected_version: 1, request_id: expect.any(String),
+                            candidate_sha: sha, report_id: 'r2' })
+  for (const change of [
+    { allowed_actions: [] }, { candidate_sha: 'd'.repeat(40) }, { report: null },
+    { status: WorkflowState.Verifying }, { report: { ...row.report!, verdict: Verdict.Pass } },
+  ]) expect(new TaskDetail({ ...row, ...change }).allows(Action.Reverify)).toBe(false)
+})
+
 it('重试只接受后端授权的失败执行步骤，不复制会话或模型参数', () => {
   const row = detail.parse({
     ...card, status: WorkflowState.Blocked, session_id: 's1', retries_left: 1,
     step: 'execute-1', step_status: StepStatus.Failed,
     steps: [{ step_id: 'execute-1', status: StepStatus.Failed, kind: StepKind.Execute,
               error: '模型 ID 不受支持', turn_id: null }],
-    candidate_sha: null, source_branch: null, diff: null, report: null, decision: null,
+    base_sha: null, candidate_sha: null, source_branch: null, diff: null, report: null, decision: null,
     delivery: null, allowed_actions: [Action.Retry], last_seq: 3,
   })
   const task = new TaskDetail(row)

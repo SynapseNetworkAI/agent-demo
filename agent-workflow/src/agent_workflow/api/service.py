@@ -8,7 +8,7 @@ from typing import Protocol
 
 from ..workflow.domain.state import WorkflowState
 from .schemas import (
-    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, TaskCostView,
+    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, ReverifyTask, TaskCostView,
     TaskDetail, TaskPage, TaskReceipt,
 )
 
@@ -31,6 +31,10 @@ class TaskBoard(Protocol):
 
     def cost(self, run_id: int, *, actor: str) -> TaskCostView:
         """只读取本人任务的模型用量和估算金额，保留未计价及失败尝试。"""
+        ...
+
+    def reverify(self, run_id: int, command: ReverifyTask, *, actor: str) -> TaskReceipt:
+        """核实当前报告和提交，创建新的独立验收步骤，保留已有测试和 Agent 记录。"""
         ...
 
     def retry(self, run_id: int, command: RetryTask, *, actor: str) -> TaskReceipt:

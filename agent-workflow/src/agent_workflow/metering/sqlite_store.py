@@ -71,13 +71,64 @@ class SQLiteUsageStore:
                 elif item.charge is not None and item.charge != previous.charge:
                     if previous.charge is not None:
                         raise UsageConflict("已计价的记录不能更换价格快照")
-                    db.execute("""
-                        UPDATE workflow_model_calls SET price_version=?, cost_amount=?, currency=?
-                        WHERE invocation_id=? AND source_call_id=? AND price_version IS NULL
-                    """, (*_price(item), batch.invocation_id, item.source_call_id))
+                    self._fill_price(db, batch.invocation_id, item)
             if expected is not None and len(existing) + added > expected:
                 raise UsageConflict("累计用量记录数超过已确认的应有条数")
         return added
+
+    @staticmethod
+    def _fill_price(db: sqlite3.Connection, invocation_id: str, item: ModelUsage) -> None:
+        """SDK 重放和离线补价复用同一条条件更新。既不新增调用，也不重写已有价格。"""
+        changed = db.execute("""
+            UPDATE workflow_model_calls SET price_version=?, cost_amount=?, currency=?
+            WHERE invocation_id=? AND source_call_id=? AND price_version IS NULL
+              AND cost_amount IS NULL AND currency IS NULL
+        """, (*_price(item), invocation_id, item.source_call_id))
+        if changed.rowcount != 1:
+            raise UsageConflict("补价时调用记录已变化")
+
+    def unpriced(self, run_id: int | None) -> tuple[tuple[str, ModelUsage], ...]:
+        """按执行尝试读取未计价行。失败和中断也可能已经产生费用，不能按状态过滤。"""
+        with closing(open_database(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            if run_id is not None and not db.execute(
+                    "SELECT 1 FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone():
+                raise KeyError(run_id)
+            rows = db.execute("""
+                SELECT c.* FROM workflow_model_calls c
+                JOIN workflow_agent_turns t ON t.invocation_id=c.invocation_id
+                WHERE c.price_version IS NULL AND (? IS NULL OR t.run_id=?)
+                ORDER BY c.id
+            """, (run_id, run_id))
+            return tuple((row["invocation_id"], _usage(row)) for row in rows)
+
+    def apply_prices(self, items: tuple[tuple[str, ModelUsage], ...]) -> int:
+        """整批原子提交。查价发生在写锁之外，锁内核对事实，防止把旧价格贴到新用量上。"""
+        if not items:
+            return 0
+        with closing(open_database(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            updated = 0
+            for invocation, item in items:
+                item.validate()
+                if item.charge is None:
+                    raise ValueError("补价记录必须携带价格快照")
+                row = db.execute("""SELECT * FROM workflow_model_calls
+                                    WHERE invocation_id=? AND source_call_id=?""",
+                                 (invocation, item.source_call_id)).fetchone()
+                if row is None:
+                    raise UsageConflict("补价前原调用已删除")
+                current = _usage(row)
+                if replace(current, charge=None) != replace(item, charge=None):
+                    raise UsageConflict("补价前用量已变化，请重新检查")
+                if current.charge is not None:
+                    # 另一进程已先提交，保留首个已确认的版本，即使两个进程使用不同价目。
+                    continue
+                self._fill_price(db, invocation, item)
+                updated += 1
+            return updated
 
     @staticmethod
     def _merge_scope(db: sqlite3.Connection, batch: UsageBatch) -> int | None:

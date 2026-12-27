@@ -33,6 +33,7 @@ export enum AgentRole {
 }
 export enum Action {
   Retry = 'RETRY',
+  Reverify = 'REVERIFY',
   Approve = 'APPROVE',
   Reject = 'REJECT',
   Reconcile = 'RECONCILE',
@@ -78,6 +79,19 @@ export enum Coverage {
   Unknown = 'UNKNOWN',
 }
 
+// 采集看执行尝试，计价看已经落库的用量行。两种进度都由服务端判断。
+export enum UsageStatus {
+  Complete = 'COMPLETE',
+  Partial = 'PARTIAL',
+  Unknown = 'UNKNOWN',
+}
+export enum PricingStatus {
+  Priced = 'PRICED',
+  Partial = 'PARTIAL',
+  Unpriced = 'UNPRICED',
+  Unknown = 'UNKNOWN',
+}
+
 // 与 FastAPI 的 schemas.py 一一对应。先校验服务端的字段，再把有类型的对象交给领域层。
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
 const positiveInt = z.int().positive()
@@ -112,10 +126,14 @@ interface VersionedCommand {
 }
 // 后端通过任务编号和版本定位失败尝试。前端不能指定 step、模型或强制解除暂停。
 export type RetryTask = VersionedCommand
-export interface DecideTask extends VersionedCommand {
-  decision: Action.Approve | Action.Reject
+// 审批和重新验收都必须指明用户在详情里看到的同一份候选证据。
+interface CandidateCommand extends VersionedCommand {
   candidate_sha: string
   report_id: string
+}
+export type ReverifyTask = CandidateCommand
+export interface DecideTask extends CandidateCommand {
+  decision: Action.Approve | Action.Reject
 }
 export interface ReconcileTask extends VersionedCommand {
   operation_id: string
@@ -149,10 +167,13 @@ const step = z.object({
 })
 const report = z.object({
   report_id: id,
+  created_at: z.int(),
+  diagnosis: z.string().nullish(),
   candidate_sha: sha,
   verdict: z.enum(Verdict),
   checks: z.array(z.object({ label: z.string(), passed: z.boolean() })),
 })
+export type VerificationReport = z.infer<typeof report>
 const delivery = z.object({
   operation_id: id,
   status: z.enum(DeliveryStatus),
@@ -165,10 +186,12 @@ export const detail = card.extend({
   session_id: z.string().min(1),
   retries_left: z.int().nonnegative(),
   steps: z.array(step),
+  base_sha: sha.nullable(),
   candidate_sha: sha.nullable(),
   source_branch: z.string().nullable(),
   diff: z.string().nullable(),
   report: report.nullable(),
+  previous_reports: z.array(report).default([]),
   decision: z.enum([Action.Approve, Action.Reject]).nullable(),
   delivery: delivery.nullable(),
   allowed_actions: z.array(z.enum(Action)),
@@ -179,6 +202,11 @@ export type DetailData = z.infer<typeof detail>
 const count = z.int().nonnegative()
 export const costSummary = z.object({
   coverage: z.enum(Coverage),
+  usage_status: z.enum(UsageStatus),
+  pricing_status: z.enum(PricingStatus),
+  collected_attempts: count,
+  priced_records: count,
+  missing_breakdown_records: count,
   attempt_count: count,
   complete_attempts: count,
   record_count: count,
@@ -190,9 +218,10 @@ export const costSummary = z.object({
     // 服务端已按币种求和。保留纳单位字符串，不能先转成浮点数。
     cost_amount: z.string().regex(/^(0|[1-9]\d*)$/),
   })),
-}).refine((s) => s.complete_attempts <= s.attempt_count &&
-  s.call_records <= s.record_count && s.unpriced_records <= s.record_count &&
-  s.known_costs.length <= s.record_count - s.unpriced_records)
+}).refine((s) => s.complete_attempts <= s.collected_attempts &&
+  s.collected_attempts <= s.attempt_count && s.call_records <= s.record_count &&
+  s.priced_records + s.unpriced_records === s.record_count &&
+  s.missing_breakdown_records <= s.unpriced_records && s.known_costs.length <= s.priced_records)
 export type CostSummary = z.infer<typeof costSummary>
 
 export const taskCost = z.object({

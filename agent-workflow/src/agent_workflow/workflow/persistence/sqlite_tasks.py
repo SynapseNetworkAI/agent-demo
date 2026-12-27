@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterator
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import TypeAdapter
 
@@ -37,6 +37,8 @@ from ..domain.errors import WorkflowDataError
 from ..domain.recovery import RetryEvidence, manual_retry_allowed
 from ..domain.state import WorkflowEvent, WorkflowState, transition
 from ..domain.store import RunSnapshot
+from ..domain.verification import reverify_allowed
+from .completion import enqueue
 
 
 class SubmissionConflict(Exception):
@@ -67,6 +69,13 @@ def _fields(row: sqlite3.Row) -> dict[str, Any]:
 
 def _run(row: sqlite3.Row) -> WorkflowRun:
     return WorkflowRun(**(_fields(row) | {"status": WorkflowState(row["status"])}))
+
+
+def _report(row: sqlite3.Row) -> VerificationReport:
+    fields = _fields(row)
+    fields["checks"] = _checks.validate_json(fields.pop("checks_json"))
+    fields["verdict"] = Verdict(fields["verdict"])
+    return VerificationReport(**fields)
 
 
 def _step(row: sqlite3.Row) -> WorkflowStep:
@@ -230,10 +239,7 @@ class SQLiteTaskStore:
                 ORDER BY created_at DESC, rowid DESC LIMIT 1
             """, (*key, report_id, report_id)).fetchone()
             if checked:
-                fields = _fields(checked)
-                fields["checks"] = _checks.validate_json(fields.pop("checks_json"))
-                fields["verdict"] = Verdict(fields["verdict"])
-                report = VerificationReport(**fields)
+                report = _report(checked)
             delivery = db.execute("""
                 SELECT * FROM workflow_operations WHERE run_id=? AND candidate_sha=?
             """, key).fetchone()
@@ -246,6 +252,62 @@ class SQLiteTaskStore:
             failed = self._latest(db, run_id, steps[-1].step_id)
         return RunSnapshot(run=run, steps=steps, candidate=candidate, report=report,
                            approval=approval, operation=operation, last_seq=last_seq, failed_attempt=failed)
+
+    def previous_reports(self, report: VerificationReport, *, actor: str) -> tuple[VerificationReport, ...]:
+        """仅详情页读取当前提交上更早的报告。即使并发产生了新报告，也不混入这次快照。"""
+        with self._transaction() as db:
+            rows = db.execute("""
+                SELECT p.* FROM workflow_reports p
+                JOIN workflow_runs r ON r.run_id=p.run_id
+                JOIN workflow_reports active ON active.report_id=? AND active.run_id=p.run_id
+                     AND active.candidate_sha=p.candidate_sha
+                WHERE p.run_id=? AND p.candidate_sha=? AND r.submitted_by=?
+                  AND (p.created_at,p.rowid)<(active.created_at,active.rowid)
+                ORDER BY p.created_at DESC,p.rowid DESC LIMIT 5
+            """, (report.report_id, report.run_id, report.candidate_sha, actor))
+            return tuple(_report(row) for row in rows)
+
+    def reverify(self, run_id: int, *, actor: str, request_id: str, expected_version: int,
+                 candidate_sha: str, report_id: str, now: int) -> int:
+        """重新排队独立验收，原报告、候选、尝试记录、修复预算全部保留。
+
+        在同一个 BEGIN IMMEDIATE 事务中复核权限、递增版本、新建 VERIFY 和写事件。
+        同一请求重放时即使已进入交付也只返回原版本。不同请求竞争时只有一方能更新。
+        """
+        event = WorkflowEvent.REVERIFY
+        # 事件 ID 绑定完整请求，避免同一个请求号换成另一个 SHA 或旧报告后命中原回执。
+        event_id = str(uuid5(NAMESPACE_URL,
+                             f"reverify/{run_id}/{request_id}/{expected_version}/{candidate_sha}/{report_id}"))
+        with self._transaction(write=True) as db:
+            snapshot = self._snapshot(db, run_id)
+            if snapshot is None or snapshot.run.submitted_by != actor:
+                raise RetryConflict("任务不可用，请刷新详情")
+            prior = db.execute("""SELECT event_id, run_version FROM workflow_outbox
+                                  WHERE run_id=? AND event_type=? AND request_id=?""",
+                               (run_id, event, request_id)).fetchone()
+            if prior:
+                if prior["event_id"] != event_id:
+                    raise RetryConflict("请求编号已用于其他重验内容")
+                return prior["run_version"]
+            run = snapshot.run
+            if (run.version != expected_version or run.candidate_sha != candidate_sha
+                    or not snapshot.report or snapshot.report.report_id != report_id
+                    or not reverify_allowed(snapshot)):
+                raise RetryConflict("当前候选、验收报告或任务状态已变化，请重新核对")
+            target = transition(run.status, event, retries_left=run.retries_left)
+            timestamp = db_time(now)
+            updated = db.execute("""UPDATE workflow_runs SET status=?, version=version+1, updated_at=?
+                                    WHERE run_id=? AND version=? AND candidate_sha=? AND status=?""",
+                                 (target, timestamp, run_id, expected_version, candidate_sha, run.status))
+            if updated.rowcount != 1:
+                raise RetryConflict("任务已变化，无法重验")
+            enqueue(db, run_id, StepKind.VERIFY, timestamp)
+            db.execute("""INSERT INTO workflow_outbox
+                       (event_id,run_id,seq,event_type,run_version,request_id,detail,created_at)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                       (event_id, run_id, snapshot.last_seq + 1, event, expected_version + 1,
+                        request_id, f"原候选 {candidate_sha} 已重新排队验收", timestamp))
+            return expected_version + 1
 
     def find_turn(self, run_id: int, turn_id: str, *, actor: str) -> TurnReference | None:
         """一次查询同时核对任务归属、步骤和回执，避免用别人的 turn_id 读取会话。

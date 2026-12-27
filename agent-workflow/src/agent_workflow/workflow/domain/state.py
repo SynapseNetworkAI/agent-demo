@@ -43,7 +43,7 @@ class WorkflowState(StrEnum):
 
     # 请求可能已在远端生效。恢复时先核对原操作，避免重复创建草稿。
     UNKNOWN = "UNKNOWN"
-    # 遇到无法自动处理的问题，保留现场等待人工介入。第 05 题没有自动恢复事件。
+    # 遇到无法自动处理的问题，保留现场。人工动作需要先在事务中复核失败原因。
     BLOCKED = "BLOCKED"
 
     READY = "READY"  # 终态。已核对草稿，可以交给人评审，尚未合并。
@@ -66,6 +66,7 @@ class WorkflowEvent(StrEnum):
     PATCH_READY = "PATCH_READY"  # 已找到可供验收的候选修改。
     EXECUTION_BLOCKED = "EXECUTION_BLOCKED"  # 缺少候选或执行受阻，需要人工处理。
     MANUAL_RETRY = "MANUAL_RETRY"  # 已核实可安全重做，提交人确认重新排队。
+    REVERIFY = "REVERIFY"  # 提交人要求用原候选再做一次独立验收，不重做开发。
 
     # 由独立验收器确认报告，模型不能给自己的提交授权。
     TEST_FAILED = "TEST_FAILED"  # 测试已执行，确认候选存在需要修复的问题。
@@ -93,6 +94,7 @@ _TRANSITIONS: dict[tuple[WorkflowState, WorkflowEvent], WorkflowState] = {
     # 人工重试只重新开放原 EXECUTE 步骤。旧版暂停的工单仍在 EXECUTING，
     # 两条路径都要由存储层先核实失败凭据，不能仅根据工单阶段决定是否重做。
     (WorkflowState.BLOCKED, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
+    (WorkflowState.BLOCKED, WorkflowEvent.REVERIFY): WorkflowState.VERIFYING,
     (WorkflowState.EXECUTING, WorkflowEvent.MANUAL_RETRY): WorkflowState.EXECUTING,
     # 自动任务以独立通过报告作为创建草稿的依据，不在队列中等待审批。
     (WorkflowState.EXECUTING, WorkflowEvent.CODE_READY): WorkflowState.EXECUTING,

@@ -24,16 +24,45 @@ request_timeout_seconds = 120
 health_check_enabled = true  # 领取前查 /models，严格匹配 model 与 id，不发推理请求
 health_check_interval = 60   # 单位为秒。单次运行的 Worker 每次启动都会重新检查
 
-# 模型计价可选。默认仅记录用量，匹配不到价格时金额为空。下面是虚构样例，不能作为真实报价。
-# 启用时按服务合同填写每百万 Token 的价格。生效时间为东八区，包含起点，不含终点。
-# [[metering.prices]]
-# version = "demo-1"
-# provider = "demo"
-# model = "flash"
-# currency = "CNY"
-# valid_from = "2026-01-01 00:00:00"
-# valid_until = "2027-01-01 00:00:00"  # 无截止日期可省略
-# input_per_million = "1"
-# cache_read_per_million = "0.02"
-# cache_write_per_million = "1"
-# output_per_million = "4"
+# DeepSeek 官方人民币刊例价，每百万 Token。https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+# 2026-12-27 核对。以下是本项目选用的估价窗口，调价时截断旧规则、增加新版本。
+# 按北京时间确定价格，周一至周五 09–12、14–18 点按两倍计价，周末及放假日全天空闲。
+# 2026 年 12 月无额外假日。2027 年放假安排见 https://gaj.wuhan.gov.cn/jmzx/gwyxx/202611/t20261106_2875651.html
+[metering]
+off_peak_dates = [
+    2027-01-01, 2027-01-02, 2027-01-03,
+    2027-02-05, 2027-02-06, 2027-02-07, 2027-02-08, 2027-02-09,
+    2027-02-10, 2027-02-11, 2027-02-12, 2027-02-13,
+    2027-04-03, 2027-04-04, 2027-04-05,
+    2027-05-01, 2027-05-02, 2027-05-03, 2027-05-04, 2027-05-05,
+    2027-06-09, 2027-09-15,
+    2027-10-01, 2027-10-02, 2027-10-03, 2027-10-04, 2027-10-05, 2027-10-06, 2027-10-07,
+]
+
+# SDK 将普通输入、缓存读、缓存写拆成互斥数量。官方未单列写价，写入按未命中估算。
+# 供应商与模型名要与已采集的用量完全匹配。
+[[metering.prices]]
+version = "ds-flash-cny-202612"
+provider = "deepseek-official"
+model = "deepseek-flash"
+currency = "CNY"
+valid_from = "2026-12-01 00:00:00"
+valid_until = "2028-01-01 00:00:00"
+input_per_million = "1"
+cache_read_per_million = "0.02"
+cache_write_per_million = "1"
+output_per_million = "4"
+peak_multiplier = "2"
+
+[[metering.prices]]
+version = "ds-v4-pro-cny-202612"
+provider = "deepseek-official"
+model = "deepseek-v4-pro"
+currency = "CNY"
+valid_from = "2026-12-01 00:00:00"
+valid_until = "2028-01-01 00:00:00"
+input_per_million = "4.5"
+cache_read_per_million = "0.15"
+cache_write_per_million = "4.5"
+output_per_million = "13.5"
+peak_multiplier = "2"

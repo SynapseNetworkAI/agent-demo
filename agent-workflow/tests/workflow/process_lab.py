@@ -85,6 +85,7 @@ class ProcessTests(RunnerCase):
         self.verify.return_value = StepResult(event=WorkflowEvent.VERIFIED, report=REPORT)
 
     def test_execute_forwards_the_same_work_and_result(self):
+        """开发步骤被分派给执行方法，传入同一份领取快照并保留原执行结果。"""
         work = claimed()
         result = self.runner._process(work)
         self.execute.assert_called_once_with(work)
@@ -93,6 +94,7 @@ class ProcessTests(RunnerCase):
         self.assertIs(result, self.execute.return_value)
 
     def test_verify_never_starts_another_agent_turn(self):
+        """验收步骤只调用验收方法，不能开启额外的 Agent 对话。"""
         work = claimed(VERIFYING, VERIFY, candidate=CANDIDATE)
         result = self.runner._process(work)
         self.verify.assert_called_once_with(work)
@@ -101,6 +103,7 @@ class ProcessTests(RunnerCase):
         self.assertIs(result, self.verify.return_value)
 
     def test_steps_from_other_phases_are_rejected(self):
+        """当前任务阶段不允许的步骤类型应在分派前被拒绝，执行与验收均不启动。"""
         for kind in (StepKind.VERIFY, StepKind.DELIVER, StepKind.RECONCILE):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 self.runner._process(claimed(step=replace(EXECUTE, kind=kind)))
@@ -108,6 +111,7 @@ class ProcessTests(RunnerCase):
         self.verify.assert_not_called()
 
     def test_reclaimed_step_pauses_before_repeating_a_side_effect(self):
+        """旧步骤已被接管但没有恢复凭据时先暂停，避免再次执行可能有副作用的操作。"""
         # 旧 Worker 可能已经改过文件。当前练习还没有恢复证据，不能盲目重复执行。
         result = self.runner._process(claimed(step=replace(EXECUTE, epoch=2)))
         self.assertIsNone(result.event)
@@ -116,6 +120,7 @@ class ProcessTests(RunnerCase):
         self.verify.assert_not_called()
 
     def test_new_repair_step_is_not_a_reclaim(self):
+        """新建的修复步骤即使步骤编号递增，只要是首次领取也应正常执行。"""
         repair = replace(EXECUTE, step_id="execute-2", epoch=1)
         work = claimed(replace(RUN, version=6, retries_left=0, candidate_sha=CANDIDATE.candidate_sha),
                        repair, candidate=CANDIDATE, report=FAILED)
@@ -127,6 +132,7 @@ class ProcessTests(RunnerCase):
 
 class PromptTests(RunnerCase):
     def test_prompt_includes_the_task_and_target(self):
+        """开发提示词包含当前工单的标题、验收标准、仓库和目标分支，不能使用固定示例。"""
         # 换一张内容不同的工单，防止把磁盘告警示例写死也能通过测试。
         other = replace(RUN, title="修复导出文件名", criteria="中文文件名可正常下载",
                         repository="report-service", target_branch="release")
@@ -137,6 +143,7 @@ class PromptTests(RunnerCase):
                     self.assertIn(fact, prompt)
 
     def test_repair_uses_only_failures_for_this_candidate(self):
+        """生成修复提示词时只带入本次候选的失败检查项，避免干扰开发判断。"""
         run = replace(RUN, version=6, candidate_sha=CANDIDATE.candidate_sha)
         step = replace(EXECUTE, step_id="execute-2")
         prompt = self.runner._build_prompt(claimed(run, step, candidate=CANDIDATE, report=FAILED))
@@ -144,6 +151,7 @@ class PromptTests(RunnerCase):
         self.assertNotIn("19 GiB 正常告警", prompt)
 
     def test_unrelated_or_inconclusive_report_keeps_the_base_prompt(self):
+        """验收报告属于其他候选或结论不明确时，沿用原任务提示词，不追加修复要求。"""
         run = replace(RUN, version=6, candidate_sha=CANDIDATE.candidate_sha)
         step = replace(EXECUTE, step_id="execute-2")
         base = self.runner._build_prompt(claimed(run, step, candidate=CANDIDATE))
@@ -164,6 +172,7 @@ class ExecuteTests(RunnerCase):
         self.work = claimed()
 
     def test_candidate_is_forwarded_with_the_saved_turn(self):
+        """执行器返回可信候选时，步骤结果同时携带已保存的轮次和候选，等待后续调度。"""
         self.executor.execute.return_value = AgentResult(turn_id="t1", answer="已修改", candidate=CANDIDATE)
         result = self.runner._execute(self.work)
         self.prompt.assert_called_once_with(self.work)
@@ -174,6 +183,7 @@ class ExecuteTests(RunnerCase):
         self.verifier.verify.assert_not_called()
 
     def test_text_or_another_steps_candidate_cannot_start_verification(self):
+        """模型口头声称已提交或提供其他任务、步骤的候选时阻止流转，同时保留本轮编号。"""
         for candidate in (None, replace(CANDIDATE, run_id=18), replace(CANDIDATE, step_id="execute-2")):
             with self.subTest(candidate=candidate):
                 self.executor.execute.return_value = AgentResult(
@@ -196,6 +206,7 @@ class VerifyTests(RunnerCase):
         super().tearDown()
 
     def test_pass_verifies_exact_candidate_without_new_turn(self):
+        """验收通过必须对应当前候选提交，验证阶段不创建新的 Agent 轮次。"""
         self.verifier.verify.return_value = REPORT
         result = self.runner._verify(self.work)
         self.verifier.verify.assert_called_once_with(VERIFYING, CANDIDATE)
@@ -204,6 +215,7 @@ class VerifyTests(RunnerCase):
         self.assertIsNone(result.turn_id)
 
     def test_failed_checks_stay_test_failed_even_with_no_retry_left(self):
+        """即使修复次数已耗尽，明确失败的检查仍产生测试失败事件，由状态机决定后续动作。"""
         # 余额决定状态迁移，不改变测试确实失败的事实。
         self.verifier.verify.return_value = FAILED
         work = claimed(replace(VERIFYING, retries_left=0), VERIFY, candidate=CANDIDATE)
@@ -212,6 +224,7 @@ class VerifyTests(RunnerCase):
         self.assertEqual(result.report, FAILED)
 
     def test_inconclusive_preserves_the_report_without_event(self):
+        """验收无法得出结论时保留诊断报告，不产生通过或业务失败事件。"""
         report = replace(REPORT, verdict=Verdict.INCONCLUSIVE, checks=())
         self.verifier.verify.return_value = report
         result = self.runner._verify(self.work)
@@ -220,6 +233,7 @@ class VerifyTests(RunnerCase):
         self.assertTrue(result.error)
 
     def test_missing_or_stale_candidate_never_reaches_verifier(self):
+        """没有候选或候选已过时时，必须在调用独立验收器之前阻止执行。"""
         for candidate in (None, replace(CANDIDATE, candidate_sha="b" * 40), replace(CANDIDATE, run_id=18)):
             with self.subTest(candidate=candidate):
                 result = self.runner._verify(claimed(VERIFYING, VERIFY, candidate=candidate))
@@ -228,11 +242,13 @@ class VerifyTests(RunnerCase):
         self.verifier.verify.assert_not_called()
 
     def test_missing_verifier_pauses(self):
+        """未配置验收器时请求暂停，不能把未检查的代码视作已通过。"""
         result = replace(self.runner, verifier=None)._verify(self.work)
         self.assertIsNone(result.event)
         self.assertTrue(result.error)
 
     def test_unrelated_or_empty_pass_report_cannot_approve(self):
+        """来自其他任务或版本的通过报告以及空检查报告均不能批准当前候选。"""
         for report in (replace(REPORT, run_id=18), replace(REPORT, candidate_sha="b" * 40),
                        replace(REPORT, checks=()), replace(REPORT, checks=FAILED.checks)):
             with self.subTest(report=report):

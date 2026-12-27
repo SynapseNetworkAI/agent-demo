@@ -31,6 +31,7 @@ class MeteringSchemaTests(JournalFixture):
               total, amount, version, currency, at))
 
     def test_detail_has_direct_composite_foreign_key_to_attempt(self):
+        """用量明细通过一组复合外键直接关联执行尝试，保证归属和统计粒度一致。"""
         links = self.db.execute("PRAGMA foreign_key_list(workflow_model_calls)").fetchall()
         self.assertEqual({(row[2], row[3], row[4]) for row in links}, {
             ("workflow_agent_turns", "invocation_id", "invocation_id"),
@@ -39,6 +40,7 @@ class MeteringSchemaTests(JournalFixture):
         self.assertEqual(len({row[0] for row in links}), 1)
 
     def test_batch_must_belong_to_an_existing_invocation(self):
+        """尝试不存在或回执与登记范围不匹配时，数据库拒绝写入孤立的用量明细。"""
         with self.assertRaises(sqlite3.IntegrityError):
             self.detail()  # 尚未声明粒度。
         with self.assertRaises(sqlite3.IntegrityError):
@@ -49,6 +51,7 @@ class MeteringSchemaTests(JournalFixture):
             self.detail()
 
     def test_readable_event_time_round_trips_without_another_conversion(self):
+        """调用时间以可读文本存储，读取时保留原值，不再重复换算时区。"""
         usage = replace(CALL, created_at="2026-12-26 16:43:19")
         usage.validate()
         self.batch(count=1)
@@ -57,6 +60,7 @@ class MeteringSchemaTests(JournalFixture):
         self.assertEqual(tuple(row), ("text", usage.created_at))
 
     def test_partial_data_is_legal_but_duplicate_call_is_rejected(self):
+        """未计价记录与已确认零费用的记录可以共存，同一尝试内重复的模型响应必须被拒绝。"""
         self.batch()
         self.detail()
         with self.assertRaises(sqlite3.IntegrityError):
@@ -67,6 +71,7 @@ class MeteringSchemaTests(JournalFixture):
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_source_id_is_unique_only_within_one_invocation(self):
+        """同一来源消息编号可以出现在不同尝试中，唯一性仅限制单次执行尝试。"""
         self.batch()
         self.detail()
         # 不同的 SDK 会话可能重复使用同一个上游编号。
@@ -82,6 +87,7 @@ class MeteringSchemaTests(JournalFixture):
         self.detail()
 
     def test_turn_and_call_cannot_both_be_charged(self):
+        """同一尝试不能同时登记整轮汇总和逐次调用，避免重复收费。"""
         self.batch(grain="TURN", count=1)
         with self.assertRaises(sqlite3.IntegrityError):
             self.detail()  # 与整轮批次的粒度冲突。
@@ -92,6 +98,7 @@ class MeteringSchemaTests(JournalFixture):
             self.detail(grain="TURN", source="@turn")
 
     def test_only_an_unpriced_turn_can_keep_an_unknown_input_split(self):
+        """只有尚未计价的整轮回执可以缺少输入拆分，禁止给未知分项的明细附加价格。"""
         self.batch(grain="TURN", count=1)
         turn = dict(grain="TURN", source="@turn", tokens=None, cache_read=None, cache_write=None)
         for invalid in (dict(cache_read=0), dict(total=1),
@@ -101,6 +108,7 @@ class MeteringSchemaTests(JournalFixture):
         self.detail(**turn)
 
     def test_count_and_price_constraints(self):
+        """不合法的采集数量、Token 计数与费用字段都应被数据库拒绝，不能留下无效明细。"""
         for grain, count in (("CALL", -1), ("TURN", 2), ("OTHER", 1)):
             with self.subTest(grain=grain, count=count), self.assertRaises(sqlite3.IntegrityError):
                 self.batch(grain=grain, count=count)

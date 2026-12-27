@@ -15,12 +15,14 @@ class RecoveryManagerTests(JournalFixture):
         return self.journal.latest(self.run_id, self.step.step_id)
 
     def test_crash_before_begin_still_allows_first_execution(self):
+        """前任在登记输入前退出，没有历史尝试时允许接管者首次执行。"""
         # 本例保证所有 SDK 输入都先登记。A 在 begin 之前退出，B 仍是首次执行。
         latest = self.take_over()
         self.assertIsNone(latest)
         self.assertIs(RecoveryManager().decide(latest, max_attempts=1), RecoveryAction.EXECUTE)
 
     def test_crash_after_begin_cannot_authorize_resending(self):
+        """前任已经登记但未确认输入结果时，接管者不能假定业务请求没有发出。"""
         # A 没来得及调用 record_failure。外部工具可能已经写入，不能凭剩余次数重发。
         self.begin()
         latest = self.take_over()
@@ -28,6 +30,7 @@ class RecoveryManagerTests(JournalFixture):
         self.assertIs(RecoveryManager().decide(latest, max_attempts=3), RecoveryAction.PAUSE)
 
     def test_crash_between_complete_and_finish_requires_verified_result(self):
+        """成功回执写入后、步骤完成前进程退出，只有独立核实产物后才能恢复原结果。"""
         invocation = self.begin()
         self.complete(invocation)
         latest = self.take_over()
@@ -44,6 +47,7 @@ class RecoveryManagerTests(JournalFixture):
                              evidence_verified=True), RecoveryAction.PAUSE)
 
     def test_retry_reuses_failure_classification_and_checks_current_budget(self):
+        """恢复时沿用原失败分类并检查当前尝试上限，不能仅因还有次数就自动重试。"""
         failure = AttemptFailure(status=AttemptStatus.FAILED, error_code=AttemptErrorCode.BEFORE_INPUT,
                                  error_message="任务尚未发出", retryable=True)
         self.assertTrue(self.journal.record_failure(self.ticket, self.begin(), failure, clock=lambda: 4_000))

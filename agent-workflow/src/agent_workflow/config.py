@@ -1,8 +1,9 @@
-"""工作流只解析数据库和执行器配置，外部 SDK 模式无需加载自研模型或分词器。"""
+"""工作流加载数据库、执行器和计价配置，外部 SDK 模式无需加载自研模型或分词器。"""
 
 import os
 import tomllib
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from functools import cache
@@ -140,6 +141,11 @@ def _price_catalog(section: dict) -> VersionedPriceCatalog:
             raise ValueError("价目时间需要东八区整秒文本")
         return result
 
+    # TOML 中不加引号的日期由 tomllib 解析成 date。拒绝字符串和 datetime，
+    # 否则类型不一致会让假日悄悄落入工作日高峰价。
+    holidays = section.get("off_peak_dates", [])
+    if not isinstance(holidays, list) or any(type(day) is not date for day in holidays):
+        raise ConfigurationError("metering.off_peak_dates 需要不带引号的 TOML 日期数组")
     rules = []
     for number, spec in enumerate(section.get("prices", []), start=1):
         try:
@@ -151,10 +157,11 @@ def _price_catalog(section: dict) -> VersionedPriceCatalog:
                 cache_read_per_million=Decimal(str(spec["cache_read_per_million"])),
                 cache_write_per_million=Decimal(str(spec["cache_write_per_million"])),
                 output_per_million=Decimal(str(spec["output_per_million"])),
+                peak_multiplier=Decimal(str(spec.get("peak_multiplier", 1))),
             ))
         except (OSError, OverflowError, ValueError, TypeError, KeyError, InvalidOperation) as exc:
             raise ConfigurationError(f"metering.prices 第 {number} 条的字段、时间或金额格式错误") from exc
-    return VersionedPriceCatalog(rules=tuple(rules))
+    return VersionedPriceCatalog(rules=tuple(rules), off_peak_dates=frozenset(holidays))
 
 
 def _read_settings(path: Path | None) -> WorkflowSettings:

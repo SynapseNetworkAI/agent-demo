@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 def observe_usage(recorder: UsageRecorder, invocation_id: str, extract: Callable[[], UsageBatch]) -> None:
     """计量失败只允许补录原凭据，不覆盖业务结论，更不能触发 Agent 重发。"""
     try:
+        # 把解析和落库都放进同一个异常边界。回执归属错了就拒绝整批，防止重试时把费用记到另一次尝试。
         batch = extract()
         if batch.invocation_id != invocation_id:
             raise ValueError("回执与执行尝试不匹配")

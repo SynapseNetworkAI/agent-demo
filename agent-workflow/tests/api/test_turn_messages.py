@@ -38,6 +38,7 @@ class TurnFixture(JournalFixture):
 
 class MessageAccessTests(TurnFixture):
     def test_forbidden_wrong_task_or_turn_does_not_read_storage(self):
+        """访问无权查看的任务或错误轮次时直接返回未找到，不能尝试读取底层会话。"""
         self.finish()
         with patch("agent_workflow.api.main.read_messages") as read:
             for url in (self.url.replace("sdk-turn", "invalid"), self.url.replace("/1/", "/999/")):
@@ -47,10 +48,12 @@ class MessageAccessTests(TurnFixture):
             read.assert_not_called()
 
     def test_completed_invocation_not_yet_accepted_is_private(self):
+        """SDK 已经完成但工作流尚未采纳的回执不能通过任务详情访问。"""
         turn = self.complete(self.begin())
         self.assertEqual(self.http.get(f"/api/tasks/{self.run_id}/turns/{turn}/messages").status_code, 404)
 
     def test_only_a_verified_adoption_may_link_an_older_epoch(self):
+        """只有经过接管确认的旧代次结果可以回放，读取归档仍使用产出它的原始代次。"""
         self.finish()
         with self.db:
             self.db.execute("UPDATE workflow_steps SET epoch=2")
@@ -63,6 +66,7 @@ class MessageAccessTests(TurnFixture):
             self.assertEqual(read.call_args.args[1].epoch, 1)
 
     def test_local_shows_arguments_and_output_without_raw_sdk_data(self):
+        """回放自研会话时保留消息顺序、工具参数和结果，隐藏密钥及内部字段，并禁止浏览器缓存。"""
         from agent_harness import AgentHarness
         from agent_harness.config import load_settings as local_settings
         from agent_harness.contracts import Message
@@ -148,6 +152,7 @@ class DeepSeekMessagesTests(TurnFixture):
         self.file.write_bytes(subprocess.check_output(["zstd", "-qc"], input=data.encode()))
 
     def test_only_requested_turn_and_no_private_blocks(self):
+        """DeepSeek 多轮归档只返回指定轮次的可见消息，排除其他轮次和私有内容，读操作不改变任务。"""
         self.write()
         before = self.store.get(self.run_id)
         response = self.http.get(self.url)
@@ -166,6 +171,7 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertEqual(self.store.get(self.run_id), before)
 
     def test_parallel_tools_pair_by_call_id_and_keep_long_output(self):
+        """并行工具逆序返回时仍能按调用编号配对，长输出末尾的信息完整保留。"""
         # 与 AG-2 一样，工具输出可能远超对话预览长度。并行工具按返回顺序展示。
         output = "line\n" * 3200 + "最后一行"
         self.events[8:8] = [
@@ -181,6 +187,7 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertIn("剩余 32 GiB", data[4]["text"])
 
     def test_multiline_script_and_error_keep_file_names_but_not_credentials(self):
+        """多行脚本和报错保留文件名与退出码，将用户主目录替换为波浪号并隐藏凭据。"""
         script = "cd /Users/private/project\ncat task-result.txt\ncli --token private"
         self.events[7]["data"]["arguments"] = json.dumps({
             "command": script, "headers": {"Authorization": "private"},
@@ -196,6 +203,7 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertEqual(response.json()[2]["text"], "File ~/project/task-result.txt\nexit code 1")
 
     def test_moved_archive_needs_exact_offline_proof_and_original_task_boundary(self):
+        """搬迁过的归档必须同时匹配离线指纹和原任务工作区，篡改内容或路径后拒绝展示。"""
         # 迁移凭据只认可离线核对过的归档。根目录变化不能放宽任务、步骤或 epoch 的校验。
         old = self.path.resolve().parent / "old"
         self.header["cwd"] = self.header["cwd"].replace("/work/runs/", "/old/runs/")
@@ -219,10 +227,12 @@ class DeepSeekMessagesTests(TurnFixture):
             self.assertEqual(self.http.get(self.url).status_code, 503)
 
     def test_missing_history_does_not_fabricate_messages(self):
+        """历史已清理时返回空消息列表，不根据任务标题或结果伪造对话。"""
         response = self.http.get(self.url)
         self.assertEqual((response.status_code, response.json()), (200, []))
 
     def test_mismatched_corrupt_or_unfinished_archive_never_leaks_partial_messages(self):
+        """会话归属不符、文件损坏或轮次未结束时返回服务异常，不泄露部分消息和私有内容。"""
         with self.assertLogs("agent_workflow.api.board", level="ERROR") as logs:
             self.file.write_bytes(b"private")
             self.assertEqual(self.http.get(self.url).status_code, 503)
@@ -238,6 +248,7 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertNotIn("private", str(logs.output).replace("/private/", "/"))
 
     def test_symlink_to_other_file_is_rejected(self):
+        """指向其他文件的归档符号链接无法通过校验，消息接口拒绝读取。"""
         self.write()
         other = self.file.rename(self.path.with_name("other.zstd"))
         self.file.symlink_to(other)

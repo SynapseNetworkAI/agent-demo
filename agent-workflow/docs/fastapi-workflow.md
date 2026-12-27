@@ -150,15 +150,35 @@ sequenceDiagram
 | `POST /api/tasks` | `CreateTask` | `202 TaskReceipt`，受理后由 Worker 领取 |
 | `GET /api/tasks/repositories` | 无 | `200`，已登记的完整 Git 地址列表 |
 | `GET /api/tasks` | `status`、`q`、`offset=0`、`limit=20` | `200 TaskPage`，含 items 和 next_offset |
-| `GET /api/tasks/{run_id}` | 任务编号 | `200 TaskDetail`，步骤、差异、报告、交付、可执行动作 |
+| `GET /api/tasks/{run_id}` | 任务编号 | `200 TaskDetail`，步骤、基线与候选 SHA、当前和历史验收报告、交付、可执行动作 |
 | `GET /api/tasks/{run_id}/cost` | 任务编号 | `200 TaskCostView`，任务汇总及分步骤的[模型用量、计量缺口与分币种金额](metering.md)。无权读取和任务不存在均返回 404 |
 | `POST /api/tasks/{run_id}/retry` | `RetryTask`，仅含 request_id 和 expected_version | `202 TaskReceipt`，复用原任务、会话和执行步骤 |
-| `POST /api/tasks/{run_id}/decisions` | `DecideTask` | `200 TaskReceipt`，审批已持久化，拒绝为 CANCELLED |
-| `POST /api/tasks/{run_id}/reconcile` | `ReconcileTask` | `202 TaskReceipt`，受理对原操作的核对 |
+| `POST /api/tasks/{run_id}/reverify` | `ReverifyTask`，绑定版本、请求编号、候选和报告 | `202 TaskReceipt`，原任务进入 `VERIFYING`，仅新建验收步骤 |
+| `POST /api/tasks/{run_id}/decisions` | `DecideTask` | `501`，人工审批练习接口。自动授权由完成事务写入 |
+| `POST /api/tasks/{run_id}/reconcile` | `ReconcileTask` | `501`，人工核对练习接口。Worker 自动核对原操作 |
 | `GET /api/tasks/{run_id}/events` | `after_seq=0`、`limit=50` | `200 EventView[]`，序号严格大于游标 |
 | `GET /api/tasks/{run_id}/turns/{turn_id}/messages` | 详情中的执行步骤轮次 | `200 MessageView[]`，该轮脱敏消息，按 position 排序 |
 
-`422` 表示格式校验不通过。后续实现时，无权限返回 `403`，目标不存在返回 `404`，版本过期、候选改变、请求编号被不同内容复用返回 `409`。请求编号、操作编号和报告编号使用字母、数字、下划线或连字符。仓库使用预先登记的逻辑别名，实际分支也需由服务端校验。
+`422` 表示格式校验不通过。仓库使用预先登记的完整 Git 地址，实际分支也由服务端校验。
+
+### 用量和金额的两个分母
+
+`GET /api/tasks/{run_id}/cost` 在任务和每一步的 `summary` 中返回 `usage_status` 与 `pricing_status`。用 `collected_attempts / attempt_count` 展示采集完整度，用 `priced_records / record_count` 展示计价完成度。保留 `coverage` 与 `complete_attempts` 的原有综合含义。仅允许本机命令行[补价](metering.md#reprice)，查询接口不会查新价或写库。
+
+### 重新验收原提交
+
+当 `allowed_actions` 包含 `REVERIFY` 时，客户端冻结详情的 `version`、`candidate_sha` 与 `report.report_id`。例如 AG-3 首次重验前，提交到 `POST /api/tasks/3/reverify` 的请求格式如下。示例中的旧版本已失效。
+
+```json
+{
+  "request_id": "reverify-example-3",
+  "expected_version": 9,
+  "candidate_sha": "b816eeb6668e4a7647737d90bda33c4a4b84193c",
+  "report_id": "eff23092-c4c6-4925-aed8-437368bd0cdc"
+}
+```
+
+`202` 只确认受理。网络重发时沿用原命令。非提交人和未知任务返回 `404`。版本、候选、报告或资格发生变化，同一请求号换内容时返回 `409`，应重新读取详情。`base_sha` 是首次固定的基线，尚不可读时为 `null`。`report` 表示当前候选已有的最新报告，授权后固定为该授权引用的报告。`previous_reports` 按新到旧返回同一候选最多五份更早的报告。每份报告含毫秒时间 `created_at`、检查项和可选的安全诊断 `diagnosis`。详见[重验时序图和 AG-3 复盘](reverification.md)。
 
 <a id="turn-messages"></a>
 

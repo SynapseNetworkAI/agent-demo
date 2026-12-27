@@ -22,6 +22,7 @@ const endpoints: Record<Action, string> = {
   [Action.Reject]: 'decisions',
   [Action.Reconcile]: 'reconcile',
   [Action.Retry]: 'retry',
+  [Action.Reverify]: 'reverify',
 }
 
 // 视图依赖这些方法，URL、传输格式和协议异常都由这一层处理。

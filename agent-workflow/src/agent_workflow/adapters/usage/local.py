@@ -39,6 +39,8 @@ class LocalUsageAdapter:
                 raise ValueError("整轮总量与输入、输出不符")
             if type(source.at_ms) is not int:
                 raise ValueError("整轮时间必须是整数毫秒")
+            # 用固定的 @turn 标记本轮汇总，同一尝试重复上报时可识别为同一条记录。
+            # SDK 没有拆分缓存命中情况，将分项留空，避免把全部输入按未命中价格计算。
             item = ModelUsage(
                 source_call_id="@turn", provider=source.provider, model=source.model,
                 created_at=db_time(source.at_ms), duration_ms=source.result.duration_ms,
@@ -47,5 +49,6 @@ class LocalUsageAdapter:
             )
             item.validate()
             records = (item,)
+        # 即使没有收到用量，也知道每轮应有一份回执。期望 1、实收 0 能让前端显示采集缺口。
         return UsageBatch(invocation_id=invocation_id, granularity=Granularity.TURN,
                           expected_count=1, records=records)

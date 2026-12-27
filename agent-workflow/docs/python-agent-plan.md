@@ -43,7 +43,7 @@
 - [x] **13.2** [DeepSeek 最终响应与中断采集](deepseek-usage.md)和自研 SDK 整轮用量适配。
 - [x] **13.3** 按供应商、模型和事件时间选择价目版本。查不到价格保留已知用量。
 - [x] **13.4** 执行日志与模型明细直接关联。已验证并发重放、冲突回滚、补价、失败隔离和任务汇总。
-- [x] **13.5** [任务详情](../../agent-web/docs/ui-design.md)已展示按币种汇总的金额、已知 Token、模型调用次数、完整尝试数和各步骤的计量缺口。
+- [x] **13.5** [任务详情](../../agent-web/docs/ui-design.md)分别展示任务和步骤的用量采集、计价完成度与分币种费用。已验证 [DeepSeek 分时定价与历史补价](metering.md#reprice)，覆盖重复执行、并发与回滚。
 - [ ] **13.6** 固化开发、写测试和修复的 Prompt、模型、SDK、技能、验收器和执行策略版本。
 - [ ] **13.7** 从真实仓库任务建立带固定基线提交、可重复运行环境和风险边界的评估集。
 - [ ] **13.8** 用独立保留用例复核候选提交，阻止零测试、旧报告和擅自修改验收条件的候选通过。
@@ -79,7 +79,7 @@
 | 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 从 `run_once` 验证重领和成功采纳。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
 | 13 | `PollingWorker.run_forever` | 已实现串行调度，运行 [PollingWorkerTests](../tests/workflow/test_worker_outcomes.py) 观察停止信号、空闲等待和故障退避 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
-| 15 | [独立验收](python-agent/04-evaluation.md)与[自动授权](automated-development.md) | 报告和授权都绑定同一候选，修复后必须重新验收 |
+| 15 | [独立验收](python-agent/04-evaluation.md)与[自动授权](automated-development.md) | 已验证 [AG-3 环境修复与原候选重验](reverification.md)。能区分业务修复、环境重验与交付核对，解释报告如何绑定候选 |
 | 16 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
 
 **自测**　按[逐步自测命令](workflow-worker.md#worker-tests)运行入口测试，再用 [ClaimTests](../tests/workflow/test_workflow_lease.py) 验证并发、接管和回滚。

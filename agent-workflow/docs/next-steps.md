@@ -12,7 +12,7 @@ cd agent-workflow
 ../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*.py' -v
 ```
 
-查询时将 2 换成目标任务号。先看 coverage 和 complete_attempts，再看按币种统计的金额。旧任务没有用量会显示 UNKNOWN。演示单价只存在于测试和注释示例中。
+查询时将 2 换成目标任务号。用 `usage_status` 检查采集，用 `pricing_status` 检查已知记录的计价情况，再看各币种金额。已配置 DeepSeek 官方分时价。复盘 [AG-4 历史补价](metering.md#reprice)，解释为什么用量采集一直为 2 / 2，计价从 0 / 28 变为 28 / 28。
 
 打开[任务详情](../../agent-web/docs/ui-design.md)展开「费用明细」，用相同任务号对照命令行。两者复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。[只读接口测试](../tests/api/test_task_cost.py)覆盖归属校验、重复上报、失败后重试和分币种金额。
 
@@ -21,6 +21,8 @@ cd agent-workflow
 从开发、写测试和修复的提示词开始，记录每次执行实际采用的模板版本和内容摘要。再把模型、SDK、技能、验收器和执行策略纳入[版本快照](python-agent/04-evaluation.md)，让后续同题回归能够解释费用或通过率变化的原因。
 
 ## 已接通的 Workflow 复习入口
+
+已验证 [AG-3 原候选重验](reverification.md)。对比 `verify-1` 与 `verify-2` 的报告，说明为什么模型调用数不变、验收结果却改变，再思考第 13.6 题为什么要记录验收器版本。
 
 以下命令从仓库根目录执行。先预测会发生几次模型调用和几次 PR 写入，再运行测试。
 

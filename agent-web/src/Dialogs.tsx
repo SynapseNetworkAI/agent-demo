@@ -24,6 +24,7 @@ import {
   taskInput,
   type TaskInput,
   type TaskReceipt,
+  type VerificationReport,
 } from './contracts'
 import { ApiError, taskApi } from './data'
 import { agents, commandAction, kinds, purposeNames, phases, priorities, Task, TaskDetail, type Command } from './domain'
@@ -302,6 +303,7 @@ const reportLabels: Record<Verdict, string> = {
 }
 const actions: Record<Action, string> = {
   [Action.Retry]: '手动重试',
+  [Action.Reverify]: '重新验收',
   [Action.Approve]: '批准并申请草稿 PR',
   [Action.Reject]: '拒绝',
   [Action.Reconcile]: '核对原草稿',
@@ -317,7 +319,7 @@ function TaskCosts({ id }: { id: number }) {
     <section className="task-cost" aria-label="模型用量与费用">
       <h3>
         模型用量与费用
-        {data && !error && <CostStatus coverage={data.summary.coverage} />}
+        {data && !error && <CostStatus summary={data.summary} />}
       </h3>
       {data && !error
         ? <CostBreakdown report={data} />
@@ -378,6 +380,24 @@ function Turn({ id, turn }: { id: number; turn: string }) {
   )
 }
 
+function Report({ report, title }: { report: VerificationReport; title: string }) {
+  return (
+    <section aria-label={title}>
+      <h3>
+        {title} · {reportLabels[report.verdict]}
+        <small>{new Date(report.created_at).toLocaleString('zh-CN', { hour12: false })}</small>
+      </h3>
+      {report.diagnosis && <p>{report.diagnosis}</p>}
+      {report.checks.map((check, i) => (
+        <div className="check" key={i}>
+          {check.passed ? <CheckCircle2 size={16} /> : <CircleX size={16} className="failed" />}
+          <span>{check.label}</span>
+        </div>
+      ))}
+    </section>
+  )
+}
+
 function Summary({ task }: { task: TaskDetail }) {
   const t = task.data
   const { phase, label } = task.state
@@ -428,25 +448,24 @@ function Summary({ task }: { task: TaskDetail }) {
             : <>草稿 PR #{t.delivery.pr_number}</>}
         </div>
       )}
-      {t.candidate_sha && (
-        <>
-          <h3>候选版本</h3>
-          <code>{t.candidate_sha}</code>
-        </>
-      )}
+      <section aria-label="验收版本">
+        <h3>验收版本</h3>
+        <dl className="verification-refs">
+          <dt>基线 SHA</dt><dd><code>{t.base_sha ?? '尚无基线记录'}</code></dd>
+          <dt>候选 SHA</dt><dd><code>{t.candidate_sha ?? '等待提交'}</code></dd>
+        </dl>
+      </section>
       {t.diff && <pre className="diff">{t.diff}</pre>}
-      {t.report && (
-        <>
-          <h3>
-            自动验证 <small>{reportLabels[t.report.verdict]}</small>
-          </h3>
-          {t.report.checks.map((check, i) => (
-            <div className="check" key={i}>
-              {check.passed ? <CheckCircle2 size={16} /> : <CircleX size={16} className="failed" />}
-              {check.label}
-            </div>
-          ))}
-        </>
+      {/* 重验排队时最新报告仍属于上一次验收，不能用它代表正在运行的步骤。 */}
+      {t.report && <Report report={t.report} title={step?.kind === StepKind.Verify &&
+        (step.status === StepStatus.Pending || step.status === StepStatus.Running)
+        ? '上次验收' : '验收报告'} />}
+      {t.previous_reports.length > 0 && (
+        <details>
+          <summary>同一候选的历史验收报告 · {t.previous_reports.length} 份</summary>
+          {t.previous_reports.map((report) =>
+            <Report key={report.report_id} report={report} title="历史验收" />)}
+        </details>
       )}
       <TaskCosts id={task.id} />
       {t.last_seq > 0 && (
@@ -531,7 +550,9 @@ export function Details({
                 ? command.candidate_sha
                 : 'operation_id' in command
                   ? command.operation_id
-                  : '确认重试失败的步骤？原任务和失败记录会保留。Worker 领取前会重新检查模型。'}
+                  : 'candidate_sha' in command
+                    ? `重新验收原提交 ${command.candidate_sha}，通过后自动推送并创建草稿 PR。`
+                    : '确认重试失败的步骤？原任务和失败记录会保留。Worker 领取前会重新检查模型。'}
           </p>
           <footer>
             <button
