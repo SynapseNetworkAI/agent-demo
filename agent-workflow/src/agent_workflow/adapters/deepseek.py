@@ -1,0 +1,137 @@
+"""DeepSeek Harness 适配器。官方 SDK 自己运行 Agent Loop，不再调用自研 engine.run。"""
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from deepseek_harness import DeepSeekHarness, RunResult
+from deepseek_harness.errors import HarnessError
+from deepseek_harness_runtime import resolve_bundled_launch_args
+
+from ..config import DeepSeekProfile, PermissionMode
+from ..workflow.domain.entities import WorkflowRun, WorkflowStep
+from ..workflow.domain.errors import ConfigurationError, HarnessFailure
+from ..workflow.execution.executor import CandidateReader, confirm_result, interrupted_input
+from ..workflow.execution.health import check_model_service
+from ..workflow.execution.contracts import AgentResult, AttemptInterrupted, HealthCheckResult
+from ..workflow.persistence.turn_store import ExecutionJournal
+from .deepseek_failure import describe_failure
+
+
+def _task_dir(root: Path, session_id: str) -> Path:
+    """只使用入队时生成的 UUID。任务标题、仓库名称和模型输出不能决定本机路径。"""
+    folder = root / str(UUID(session_id))
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.resolve().parent != root.resolve():
+        raise ValueError("工作目录必须直接位于受控根目录下")
+    return folder
+
+
+def _external_turn(result: RunResult) -> int | None:
+    """官方运行时的 turn 编号只在该会话内有意义。没有时保留空值，绝不猜编号。"""
+    for event in reversed(result.events):
+        if event.get("type") == "turn/end":
+            data = event.get("data")
+            value = data.get("turn") if isinstance(data, dict) else None
+            return value if type(value) is int else None
+    return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class DeepSeekHarnessExecutor:
+    """实现 AgentExecutor。每次关闭子进程，跨进程靠持久目录和外部会话 ID 恢复。"""
+
+    profile: DeepSeekProfile
+    journal: ExecutionJournal
+    now_ms: Callable[[], int]
+    candidates: CandidateReader | None = None
+    workspace: Path | None = None  # 单次领取的隔离工作树。在 SDK 退出后由工作区管理器回收。
+
+    def initialize(self) -> None:
+        """只检查本机依赖。领取后才能确定工单对应的 dsh_home 和工作区。"""
+        # 用官方运行时自己的解析器检查当前平台的可执行文件、辅助程序和资源。
+        # 不启动共享子进程，不为健康检查创建空 Session。
+        try:
+            resolve_bundled_launch_args()
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError(f"DeepSeek 运行时不可用，请检查安装和启动模式，{type(exc).__name__}") from exc
+        for root in (self.profile.home_root, self.profile.workspace_root):
+            try:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ConfigurationError(f"无法创建 DeepSeek 运行时目录或工作区，{type(exc).__name__}") from exc
+            if not os.access(root, os.W_OK | os.X_OK):
+                raise ConfigurationError("DeepSeek 运行时目录或工作区不可写")
+
+    def health_check(self) -> HealthCheckResult:
+        """与 SDK 读取同一组环境变量，探测模型列表，不运行 Agent。"""
+        return check_model_service(
+            base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            api_key_env="DEEPSEEK_API_KEY", model=self.profile.model,
+            timeout=self.profile.request_timeout_seconds,
+        )
+
+    def close(self) -> None:
+        """每次执行的 with 已关闭专属 SDK 子进程，执行器本身没有常驻资源。"""
+
+    def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
+        """一次已领取的 EXECUTE 只提交一条业务输入，不允许前端切换原生权限。"""
+        if run.harness_profile != self.profile.name or step.run_id != run.run_id:
+            raise ValueError("任务与执行配置或步骤不匹配")
+        if not prompt.strip() or prompt.lstrip().startswith("/"):
+            raise ValueError("任务输入必须是普通文本，不能直接执行 Harness 命令")
+        try:
+            return self._run(run, step, prompt)
+        except (HarnessError, TimeoutError, OSError) as exc:
+            # 官方异常可能携带原始响应或本机路径。上层只得到可展示的通用说明。
+            raise HarnessFailure(f"DeepSeek 运行中断，原因类型={type(exc).__name__}，请核对执行记录") from exc
+
+    def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
+        home = _task_dir(self.profile.home_root, run.session_id)
+        workspace = self.workspace or _task_dir(self.profile.workspace_root, run.session_id)
+        # 新会话在创建时确定权限。仅给本次 SDK 子进程注入预设，不改变进程全局环境，
+        # 也不从任务内容或前端参数读取。正式运行时 cwd 指向本次检出的隔离副本。
+        mode = PermissionMode(self.profile.permission_mode).value
+        env = {"DSH_PERMISSION_MODE": mode}
+        if self.workspace is not None:
+            # SDK 默认复制父进程环境，模型工具不应继承交付客户端的访问令牌与 SSH 代理。
+            # 工作根目录可以位于另一个 Git 工程内。限制向上查找，避免工具误操作宿主仓库。
+            env.update(HOME=str(home), GH_TOKEN="", GITHUB_TOKEN="", SSH_AUTH_SOCK="",
+                       GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_SSH_COMMAND="false",
+                       GH_CONFIG_DIR=str(home / "no-gh"), GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=str(workspace.parent))
+        with DeepSeekHarness(
+            dsh_home=str(home), cwd=str(workspace), model=self.profile.model,
+            request_timeout_seconds=self.profile.request_timeout_seconds,
+            env=env,
+        ) as sdk:
+            if run.external_session_id is None:
+                session = sdk.start_session()
+            else:
+                # 旧会话可能已保存另一种权限，恢复时再次明确指定当前策略。
+                # 恢复失败必须报错，不能创建新会话绕过旧历史。
+                session = sdk.resume_session(run.external_session_id, {"permission_mode": mode})
+
+            # 先登记，再复核执行权。权限已在初始化时设置，新会话与恢复会话共用这一条路径。
+            invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
+            self.journal.check_before_input(run, step, self.now_ms)
+            # 只捕获提交业务输入时的 SDK 故障。失租、数据库错误或后续核验失败
+            # 不代表 Agent 执行失败，不能把已经确认的成功改写成可重试失败。
+            try:
+                result = session.run(prompt)
+            except (HarnessError, TimeoutError, OSError) as exc:
+                raise interrupted_input(invocation, "DeepSeek", exc) from exc
+            # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
+            if result.session_id != session.id:
+                raise AttemptInterrupted.unknown(invocation, "DeepSeek 返回的会话编号与当前句柄不符")
+            if result.finish_reason != "completed":
+                failure = describe_failure(result.events, result.finish_reason, self.profile.model)
+                raise AttemptInterrupted(invocation, failure)
+            if not result.final_response or not result.final_response.strip():
+                raise AttemptInterrupted.unknown(invocation, "DeepSeek 最终回答为空")
+            return confirm_result(
+                self, run, step, invocation, session_id=result.session_id, answer=result.final_response,
+                external_turn=_external_turn(result), clock=self.now_ms,
+            )

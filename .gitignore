@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.env
+
+# 本机 SQLite 数据库、SDK 运行时、工作目录和备份
+.DS_Store
+/data/
+/.local/
+/agent-harness/data/*
+!/agent-harness/data/.gitkeep
+/agent-workflow/data/*
+!/agent-workflow/data/.gitkeep
+.pytest_cache/
