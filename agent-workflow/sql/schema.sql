@@ -174,6 +174,65 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_one_unresolved_or_final
     ON workflow_agent_turns(run_id, step_id) WHERE retryable = 0;
 
+-- 第 13 题。计量侧只引用已登记的 invocation_id，不修改执行状态、重试次数或租约。
+-- 一个批次表示一次 SDK 输入。没有批次表示未采集，不能据此判断任务免费。
+CREATE TABLE IF NOT EXISTS workflow_usage_batches (
+    -- 执行尝试编号，与 ExecutionJournal.begin 的返回值相同。接管旧结果沿用原编号。
+    invocation_id TEXT NOT NULL PRIMARY KEY REFERENCES workflow_agent_turns(invocation_id),
+    -- CALL 保存模型调用明细，TURN 只保存一次 SDK 输入的汇总。同一尝试只能选一种。
+    granularity TEXT NOT NULL CHECK (granularity IN ('CALL','TURN')),
+    -- 应有的计量记录数。NULL 表示尚未核实范围，0 只用于能证明没有消耗的尝试。
+    expected_count INTEGER CHECK (expected_count IS NULL OR
+        (typeof(expected_count) = 'integer' AND expected_count >= 0 AND (granularity = 'CALL' OR expected_count <= 1))),
+    UNIQUE (invocation_id, granularity)
+);
+
+-- 明细和批次由计量仓储在同一事务内保存。缺失用量不插占位明细，报告按批次核对条数。
+CREATE TABLE IF NOT EXISTS workflow_model_calls (
+    -- 本地明细主键，仅用于定位行。重复上报按执行尝试编号和来源编号去重。
+    id INTEGER PRIMARY KEY,
+    -- 关联计量批次，再通过执行日志找到任务和步骤。失败和重试的费用也保留。
+    invocation_id TEXT NOT NULL,
+    -- 计量粒度。复合外键保证与批次一致，防止将整轮汇总再次叠加到明细上。
+    granularity TEXT NOT NULL CHECK (granularity IN ('CALL','TURN')),
+    -- 来源稳定编号。逐次计量使用会话和模型消息标识，整轮汇总固定为 @turn。
+    source_call_id TEXT NOT NULL CHECK (length(trim(source_call_id)) > 0),
+    -- 实际计费供应商或计费路由，不存服务地址和密钥。
+    provider TEXT NOT NULL CHECK (length(trim(provider)) > 0),
+    -- 本次调用的模型标识，与供应商和计价时间共同决定价格。
+    model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+    -- 未缓存输入数量。无法拆分的整轮汇总将三类输入一起留空。
+    input_tokens INTEGER CHECK (input_tokens IS NULL OR (typeof(input_tokens) = 'integer' AND input_tokens >= 0)),
+    -- 命中缓存的输入数量，已从普通输入中剔除。
+    cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR (typeof(cache_read_tokens) = 'integer' AND cache_read_tokens >= 0)),
+    -- 单列的缓存写入数量。未单列时由适配器确认统计口径。
+    cache_write_tokens INTEGER CHECK (cache_write_tokens IS NULL OR (typeof(cache_write_tokens) = 'integer' AND cache_write_tokens >= 0)),
+    -- 模型输出数量，已包含在输出中的推理 Token 不再累加。
+    output_tokens INTEGER NOT NULL CHECK (typeof(output_tokens) = 'integer' AND output_tokens >= 0),
+    -- 来源总用量。能拆分输入时必须等于四项之和。
+    total_tokens INTEGER NOT NULL CHECK (typeof(total_tokens) = 'integer' AND total_tokens >= 0),
+    -- 本条记录的耗时，单位毫秒。未观测时留空，不能用整轮时间代替每次请求。
+    duration_ms INTEGER CHECK (duration_ms IS NULL OR (typeof(duration_ms) = 'integer' AND duration_ms >= 0)),
+    -- 计价时匹配的不可变价目版本。缺少可核实单价时整组金额字段为空。
+    price_version TEXT CHECK (price_version IS NULL OR length(trim(price_version)) > 0),
+    -- 估算金额，以十亿分之一货币单位保存。NULL 表示未定价，0 表示已知零费用。
+    cost_amount INTEGER CHECK (cost_amount IS NULL OR (typeof(cost_amount) = 'integer' AND cost_amount >= 0)),
+    -- 计价币种，例如 CNY。跨币种必须分组，不自动换算。
+    currency TEXT CHECK (currency IS NULL OR currency GLOB '[A-Z][A-Z][A-Z]'),
+    -- 用量事件发生时间，固定东八区，精确到秒。不得将历史补录时间当成计价时间。
+    created_at TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),
+    FOREIGN KEY (invocation_id, granularity) REFERENCES workflow_usage_batches(invocation_id, granularity),
+    UNIQUE (invocation_id, source_call_id),
+    CHECK ((granularity = 'TURN' AND source_call_id = '@turn')
+        OR (granularity = 'CALL' AND source_call_id <> '@turn')),
+    CHECK ((input_tokens IS NOT NULL AND cache_read_tokens IS NOT NULL AND cache_write_tokens IS NOT NULL
+            AND total_tokens = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+        OR (granularity = 'TURN' AND input_tokens IS NULL AND cache_read_tokens IS NULL
+            AND cache_write_tokens IS NULL AND total_tokens >= output_tokens AND cost_amount IS NULL)),
+    CHECK ((price_version IS NULL AND cost_amount IS NULL AND currency IS NULL)
+        OR (price_version IS NOT NULL AND cost_amount IS NOT NULL AND currency IS NOT NULL))
+);
+
 -- Candidate 记录执行步骤实际产出的提交。修复产生新提交后，旧报告不能证明新提交已通过。
 CREATE TABLE IF NOT EXISTS workflow_candidates (
     -- 候选所属工单。与 candidate_sha 共同标识本任务的一个具体代码版本。
@@ -302,6 +361,27 @@ CREATE INDEX IF NOT EXISTS workflow_pending_events ON workflow_outbox(created_at
 DROP VIEW IF EXISTS column_descriptions;
 CREATE VIEW column_descriptions (table_name, ordinal_position, column_name, description) AS
 VALUES
+    ('workflow_usage_batches', 1, 'invocation_id', '执行尝试编号，与 ExecutionJournal.begin 的返回值相同。接管旧结果沿用原编号。'),
+    ('workflow_usage_batches', 2, 'granularity', 'CALL 保存模型调用明细，TURN 只保存一次 SDK 输入的汇总。同一尝试只能选一种。'),
+    ('workflow_usage_batches', 3, 'expected_count', '应有的计量记录数。NULL 表示尚未核实范围，0 只用于能证明没有消耗的尝试。'),
+
+    ('workflow_model_calls', 1, 'id', '本地明细主键，仅用于定位行。重复上报按执行尝试编号和来源编号去重。'),
+    ('workflow_model_calls', 2, 'invocation_id', '关联计量批次，再通过执行日志找到任务和步骤。失败和重试的费用也保留。'),
+    ('workflow_model_calls', 3, 'granularity', '计量粒度。复合外键保证与批次一致，防止将整轮汇总再次叠加到明细上。'),
+    ('workflow_model_calls', 4, 'source_call_id', '来源稳定编号。逐次计量使用会话和模型消息标识，整轮汇总固定为 @turn。'),
+    ('workflow_model_calls', 5, 'provider', '实际计费供应商或计费路由，不存服务地址和密钥。'),
+    ('workflow_model_calls', 6, 'model', '本次调用的模型标识，与供应商和计价时间共同决定价格。'),
+    ('workflow_model_calls', 7, 'input_tokens', '未缓存输入数量。无法拆分的整轮汇总将三类输入一起留空。'),
+    ('workflow_model_calls', 8, 'cache_read_tokens', '命中缓存的输入数量，已从普通输入中剔除。'),
+    ('workflow_model_calls', 9, 'cache_write_tokens', '单列的缓存写入数量。未单列时由适配器确认统计口径。'),
+    ('workflow_model_calls', 10, 'output_tokens', '模型输出数量，已包含在输出中的推理 Token 不再累加。'),
+    ('workflow_model_calls', 11, 'total_tokens', '来源总用量。能拆分输入时必须等于四项之和。'),
+    ('workflow_model_calls', 12, 'duration_ms', '本条记录的耗时，单位毫秒。未观测时留空，不能用整轮时间代替每次请求。'),
+    ('workflow_model_calls', 13, 'price_version', '计价时匹配的不可变价目版本。缺少可核实单价时整组金额字段为空。'),
+    ('workflow_model_calls', 14, 'cost_amount', '估算金额，以十亿分之一货币单位保存。NULL 表示未定价，0 表示已知零费用。'),
+    ('workflow_model_calls', 15, 'currency', '计价币种，例如 CNY。跨币种必须分组，不自动换算。'),
+    ('workflow_model_calls', 16, 'created_at', '用量事件发生时间，固定东八区，精确到秒。不得将历史补录时间当成计价时间。'),
+
     ('workflow_runs',  1, 'run_id', '任务编号，例如 AG-17 对应 17'),
     ('workflow_runs',  2, 'session_id', '任务的逻辑会话编号，同一任务的修复轮沿用'),
     ('workflow_runs',  3, 'harness_profile', '任务绑定的执行配置，例如 ds_v1 或 local_v1'),

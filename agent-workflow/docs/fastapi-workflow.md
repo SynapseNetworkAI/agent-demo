@@ -168,7 +168,7 @@ sequenceDiagram
 1. [find_turn](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 在同一条 SQL 中关联工单、执行步骤和已完成的调用。核对提交人、轮次、配置和代次。若旧成功已被新 Worker 采纳，用 `adopted_epoch` 核对步骤，仍按原 `epoch` 查找工作区来源。
 2. [消息读取器](../src/agent_workflow/adapters/messages.py) 按这次执行的 `harness_profile` 选取存储。开发和写测试可能各自从第 1 轮开始，必须使用对应记录的 `sdk_session_id`。工单最新的 `external_session_id` 无法代表过往的每个步骤。
 3. `local_v1` 通过 [AgentHarness.read_turn](../../agent-harness/src/agent_harness/harness/sdk.py) 只读查询自研会话库，保留原始消息位置。`ds_v1` 从 [DeepSeek v4 归档](../src/agent_workflow/adapters/deepseek_archive.py) 按 `external_turn` 定位完整的 `turn/start` 和 `turn/end`，以归档中的顺序作为位置。过滤后的序号可以不连续。
-4. 响应只展示用户输入、助手文本摘要和工具往返。工具请求与返回通过 `call_id` 配对。系统提醒、推理块、工具参数和原始工具输出不发送到浏览器。文本按常见凭据与本机路径规则遮盖，每条最多预览 2,000 个字符。
+4. 普通对话每条最多预览 2,000 个字符。工具请求的 `text` 展示参数，工具返回的 `text` 展示输出，保留换行和末尾信息，通过 `call_id` 配对。`local_v1` 读取时传入 `include_tool_text=True`，`ds_v1` 读取 `tool/call` 的 `arguments` 和 `tool/result` 的文本内容。服务端遮盖常见凭据，将工具文本中的用户主目录缩写为 `~`。系统提醒、推理块、图片与 SDK 回放元数据不进入响应。
 
 | 返回值 | 含义 |
 | --- | --- |
@@ -268,7 +268,7 @@ flowchart TD
 
 ## 5. SQLite 数据模型
 
-[工作流 SQL](../sql/schema.sql) 管理 8 张任务表。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
+[工作流 SQL](../sql/schema.sql) 管理 8 张任务表和 2 张[单任务费用计量表](metering.md)。计量表只通过 `invocation_id` 关联执行日志。费用采集与查询属于后续练习，当前任务接口保持原样。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
 
 ```mermaid
 erDiagram

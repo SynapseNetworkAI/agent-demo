@@ -11,6 +11,7 @@
 | 引擎和工具 | [架构](docs/architecture.md) · [手写教程](docs/tutorial.md) · [每轮消息](docs/agent-loop.md) · [工具路由](docs/deepseek-harness-tool-routing.md) |
 | 上下文 | [Token 计量](docs/token-meter.md) · [窗口](docs/context-manager.md#budget-flow) · [增量摘要](docs/context-compressor.md#summary-flow) · [DeepSeek Harness](docs/deepseek-harness-context.md) |
 | 会话与 SDK | [会话生命周期](docs/python-session-manager.md) · [SDK 定义](src/agent_harness/harness/sdk.py) · [会话与引擎回归](tests/harness/harness_lab.py) |
+| 选修 · 自研上下文评测 | [第 13 题主线在 Workflow](../agent-workflow/docs/metering.md) · [架构、流程图和练习顺序](docs/evaluation.md) · [接口定义](src/agent_harness/evaluation/) · [契约与手写测试](tests/evaluation/) |
 
 ## 本地启动与测试
 
@@ -76,7 +77,7 @@ with AgentHarness() as sdk:
 | `sdk.read_turn(session_id, turn_id)` | 用 SQLite 只读连接按轮次查询，返回有序的 `(position, Message)` 元组序列。没有匹配行时返回空元组 |
 | `Session.turn_messages(turn_id)` | 在引擎内部的 `Session` 上读取当前内存快照，适合跟踪尚未保存的轮次 |
 
-`read_turn` 需要 `storage = "sqlite"` 和 `auto_save = true`，不会创建模型或发起新请求。它跳过系统消息和 SDK 回放字段，保留工具名与 `call_id`，工具参数和结果正文为空。用户问题和助手回答仍可能包含敏感信息。[看板读取器](../agent-workflow/src/agent_workflow/adapters/messages.py)在返回给前端前进一步遮盖凭据和本机路径。可运行 [SDK 只读回归](tests/harness/test_sdk.py) 验证跨轮位置和数据隔离。
+`read_turn` 需要 `storage = "sqlite"` 和 `auto_save = true`，不会创建模型或发起新请求。它跳过系统消息和 SDK 回放字段，默认只保留工具名与 `call_id`。传入 `include_tool_text=True` 可读取参数和结果正文。正文可能含敏感信息，[看板读取器](../agent-workflow/src/agent_workflow/adapters/messages.py)在返回给前端前遮盖常见凭据并缩写用户主目录。可运行 [SDK 只读回归](tests/harness/test_sdk.py) 验证跨轮位置和数据隔离。
 
 ## 查看字段说明
 
@@ -219,7 +220,7 @@ At task startup, `ContextManager.open(model, settings)` measures fixed tool defi
 
 ### Read a saved SDK turn
 
-The `local_v1` workflow adapter uses this package. The default `ds_v1` workflow uses the official DeepSeek Harness. With SQLite and automatic saving enabled, `AgentHarness.read_turn(session_id, turn_id)` returns ordered pairs of the original position and a message without running the model. It omits system messages, raw replay data and tool payloads. User and assistant text still requires redaction before display. Use `resume_session(session_id).run(prompt)` to continue the conversation.
+The `local_v1` workflow adapter uses this package. The default `ds_v1` workflow uses the official DeepSeek Harness. With SQLite and automatic saving enabled, `AgentHarness.read_turn(session_id, turn_id)` returns ordered pairs of the original position and a message without running the model. It omits system messages and raw replay data. Pass `include_tool_text=True` to read tool arguments and output. Redact sensitive values before display. Use `resume_session(session_id).run(prompt)` to continue the conversation.
 
 ### Persist a conversation
 

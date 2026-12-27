@@ -183,6 +183,6 @@ class MessageView(BaseModel):
 
     position: int = Field(description="在整个会话中的位置，从 0 开始")
     role: Literal["user", "assistant", "tool"]
-    text: str = Field(description="允许展示的文本摘要，隐藏敏感工具参数和结果")
+    text: str = Field(description="脱敏后的对话预览、工具调用参数或工具返回的文本。工具文本不截断。")
     call_id: str | None
     tool_name: str | None

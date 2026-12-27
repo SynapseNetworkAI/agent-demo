@@ -1,24 +1,33 @@
-# 拆分以后，下一行写在哪里
+# 下一步手写第 13 题 · 单任务模型费用
 
-[启动与安装](../README.md) · [原四天计划与 14 道题](python-agent-plan.md) · [自研 SDK 时序图](workflow-process.md#harness) · [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py)
+[启动与安装](../README.md) · [四天进度表](python-agent-plan.md) · [架构与三张图](metering.md) · [完整的评测路线](python-agent/04-evaluation.md)
 
-**第 06 题已经接通 [Worker 与执行日志](execution-journal.md#adoption)。** 先在 PyCharm 调试 `test_crash_after_complete_recovers_same_candidate_without_resending_prompt`。看 A 在 `complete` 后退出，B 在 `_recover_or_execute` 重新核验，再用 `adopt → finish` 补交结果。检查模型只调用一次。下面的命令从仓库根目录执行。
+第 01～07 题的核心流程和第 10～12 题已接通。第 08、09 题仍需练习工作区冲突、事件去重和补拉。第 14 题保留白板复盘及故障演练。
 
-```sh
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.journal_lab tests.workflow.test_worker_recovery -v)
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness -v)
-```
+## 今天只写一个方法
 
-**当前进度**　[Git 工作区、独立验收和草稿 PR](automated-development.md) 已接通。下一步建议跟一条失败后修复的任务。在 `agent-workflow/` 运行以下两组测试。
+在 [ModelUsage.validate](../src/agent_workflow/metering/models.py) 打断点。看 [CALL 测试数据](../tests/metering/fixtures.py) 的未缓存输入 10、缓存读取 2、缓存写入 1 和输出 2。四项合计 15。先让合法输入通过，再拒绝负数、布尔值和与分项不符的总数。看到只提供整轮总数的回执时，注意输入细分未知与零的区别。
 
 ```sh
-../.venv/bin/python -m unittest tests.workflow.runtime_lab.RuntimeTests.test_official_runtime_writes_code_then_tests_in_separate_checkouts -v
-../.venv/bin/python -m unittest tests.workflow.test_automated_delivery -v
+# 从仓库根目录开始。测试使用临时库，无需运行 Worker。
+cd agent-workflow
+../.venv/bin/python -B -m unittest tests.metering.test_contracts tests.metering.test_schema -v
+../.venv/bin/python -B -m unittest tests.metering.usage_lab.UsageTests.test_valid_usage -v
+../.venv/bin/python -B -m unittest tests.metering.usage_lab.UsageTests -v
 ```
 
-1. 在 `WorkspaceManager._pin`、`prepare` 和 `commit` 查看同一任务的基线和每步检出目录。
-2. 在 `finish_stage` 看首次失败时的修复预算，再确认修复的父提交包含新增测试。
-3. 在 `authorize_send` 和 `_deliver` 看回执丢失后如何防止重复创建 PR。最后给第二种测试框架设计验收适配器，保留相同的 `VerificationReport`。
+第一组应通过。后两组开始时会指向预留方法。通过后按 [13.2～13.4 的测试顺序](metering.md)继续。当前不需要启动任何 SDK，也不用改 [Worker](../src/agent_workflow/workflow/scheduling/runner.py)。完成计量后再进入工作流版本对照。滑动窗口与增量摘要放在[自研 Harness 选修实验](../../agent-harness/docs/evaluation.md)中。
+
+## 已接通的 Workflow 复习入口
+
+以下命令从仓库根目录执行。先预测会发生几次模型调用和几次 PR 写入，再运行测试。
+
+```sh
+(cd agent-workflow && ../.venv/bin/python -B -m unittest tests.workflow.test_worker_recovery tests.workflow.test_harness -v)
+(cd agent-workflow && ../.venv/bin/python -B -m unittest tests.workflow.test_automated_delivery -v)
+```
+
+在 `_recover_or_execute` 看接管后的执行记录，在 `finish_stage` 看修复预算，在 `_deliver` 看回执丢失后如何防止重复创建。工作区与独立测试的设计见[自动交付](automated-development.md)。
 
 ### 对照 latest 观察已经接通的执行器
 
@@ -98,24 +107,26 @@ flowchart TD
     I -->|无| J[finish 提交 EXECUTION_BLOCKED]
     I -->|有| K[finish 提交 PATCH_READY]
     J -->|有效| BLOCK[BLOCKED]
-    K -->|有效| L[返回 COMPLETED，任务为 VERIFYING]
+    K -->|有效| L{"提交来自哪个步骤"}
+    L -->|首次开发| Dev["CODE_READY · 继续 EXECUTING，排队写测试"]
+    L -->|写测试或修复| Verify["PATCH_READY · 进入 VERIFYING"]
     J -->|失效| LOST
     K -->|失效| LOST
 ```
 
 ## 第 3 步，从 run_once 跟到 finish
 
-在 PyCharm 中 Debug [test_run_once_queues_verification_for_confirmed_candidate](../tests/workflow/test_harness.py)。这个测试模拟 SDK 和候选读取器，使用真实的 Worker、状态机和临时 SQLite。
+在 PyCharm 中 Debug [test_run_once_queues_test_authoring_for_confirmed_candidate](../tests/workflow/test_harness.py)。这个测试模拟 SDK 和候选读取器，使用真实的 Worker、状态机和临时 SQLite。
 
 ```sh
-(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_harness.ExecutorTests.test_run_once_queues_verification_for_confirmed_candidate tests.workflow.test_workflow_finish -v)
+(cd agent-workflow && ../.venv/bin/python -B -m unittest tests.workflow.test_harness.ExecutorTests.test_run_once_queues_test_authoring_for_confirmed_candidate tests.workflow.test_workflow_finish -v)
 ```
 
 1. 在 [run_once](../src/agent_workflow/workflow/scheduling/runner.py) 的 `if not self.store.finish(...)` 前对比 `work.ticket`、`heartbeat.stop()` 返回的 `ticket` 和 `result`，确认事件是 `PATCH_READY`，轮次和候选都有值。
-2. 步入 [finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py)，对照 `run["confirmed_turn_id"]` 和 `result.turn_id`。观察同一事务里 `execute-1` 变为 `SUCCEEDED`，任务变为 `VERIFYING`，新步骤 `verify-1` 为 `PENDING`。
-3. 在[事务测试](../tests/workflow/test_workflow_finish.py)里运行 `test_event_failure_rolls_back_candidate_and_verify_step`。最后一条 SQL 故意失败，退出事务后检查候选和验收步骤都已撤销，已确认的 Agent 轮次仍在。
+2. 步入 [finish](../src/agent_workflow/workflow/persistence/sqlite_worker.py)，核对 `write_tests`。首次开发提交被转为 `CODE_READY`，`execute-1` 变为 `SUCCEEDED`，任务仍为 `EXECUTING`，新步骤 `execute-2` 为 `PENDING`。写测试完成后才进入 `VERIFYING`。
+3. 在[事务测试](../tests/workflow/test_workflow_finish.py)里运行 `test_event_failure_rolls_back_candidate_and_next_step`。最后一条 SQL 故意失败，退出事务后检查候选和下一步骤都已撤销，已确认的 Agent 轮次仍在。
 
-## 第 4 步，把练习延伸到可交付任务
+## 第 4 步，复盘已经接通的交付流程
 
 | 顺序 | 手写位置 | 先验证什么 |
 | --- | --- | --- |
@@ -125,7 +136,7 @@ flowchart TD
 | 4 | [有限重试与成功采纳](execution-journal.md#decisions) | 复习[到期领取](../tests/workflow/test_retry_claim.py)与[再次登记](execution-journal.md#retry-begin)，再从 `run_once` 跟到 `adopt`，采纳旧结果不消耗次数 |
 | 5 | [复习 PollingWorker.run_forever](workflow-worker.md#outcomes) | 验证空闲等待、暂时故障退避和永久故障抛出。对比重新查队列与重放同一次执行的区别 |
 | 6 | [受控工作区和交接](workflow-recovery.md#takeover) | 按步骤和代次隔离写入。用[真实 Git 实验](git-workspace-lab.md)验证未提交文件不会混入验收 |
-| 7 | [独立验收与修复](python-agent/04-evaluation.md) | 先用仓库已有测试打通 `VERIFY` 的领取、心跳、`_verify`、报告提交和有限修复 |
+| 7 | [独立验收与修复](python-agent/04-evaluation.md) | 对照 `VERIFY` 的领取、心跳、`_verify`、报告提交与有限修复 |
 | 8 | [测试 Agent 写测试](automated-development.md) | 复用 `EXECUTE`，使用独立会话并限制变更范围。测试生成新提交后，重新验证最终 SHA |
 | 9 | [授权与草稿交付](python-agent/02-workflow.md#task07) | 将授权绑定到提交和报告。按[交付设计](automated-development.md)区分推送、创建草稿与回执丢失，核实同一操作 |
 | 10 | 持续调度与联调 | 从看板提交一次，Worker 持续领取直到 PR 已核对，或报告明确的停止原因。验证重启不重复写入 |

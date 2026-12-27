@@ -27,8 +27,9 @@ class Harness(Protocol):
         """只接受上次 SDK 返回的 ID。恢复失败不得自动创建替代会话。"""
         ...
 
-    def read_turn(self, session_id: str, turn_id: str) -> tuple[tuple[int, Message], ...]:
-        """只读查询一轮已保存的消息，返回各条消息在原会话中的位置。"""
+    def read_turn(self, session_id: str, turn_id: str, *,
+                  include_tool_text: bool = False) -> tuple[tuple[int, Message], ...]:
+        """按原位置读取一轮。仅在需要展示工具参数和输出时显式请求正文。"""
         ...
 
 
@@ -64,13 +65,14 @@ class AgentHarness(AbstractContextManager["AgentHarness"]):
         # 按需恢复。run 在调用模型前严格加载历史，缺失时抛出 SessionNotFound。
         return HarnessSession(_harness=self, _id=session_id, _resume=True, workspace=workspace)
 
-    def read_turn(self, session_id: str, turn_id: str) -> tuple[tuple[int, Message], ...]:
-        """查询已保存的对话，无需恢复会话、创建模型或调用工具。正文由展示端再脱敏。"""
+    def read_turn(self, session_id: str, turn_id: str, *,
+                  include_tool_text: bool = False) -> tuple[tuple[int, Message], ...]:
+        """只读已保存的对话，不调用模型或工具。工具正文可能含有凭据，展示前需脱敏。"""
         config = self.settings.session
         if config.storage != "sqlite" or not config.auto_save:
             raise SessionNotFound("当前配置没有可跨进程读取的会话存储")
         with SQLiteSessionStore(config.database, read_only=True) as store:
-            return store.read_turn(session_id, turn_id)
+            return store.read_turn(session_id, turn_id, include_tool_text=include_tool_text)
 
     def run(self, prompt: str, *, workspace: Path | None = None) -> RunResult:
         """一次性提问的快捷入口。继续该对话时使用返回的 session_id 恢复。"""

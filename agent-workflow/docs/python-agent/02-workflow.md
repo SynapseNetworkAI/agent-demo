@@ -2,7 +2,7 @@
 
 [四天计划](../python-agent-plan.md) · [上一天，模型循环](01-runtime.md) · [第 05 题状态图](#task05) · [第 06 题领取任务](#task06) · [下一天，安全交付](03-delivery.md)
 
-**第 05 题做完后，直接进入[第 06 题](#task06)。** 打开 [worker.py](../../src/agent_workflow/workflow/worker.py)，单步看一张任务卡怎样被选中。等走到 `claim`，再回看第 05 题的 `transition`，判断这次领取是否会改变任务阶段。
+**进度**　05、06 已实现，07 已接通自动授权和事务落库。调试 [Worker](../../src/agent_workflow/workflow/worker.py) 时，先看任务怎样被选中，再回到 `claim` 与 `transition` 确认执行权和阶段变化。
 
 | 用时 | 任务 | 交付 |
 | --- | --- | --- |
@@ -24,19 +24,20 @@
 stateDiagram-v2
     [*] --> PENDING
     PENDING --> EXECUTING: CLAIMED 首次领取
-    EXECUTING --> VERIFYING: PATCH_READY 候选就绪
+    EXECUTING --> EXECUTING: CODE_READY 开发完成后排队写测试
+    EXECUTING --> VERIFYING: PATCH_READY 写测试或修复完成
     EXECUTING --> BLOCKED: EXECUTION_BLOCKED<br/>执行受阻
     VERIFYING --> EXECUTING: TEST_FAILED 仍可修复
     VERIFYING --> BLOCKED: TEST_FAILED 次数用完
-    VERIFYING --> WAITING_APPROVAL: VERIFIED 验收通过
-    WAITING_APPROVAL --> DELIVERING: APPROVED 人工批准
-    WAITING_APPROVAL --> CANCELLED: REJECTED 人工拒绝
+    VERIFYING --> DELIVERING: VERIFIED 自动授权
+    VERIFYING --> BLOCKED: STAGE_FAILED 无法验收
+    DELIVERING --> BLOCKED: STAGE_FAILED 交付受阻
+    BLOCKED --> EXECUTING: MANUAL_RETRY 核实后重排
     DELIVERING --> UNKNOWN: WRITE_UNCERTAIN<br/>写入结果未知
     DELIVERING --> READY: REMOTE_CONFIRMED<br/>确认草稿
     UNKNOWN --> READY: REMOTE_CONFIRMED<br/>核对成功
     UNKNOWN --> BLOCKED: RECONCILIATION_FAILED<br/>核对失败
     READY --> [*]
-    CANCELLED --> [*]
 ```
 
 `BLOCKED` 等待人工处理，先不做自动恢复。`UNKNOWN` 表示请求可能已经生效，此时仅允许核对。`READY` 代表有匹配的草稿供人评审，合并不在本练习范围内。
@@ -100,7 +101,7 @@ class WorkflowStateTests(unittest.TestCase):
 
 第五个用例 `test_ready_cannot_be_reclaimed` 检查终态能否被重新领取。再看两个进入 `BLOCKED` 的事件。`EXECUTION_BLOCKED` 表示缺少候选或执行受阻，`RECONCILIATION_FAILED` 表示远端核对冲突或核对次数耗尽。修复预算耗尽也会进入 `BLOCKED`，对应图中的 `TEST_FAILED` 分支。
 
-**事件来自哪里？** `PATCH_READY` 只能由读取到有效候选的执行器产生。只有验收组件能产生 `VERIFIED`。审批组件核对审批人和版本后才产生 `APPROVED`。模型返回同名字符串时不触发状态迁移。
+**事件来自哪里？** 执行器拿到可信候选后提出 `PATCH_READY`。[finish](../../src/agent_workflow/workflow/persistence/sqlite_worker.py) 在首次开发完成时转为 `CODE_READY`，调度测试 Agent。只有独立验收组件可以产生 `VERIFIED`，通过后直接进入 `DELIVERING`。人工审批是第 07 题保留的扩展，模型回答不能触发授权。
 
 ### 先在当前项目复现一次故障
 
@@ -225,7 +226,9 @@ flowchart TD
 
 ## 07 · 审批与 Outbox
 
-用户批准的是 `run-17` 的候选 `v1`。把允许交付的决定与一条“待投递事件”放进同一个 SQLite 事务。后者也叫事务发件箱（Outbox），由独立消费者提交之后再读取。
+**现行主流程**　[独立验证完成后](../../src/agent_workflow/workflow/persistence/completion.py)，通过的报告触发自动授权、登记交付操作和排队 `DELIVER`，授权绑定同一份验收报告与候选提交。见[当前交付设计](../automated-development.md)。
+
+**扩展练习**　下面保留人工审批的并发题。假设用户批准的是 `run-17` 的候选 `v1`，把授权决定和待投递事件放进同一事务，交给独立消费者读取，练习 Outbox 去重。日常自动流程无需等待人工点击。
 
 | 已定义的表 | 主要字段 | 用它回答什么 |
 | --- | --- | --- |

@@ -170,13 +170,13 @@ flowchart TD
 | `workflow_agent_turns.sdk_session_id` | 本次实际调用使用的 SDK 会话。查询历史以它为准 |
 | `turn_id` 和 `external_turn` | 自研 SDK 直接按轮次 ID 查询。DeepSeek 使用工作流追踪号定位记录，再按外部会话内的数字轮次读取归档 |
 
-[消息接口](docs/fastapi-workflow.md#turn-messages)只读已确认的执行轮次。工具请求和返回通过 `call_id` 配对，隐藏工具参数、原始结果和推理块，正文做脱敏和长度限制。API 需要能读取对应的会话库或 Worker 的 `<data_root>/dsh/`，DeepSeek 归档还需要 `zstd`。没有可展示的原文时返回 `200 []`，轮次不可访问时返回 `404`，归档损坏或存储不可读时返回 `503`。工作流库只保留调用凭据，单靠它无法还原对话。
+[消息接口](docs/fastapi-workflow.md#turn-messages)只读已确认的执行轮次。工具请求和返回通过 `call_id` 配对，直接显示脱敏后的参数和文本输出。普通对话预览最多 2,000 个字符，工具文本不截断。系统提醒、推理块和 SDK 回放字段不返回。API 需要能读取对应的会话库或 Worker 的 `<data_root>/dsh/`，DeepSeek 归档还需要 `zstd`。没有可展示的原文时返回 `200 []`，轮次不可访问时返回 `404`，归档损坏或存储不可读时返回 `503`。工作流库只保留调用凭据，单靠它无法还原对话。
 
 <a id="database"></a>
 
 ## 数据库时间格式
 
-[工作流库](sql/schema.sql)的 8 张表保存任务和执行凭据。时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
+[工作流库](sql/schema.sql)包含 8 张任务与执行凭据表，另有 2 张[单任务成本计量练习表](docs/metering.md)。当前已提供离线结构和测试，Worker 尚未写入计量数据。时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
 
 租约到期需要精确到毫秒。例如 `lease_until = '2026-12-25 11:09:10'`、`lease_fraction = '203'` 表示在该秒的第 203 毫秒到期。Worker 比较这两列，避免提前接管。`epoch` 是领取代次，首次领取为 1，接管后递增。
 

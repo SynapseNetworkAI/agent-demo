@@ -16,6 +16,7 @@ import {
   Action,
   DeliveryStatus,
   gitAddress,
+  MessageRole,
   StepKind,
   StepStatus,
   Verdict,
@@ -335,9 +336,14 @@ function Messages({ id, turn }: { id: number; turn: string }) {
     <div className="trace" key={message.position}>
       <b>
         {message.role} {message.tool_name}
+        {message.call_id && (message.role === MessageRole.Tool ? ' · 返回结果' : ' · 调用参数')}
       </b>
       <small>{message.call_id}</small>
-      <p>{message.text}</p>
+      {message.call_id ? (
+        <pre>{message.text || (message.role === MessageRole.Tool ? '（无文本输出）' : '（无参数）')}</pre>
+      ) : (
+        <p>{message.text}</p>
+      )}
     </div>
   ))
 }

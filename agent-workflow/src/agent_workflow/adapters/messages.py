@@ -1,5 +1,6 @@
 """把两种 Harness 的已保存消息转换成只读视图。禁止调用模型、执行工具或读取其他轮次。"""
 
+import json
 import re
 import sqlite3
 import subprocess
@@ -28,30 +29,67 @@ class VisibleMessage:
 # 只处理允许展示的文本块。出现敏感字段的一整行都隐藏，避免漏出带空格的值。
 _SECRET = re.compile(
     r"authorization|(?:api[-_ ]?key|access[-_ ]?key|token|secret|password|passwd|cookie|密码|密钥)"
-    r"""["']?\s*[:=：]|bearer\s+\S+|(?:sk-|gh[pousr]_|github_pat_)[\w-]{6,}"""
+    r"""["']?\s*[:=：]|--(?:api[-_]key|token|password|secret)\s+\S+|bearer\s+\S+"""
+    r"|(?<!\w)(?:sk-|gh[pousr]_|github_pat_)[\w-]{6,}"
     r"|://[^/\s]+:[^/\s]+@|-----BEGIN .*PRIVATE KEY", re.I,
 )
 _PATH = re.compile(r"""(?:/(?:Users|home|private|tmp|var|root)/|(?<!\w)[a-zA-Z]:[\\/]|~/)[^\s'"<>]+""")
+_HOME = re.compile(r"""(?:/(?:Users|home)/|[a-zA-Z]:[\\/]Users[\\/])[^/\\\s'"<>]+""")
+
+
+def _redact(text: str) -> str:
+    """工具文本中用 ~ 替换用户主目录，保留项目目录、文件名、缩进和末尾内容。"""
+    if "PRIVATE KEY-----" in text:
+        return "含密钥的消息已隐藏"
+    return "\n".join("[敏感内容已隐藏]" if _SECRET.search(line) else _HOME.sub("~", line)
+                     for line in text.split("\n"))
 
 
 def _preview(text: str) -> str:
-    """展示有限长度的脱敏摘要，不把完整归档当成响应返回。"""
+    """普通对话只返回预览。工具输出需要查看末尾的退出码和错误信息，不走这里。"""
     if "PRIVATE KEY-----" in text:
         return "含密钥的消息已隐藏"
-    lines = ["[敏感内容已隐藏]" if _SECRET.search(line) else _PATH.sub("[本机路径]", line)
-             for line in text[:2000].splitlines()]
-    return "\n".join(lines) + ("…" if len(text) > 2000 else "")
+    return _PATH.sub("[本机路径]", _redact(text[:2000])) + ("…" if len(text) > 2000 else "")
 
 
-def _tool(position: int, call_id: str, name: str, *, result: bool) -> VisibleMessage:
-    # 参数可能含密钥或源码，结果可能含命令输出。只保留工具名、关联编号和动作。
+def _safe_argument(value: object) -> object:
+    """逐字段脱敏，避免一个 token 字段让同一条命令的其他参数也无法查看。"""
+    if isinstance(value, dict):
+        return {_redact(key): "[敏感内容已隐藏]" if _SECRET.search(key + "=") else _safe_argument(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_safe_argument(item) for item in value]
+    return _redact(value) if isinstance(value, str) else value
+
+
+def _arguments(raw: object) -> str:
+    """SDK 可能保存 JSON 字符串或已解析的参数对象。非 JSON 的命令也按文本展示。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return _redact(raw)
+    return json.dumps(_safe_argument(raw), ensure_ascii=False, indent=2)
+
+
+def _text_blocks(content: str | list[dict]) -> str:
+    """只读取可见文本，不展开图片、推理块、工具调用副本或 SDK 元数据。"""
+    if isinstance(content, str):
+        return content
+    return "\n".join(block["text"] for block in content if block["type"] == "text")
+
+
+def _tool(position: int, call_id: str, name: str, content: object, *, result: bool) -> VisibleMessage:
+    # 两种 Harness 统一在这里生成展示文本，原始 SDK 消息始终留在服务端。
     if not re.fullmatch(r"[\w.:-]{1,128}", call_id) or _SECRET.search(call_id):
         raise ValueError("工具调用编号无效")
     if not re.fullmatch(r"[\w.:-]{1,128}", name) or _SECRET.search(name):
         name = "tool"
     if result:
-        return VisibleMessage(position, "tool", "工具已返回，原始结果已隐藏", call_id, name)
-    return VisibleMessage(position, "assistant", "调用工具，参数已隐藏", call_id, name)
+        if not isinstance(content, str):
+            raise ValueError("工具输出应为文本")
+        return VisibleMessage(position, "tool", _redact(content), call_id, name)
+    return VisibleMessage(position, "assistant", _arguments(content), call_id, name)
 
 
 def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleMessage]:
@@ -65,18 +103,18 @@ def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleM
             if call_id in calls:
                 raise ValueError("同一轮工具调用编号重复")
             calls[call_id] = data["name"]
-            yield _tool(position, call_id, calls[call_id], result=False)
+            yield _tool(position, call_id, calls[call_id], data["arguments"], result=False)
         elif kind == "tool/result":
             call_id = data["message"]["toolCallId"]
-            yield _tool(position, call_id, calls.pop(call_id), result=True)
+            output = _text_blocks(data["message"]["content"])
+            yield _tool(position, call_id, calls.pop(call_id), output, result=True)
         else:
             user = kind == "user/message"
             message = data if user else data["message"]
             # SDK 会把系统提醒也包装成 user/message，只展示真正的用户输入。
             if user and message.get("source", {}).get("kind") != "user":
                 continue
-            # 不读取 reasoning、工具参数、回放元数据和系统消息。
-            body = "\n".join(block["text"] for block in message["content"] if block["type"] == "text")
+            body = _text_blocks(message["content"])
             if body.strip():
                 yield VisibleMessage(position, "user" if user else "assistant", _preview(body))
 
@@ -85,9 +123,9 @@ def _local(ref: TurnReference) -> Iterator[VisibleMessage]:
     # 自研 SDK 是可选依赖，DeepSeek 部署不需要安装，也不需要连接自研会话库。
     from agent_harness import AgentHarness
 
-    for position, message in AgentHarness().read_turn(ref.sdk_session_id, ref.turn_id):
+    for position, message in AgentHarness().read_turn(ref.sdk_session_id, ref.turn_id, include_tool_text=True):
         if message.call_id or message.tool_name or message.role == "tool":
-            yield _tool(position, message.call_id or "", message.tool_name or "tool",
+            yield _tool(position, message.call_id or "", message.tool_name or "tool", message.text,
                         result=message.role == "tool")
         elif message.role in ("user", "assistant"):
             yield VisibleMessage(position, message.role, _preview(message.text))

@@ -2,13 +2,61 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**第 06 题的 [Worker 接管与重试](execution-journal.md#adoption) 已接通。** 用[恢复测试](../tests/workflow/test_worker_recovery.py)复盘失租、失败重排、采纳成功。接下来按[学习路线](next-steps.md)实现受控工作区的 `CandidateReader.find`，给真实任务提供独立的候选证据。
+**当前手写第 13 题，从一次模型调用开始。** [单任务成本设计和流程图](metering.md) → [ModelUsage.validate](../src/agent_workflow/metering/models.py) → [第一组测试](../tests/metering/usage_lab.py)。看板任务贯穿开发、写测试和修复，统一在 Workflow 统计各阶段的模型用量。
+
+## 14 道题进度
+
+完成标记对应仓库中已经接通的功能。口述、故障推演和未完成的扩展练习单列，代码通过测试不能代替个人复盘。
+
+| 学习日 | 题目 | 工程进度 | 对照证据和下一次练习 |
+| --- | --- | --- | --- |
+| [第一天](python-agent/01-runtime.md) | 01 Token 预算 | ✅ 已实现 | [上下文策略测试](../../agent-harness/tests/context/test_context_strategy.py)，解释工具定义为什么只扣一次 |
+| 第一天 | 02 按轮裁剪 | ✅ 已实现 | [窗口](../../agent-harness/src/agent_harness/context/window.py)，画出工具请求与结果的分界 |
+| 第一天 | 03 工具循环 | ✅ 已实现 | [模型循环测试](../../agent-harness/tests/models/test_deepseek_loop.py)，解释最后一步拒绝工具调用 |
+| 第一天 | 04 增量摘要 | ✅ 已实现 | [摘要测试](../../agent-harness/tests/context/summary/test_summary_strategy.py)，复现摘要超时保留检查点 |
+| [第二天](python-agent/02-workflow.md) | 05 状态机 | ✅ 已实现 | [状态测试](../tests/workflow/test_workflow_state.py)，举一个非法迁移 |
+| 第二天 | 06 领取与恢复 | ✅ 已实现 | [恢复测试](../tests/workflow/test_worker_recovery.py)，区分重新领取、重做与采纳 |
+| 第二天 | 07 授权与 Outbox | ✅ 自动授权主流程已接通 | [验收事务](../src/agent_workflow/workflow/persistence/completion.py)和[工作流事件](../sql/schema.sql)。人工审批竞争、独立消费者去重留作扩展 |
+| [第三天](python-agent/03-delivery.md) | 08 恢复前核对 | 🟡 待补 | [重试测试](../tests/api/test_manual_retry.py)已覆盖旧版本和重复请求，补工作区归属冲突时启动次数为零 |
+| 第三天 | 09 事件归并 | 🟡 待补 | [前端时间线](../../agent-web/src/data.ts)已有分页与连续性检查，补 `1,1,3,2` 的去重、补拉和冲突 |
+| 第三天 | 10 工具与隔离 | ✅ 主流程已实现 | [工作区](../src/agent_workflow/adapters/workspace.py)限制仓库、分支和改动范围，平台沙箱测试需另行启用 |
+| 第三天 | 11 PR 幂等 | ✅ 已实现 | [交付测试](../tests/workflow/test_automated_delivery.py)，模拟丢失响应后只查询原操作 |
+| [第四天](python-agent/04-evaluation.md) | 12 独立验收 | ✅ 已实现，待复盘 | [报告校验](../src/agent_workflow/workflow/domain/verification.py)，讲清错 SHA、零测试和具体断言失败的区别 |
+| 第四天 | **13 Agent 评测与回归** | 🟠 **框架已就绪，业务待手写** | [成本计量](metering.md) → 版本快照 → 真实任务集 → 独立验收 → 配对回归和返工分析 |
+| 第四天 | 14 端到端讲解 | 🟡 主流程已接通 | [交付测试](../tests/workflow/test_automated_delivery.py)，独立白板推演正常交付与响应丢失 |
+
+### 下一次学习安排
+
+- [ ] 09:00–09:30 复习第 08、09 题。手算旧请求应被拒绝的条件和每次收取事件后的游标。
+- [ ] 09:30–10:30 复盘第 12 题。对照报告、候选和远端提交，找出不能交付的具体证据。
+- [ ] 10:30–12:30 先写 13.1 用量校验、13.2 两个 SDK 的数据转换。核对同一尝试的重复事件、缺失记录和整轮汇总。
+- [ ] 14:00–15:00 画第 14 题的两个循环，讲清开发与测试为什么要分会话。
+- [ ] 15:00–16:00 注入旧 Worker 接管与草稿响应丢失，核实外部写入次数。
+- [ ] 16:00–17:00 按[模拟面试](python-agent/04-evaluation.md)录一次完整讲解，记下三个薄弱点。
+
+## 第 13 题分步计划
+
+已完成的是准备工作。每写完一项，运行对应测试，再勾选行为目标。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
+
+- [x] 建立 [metering 包](../src/agent_workflow/metering/)、[适配器入口](../src/agent_workflow/adapters/usage/)、[离线表结构](../sql/schema.sql#L177)和[分步测试](../tests/metering/)。
+- [ ] **13.1** 校验四类互斥 Token、总数及缺失字段。第一步只写 `ModelUsage.validate`。
+- [ ] **13.2** 从 DeepSeek 最终模型事件或自研整轮回执中提取本次输入的用量。
+- [ ] **13.3** 按供应商、模型和调用时间选择价目版本。手算 1 个缓存 Token 和四项合计。
+- [ ] **13.4** 原子保存计量批次、去重和补价，按任务汇总。接入真实执行路径，验证计量故障不会导致业务重发。
+- [ ] **13.5** 给任务详情增加只读费用报告，分别展示币种、已知金额、完整尝试数和缺口。
+- [ ] **13.6** 固化开发、写测试和修复的 Prompt、模型、SDK、技能、验收器和执行策略版本。
+- [ ] **13.7** 从真实仓库任务建立带固定基线提交、可重复运行环境和风险边界的评估集。
+- [ ] **13.8** 用独立保留用例复核候选提交，阻止零测试、旧报告和擅自修改验收条件的候选通过。
+- [ ] **13.9** 同一任务在两个版本分别隔离执行，比较首轮通过率、最终通过率、退化样本和完整费用。
+- [ ] **13.10** 单独记录人工修改时长，复盘高频失败，补充回归用例并重跑。
+
+[自研 Harness 的策略对照](../../agent-harness/docs/evaluation.md)保留为选修。完成 Workflow 评测后，继续追踪和监控、多 Agent 编排与 MCP、长期记忆与 RAG、分布式 Worker。
 
 <a id="worker-path"></a>
 
-## 按调用顺序手写 Worker
+## 按调用顺序复习 Worker
 
-下面的序号表示动手顺序，后面的 14 道题仍按面试知识点编号。第 1～10 步可调试现有代码，第 11 步起按顺序练习。每次只往下走一个方法，先在调用处预测返回值，补完后再回到同一断点核对。
+这里的 0～16 是 Worker 调试顺序，与上面的 14 道面试题分开编号。每次只跟一个方法，先预测返回值，再用断点核实。
 
 | 步骤 | 沿着调用栈打开什么 | 做完后能观察到什么 |
 | --- | --- | --- |
@@ -31,7 +79,7 @@
 | 12c | [并发接管](workflow-recovery.md#takeover) → [队列与 Worker 接线](execution-journal.md#retry-queue) | 从 `run_once` 验证重领和成功采纳。恢复旧成功或结果未知时均不重发，技术重试与验收修复分开计数 |
 | 13 | `PollingWorker.run_forever` | 已实现串行调度，运行 [PollingWorkerTests](../tests/workflow/test_worker_outcomes.py) 观察停止信号、空闲等待和故障退避 |
 | 14 | 受控工作区与 Harness 交接 | 旧调用已停止，旧工作区已隔离，切换后沿用工作流会话和原尝试预算 |
-| 15 | [独立验收](python-agent/04-evaluation.md)与[人工审批](python-agent/02-workflow.md#task07) | 验收和批准都指向同一个候选版本，修复后旧批准失效 |
+| 15 | [独立验收](python-agent/04-evaluation.md)与[自动授权](automated-development.md) | 报告和授权都绑定同一候选，修复后必须重新验收 |
 | 16 | [草稿 PR 与故障恢复](python-agent/03-delivery.md) | 模拟远端已创建、本地响应丢失，恢复后先核对已有结果，避免重复创建 |
 
 **自测**　按[逐步自测命令](workflow-worker.md#worker-tests)运行入口测试，再用 [ClaimTests](../tests/workflow/test_workflow_lease.py) 验证并发、接管和回滚。
@@ -56,7 +104,7 @@
 
 ## 一张图串起两个循环
 
-下图是目标流程，展示自研 SDK 作为内层循环的情况。当前已接通执行恢复，接管后先核对最近一次尝试。心跳、恢复和延迟重试的并发细节见[第 06 题](workflow-recovery.md#recovery)。
+图中展示自研 SDK 的内层循环，以及工作流的开发、测试、修复和草稿交付。实际使用 `ds_v1` 时由官方 SDK 执行内层，自研 `local_v1` 当前没有文件编辑工具。并发细节见[第 06 题](workflow-recovery.md#recovery)。
 
 ```mermaid
 flowchart TD
@@ -73,7 +121,7 @@ flowchart TD
     Recover -->|已完成且证据匹配| Adopt{"停止心跳，adopt 通过吗"}
     Adopt -->|是| Submit["finish 复核票据并补交候选"]
     Adopt -->|否| Lost
-    Submit -->|成功| V
+    Submit -->|成功| Next
     Submit -->|失租| Lost
     Recover -->|可以安全重做| Budget
     Recover -->|结果不明| Pause["准备暂停"]
@@ -103,33 +151,35 @@ flowchart TD
     Commit -->|续租异常| HeartbeatError["LeaseRenewalError"]
     Commit -->|已暂停或受阻| X
     Commit -->|重试已入队，到期后| Q
-    Commit -->|已登记候选| V{"独立验收候选 v1"}
-    V -->|可修复且仍有修复预算，创建新步骤| Q
-    V -->|通过| H{"批准的版本是 v1 吗"}
-    V -->|无证据或耗尽预算| X["暂停或交给人"]
-    H -->|否| X
-    H -->|是| O["持久化交付意图，再请求创建草稿"]
-    O --> R{"按操作标识和版本核对远端"}
+    Commit -->|成功登记提交| Next{"本步是首次开发吗"}
+    Next -->|是| Tests["入队 WRITE_TESTS，测试 Agent 使用独立会话"]
+    Tests --> Q
+    Next -->|写测试或修复完成| V{"独立验收最终候选"}
+    V -->|确认失败且有修复额度| Repair["入队 REPAIR"]
+    Repair --> Q
+    V -->|证据不足且仍可重验| V
+    V -->|额度耗尽或无法核实| X["暂停或受阻"]
+    V -->|通过| H["同一事务写报告、自动授权、交付意图和 DELIVER 步骤"]
+    H --> O["领取交付，复核版本与租约，推送分支并创建草稿"]
+    O --> R{"核对远端版本和草稿编号"}
     R -->|匹配| Z["READY · 可供评审"]
-    R -->|响应丢失| Q["UNKNOWN · 恢复后只查询"]
-    Q -->|有界核对| R
-    R -->|版本冲突或无法确认| X
+    R -->|响应丢失| Unknown["UNKNOWN · 只核对原操作"]
+    Unknown -->|有界查询| R
+    R -->|版本冲突或核对耗尽| X
 ```
 
 **内层结束的信号是 `Answer`，外层完成的证据是当前版本的验收报告、对应审批和核对过的草稿。** 恢复外层交付步骤时，已经拿到候选与证据就不需要再次调用模型。真正控制写入的程序只接受受信任的状态和输入。
 
 ## 四天安排
 
-以下时间按原计划保留，可拆成多个学习晚上。先完成每行的最小成果，时间有余再写扩展题。
+| 学习日 | 复盘主题 | 合上代码后要能回答 |
+| --- | --- | --- |
+| [第一天](python-agent/01-runtime.md) | 01～04 Agent Loop 与上下文 | 两轮输入如何裁剪、压缩和保存？ |
+| [第二天](python-agent/02-workflow.md) | 05～07 状态机与可靠执行 | 旧 Worker 恢复时，哪道检查能拒绝它的提交？ |
+| [第三天](python-agent/03-delivery.md) | 08～11 恢复与安全交付 | 远端查不到和远端查询失败有何区别？ |
+| [第四天](python-agent/04-evaluation.md) | 12～14 验收、评测与讲解 | 正确停止率下降但成功率上升，下一步查哪道题？ |
 
-| 日程 | 练习 | 当天留下的成果 | 合上代码后要能回答 |
-| --- | --- | --- | --- |
-| [周四 · 5 小时](python-agent/01-runtime.md) | 01 预算、02 窗口、03 工具循环、04 增量摘要 | 两轮请求记录、一次摘要、一个可复现的故障 | 为什么第二次提问时有 7 条原文，只发 2 条，回答后又保存了 8 条？ |
-| [周五 · 5 小时](python-agent/02-workflow.md) | 05 状态机、06 Worker 租约、07 审批事务与 Outbox | 两条日志查询测试、过期写入被拒绝的测试、三组 SDK 事件对照 | 为什么 429 重试成功只留一条尝试，收到 401 却可能仍是 STARTED？ |
-| [周六 · 5 小时](python-agent/03-delivery.md) | 08 恢复确认、09 事件归并、10 工具权限、11 草稿核对 | 一个丢失响应后仍然只创建一次的案例 | 远端查不到和远端查询失败有什么区别？ |
-| [周日 · 4 小时 45 分钟](python-agent/04-evaluation.md) | 12 独立验收、13 指标、14 全链路编排 | 正常与失败轨迹、评测表、60 分钟模拟面试 | 模型说修好了，为什么你敢让人评审？ |
-
-**只有 90 分钟时**，20 分钟跑回放，20 分钟画第 05 题，20 分钟推演第 06 题的 40 秒，20 分钟讲第 11 题超时核对，10 分钟用第 14 题做口头演示。不要赶着重写全部模块。
+**只有 90 分钟时**，用 15 分钟跟踪一次 `begin → session.run`，50 分钟写 13.1 和第一条适配器测试，15 分钟手算四类 Token 费用，10 分钟讲清为什么三步只有一步可计价。
 
 ## 现有代码从哪里接上去
 
@@ -138,18 +188,17 @@ flowchart TD
 | 入口和模型 | [run_from_config 与 run](../../agent-harness/src/agent_harness/engine.py)、[Model 协议](../../agent-harness/src/agent_harness/contracts.py)、[适配器工厂](../../agent-harness/src/agent_harness/models/factory.py)、[DeepSeek](../../agent-harness/src/agent_harness/models/deepseek.py) | 在外层调用 `run()`，注入本阶段允许的工具和模型。OpenAI 调用仍是独立练习 |
 | 工具 | [ToolRegistry](../../agent-harness/src/agent_harness/tools/registry.py) 向模型提供 schemas，向引擎提供函数 | 给练习仓库增加受限读取和提出候选两个工具。交付写入交给外层 |
 | 会话和上下文 | [SessionManager](../../agent-harness/src/agent_harness/session/manager.py)、[ContextManager](../../agent-harness/src/agent_harness/context/manager.py)、[增量摘要](../../agent-harness/src/agent_harness/context/summary/strategy.py) | 直接复用。当前轮过长、工具结果分页和长期记忆可等主线跑通后再做 |
-| 任务和验收 | [工作流八表](../sql/schema.sql) 与 [会话三表](../../agent-harness/sql/schema.sql) 分库管理 | 从[看板接入指南](fastapi-workflow.md)理解任务、会话、步骤与审批的关系，业务实现留作练习 |
-| 后台执行 | [领取与并发测试](workflow-claim.md) · [Worker 手写指南](workflow-worker.md) | 从 `main → run_once → _claim_one` 进入仓储，沿[手写顺序](#worker-path)逐步接通执行与交付 |
-
-第 05 题已有[枚举状态机](../src/agent_workflow/workflow/domain/state.py)和[单元测试](../tests/workflow/test_workflow_state.py)。后续模块按需创建，每次选一个失败用例，再实现一个最小方法。用 Python 标准库的 `dataclasses`、`enum`、`sqlite3`、`unittest.mock` 和 `tempfile` 即可。
+| 任务和验收 | [工作流库](../sql/schema.sql) 与 [会话库](../../agent-harness/sql/schema.sql) 分开管理 | 跟踪真实候选 SHA 和报告，复习第 12 题 |
+| 后台执行 | [领取与并发测试](workflow-claim.md) · [Worker 调试指南](workflow-worker.md) | 沿[调用链](#worker-path)复盘失租与恢复 |
+| 任务评测 | [计量框架](metering.md)与[执行日志](execution-journal.md) | 在 Workflow 统计失败和重试，按版本比较同一组独立验收结果 |
 
 ```text
 agent-demo/
 ├── agent-harness/{config,sql,data,infra}/   引擎配置、会话库与命令行
-├── agent-workflow/{config,sql,data,infra}/  工作流配置、任务库与服务脚本
+├── agent-workflow/{config,sql,infra}/       运行数据默认写入 ~/.agent_workflow/data/
 ├── agent-harness/src/agent_harness/         自研循环、SDK、会话、上下文与工具
 ├── agent-workflow/src/agent_workflow/       API、配置、适配器、Worker 与任务仓储
-├── agent-harness/tests/                    自研 SDK 练习 E1 和 E2
+├── agent-harness/tests/                    SDK 测试与 evaluation/ 评测练习
 └── agent-workflow/tests/                   工作流练习和 SDK 接入练习 E3
 ```
 
@@ -158,7 +207,7 @@ agent-demo/
 | 字段 | 示例 | 什么时候变化 |
 | --- | --- | --- |
 | `session_id` | `study-17` | Workflow 独占的任务追踪编号 |
-| `external_session_id` | `sdk-90` | SDK 首轮成功后绑定，跨步骤复用对话 |
+| `external_session_id` | `sdk-90` | SDK 返回的会话编号。各执行步骤用自己的 `sdk_session_id` 核对历史 |
 | `turn_id` | `t1`、`t2` | 每次进入 `run()` 新建。一次提问可有多次模型决策 |
 | `call_id` | `read-1`、`patch-1` | 关联某次助手工具请求与对应结果。重跑模型可能换 ID |
 | `position` / `stop` | `0…7` / `6` | 前者是原始消息顺序，后者是摘要尚未覆盖的第一条位置 |
@@ -182,6 +231,4 @@ uv sync --locked --all-packages --all-extras
 PYTHONPATH=src ../.venv/bin/python -B -m unittest discover -s tests -q
 ```
 
-全量命令也会运行第 05 题的状态机测试。按[第二天的顺序](python-agent/02-workflow.md#task05)对照状态图，先验证领取、验收失败和交付结果未知三条路径，再开始第 06 题的事务练习。
-
-**下一步**　按 [PyCharm 调试指南](workflow-worker.md#debug) 跑一轮，解释为什么看到了 `execute-1` 却没进入引擎。要复习前四题时再打开[完整回放](python-agent/replay.md)。
+**下一步**　打开[第 13 题起步命令](next-steps.md)，先跑 `UsageTests.test_valid_usage`。复习前四题时可运行[完整回放](python-agent/replay.md)。

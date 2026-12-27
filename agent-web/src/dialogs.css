@@ -342,6 +342,18 @@ details > small {
 }
 .trace small {
   margin-left: 12px;
+  overflow-wrap: anywhere;
+}
+.trace pre {
+  margin-top: 6px;
+  padding: 10px 12px;
+  max-height: min(45vh, 420px);
+  overflow: auto;
+  background: #15161c;
+  border: 1px solid #33353f;
+  border-radius: 6px;
+  color: #d8d9e5;
+  tab-size: 4;
 }
 .trace p {
   font-size: 13px;

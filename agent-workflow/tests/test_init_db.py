@@ -82,6 +82,7 @@ backend = "local"
         self.assertEqual(tables, {
             "workflow_runs", "workflow_steps", "workflow_agent_turns", "workflow_candidates",
             "workflow_reports", "workflow_approvals", "workflow_operations", "workflow_outbox",
+            "workflow_usage_batches", "workflow_model_calls",
         })
 
     def test_reinitializing_preserves_current_tasks_without_creating_backups(self):

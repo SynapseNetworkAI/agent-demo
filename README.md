@@ -1,6 +1,6 @@
 # Agent Demo
 
-[中文](#中文) · [English](#english) · [任务看板](agent-web/README.md) · [工作流](agent-workflow/README.md) · [自研引擎](agent-harness/README.md) · [测试索引](agent-workflow/tests/README.md)
+[中文](#中文) · [English](#english) · [任务看板](agent-web/README.md) · [工作流](agent-workflow/README.md) · [自研引擎](agent-harness/README.md) · [测试索引](agent-workflow/tests/README.md) · [单任务成本练习](agent-workflow/docs/metering.md)
 
 ## 中文
 

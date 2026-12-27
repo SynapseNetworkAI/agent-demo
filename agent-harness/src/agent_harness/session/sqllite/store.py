@@ -33,15 +33,16 @@ class SQLiteSessionStore(SessionStore, AbstractContextManager["SQLiteSessionStor
             (session_id, turn_id),
         ).fetchone() is not None
 
-    def read_turn(self, session_id: str, turn_id: str) -> tuple[tuple[int, Message], ...]:
-        """只查指定会话的一轮，保留全局位置，不加载回放用的 raw_message 和工具数据。"""
+    def read_turn(self, session_id: str, turn_id: str, *,
+                  include_tool_text: bool = False) -> tuple[tuple[int, Message], ...]:
+        """保留全局位置。工具正文来自 text，任何模式都不加载回放用的 raw_message。"""
         rows = self._db.execute("""
             SELECT position, role,
-                   CASE WHEN role='tool' OR call_id IS NOT NULL THEN '' ELSE text END,
+                   CASE WHEN NOT ? AND (role='tool' OR call_id IS NOT NULL) THEN '' ELSE text END,
                    call_id, tool_name
             FROM messages WHERE session_id=? AND turn_id=? AND role <> 'system'
             ORDER BY position
-        """, (session_id, turn_id))
+        """, (include_tool_text, session_id, turn_id))
         return tuple((pos, Message(role, text, call_id, name, turn_id=turn_id))
                      for pos, role, text, call_id, name in rows)
 

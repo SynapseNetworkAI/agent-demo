@@ -240,5 +240,10 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(lines[1]["call_id"], lines[2]["call_id"])
                 self.assertEqual(lines[1]["tool_name"], "write")
                 self.assertEqual(lines[-1]["text"], "OK")
-                self.assertNotIn("file_path", response.text)
+                # 工具参数来自本轮的真实归档，查看消息不能重新执行 write 或重发模型请求。
+                args = json.loads(lines[1]["text"])
+                self.assertEqual(args["file_path"], ("calc.py", "test_calc.py")[index])
+                self.assertIn(("def add", "def test_add")[index], args["content"])
+                self.assertTrue(lines[2]["text"].strip())
+                self.assertNotIn("原始结果已隐藏", lines[2]["text"])
             self.assertEqual(requests, before)

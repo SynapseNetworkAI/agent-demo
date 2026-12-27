@@ -16,13 +16,28 @@
 | --- | --- | --- |
 | [自动交付](../docs/automated-development.md) | [workflow/test_automated_delivery.py](workflow/test_automated_delivery.py) | 分支创建、隔离开发、补测试、验收失败后修复、核对原 PR |
 | [手动重试](../docs/execution-journal.md#manual-retry) | [api/test_manual_retry.py](api/test_manual_retry.py) · [api/test_legacy_retry.py](api/test_legacy_retry.py) | Git 准备失败、模型明确拒绝、并发点击、旧归档取证 |
-| [本轮消息](../docs/fastapi-workflow.md#turn-messages) | [api/test_turn_messages.py](api/test_turn_messages.py) · [SDK 只读测试](../../agent-harness/tests/harness/test_sdk.py) | 任务与轮次归属、接管旧回执、按位置读取、隐藏工具数据、损坏或缺失的归档 |
+| [本轮消息](../docs/fastapi-workflow.md#turn-messages) | [api/test_turn_messages.py](api/test_turn_messages.py) · [SDK 只读测试](../../agent-harness/tests/harness/test_sdk.py) | 任务与轮次归属、接管旧回执、按位置读取、工具参数与长输出、并行配对、凭据脱敏、损坏或缺失的归档 |
 | [调度结果与异常](../docs/workflow-worker.md#outcomes) | [workflow/test_worker_outcomes.py](workflow/test_worker_outcomes.py) | 临时库子进程退出码、快照异常与失租、处理和清理同时失败、常驻轮询退避 |
 | [Worker 数据库预检](../docs/workflow-worker.md#database-check) | [workflow/test_database_check.py](workflow/test_database_check.py) | 缺库、缺列、缺索引、无效文件、外键异常、写锁冲突、独立检查与正常启动 |
 | [执行器生命周期与检查](../docs/workflow-harness.md#health) | [workflow/test_health.py](workflow/test_health.py)、[test_config.py](test_config.py) | 初始化与释放、手动探测、认证失败、缓存到期、检查失败不领取、配置校验 |
 | [权限和会话恢复](../src/agent_workflow/adapters/deepseek.py) | [workflow/test_harness.py](workflow/test_harness.py)、[workflow/runtime_lab.py](workflow/runtime_lab.py) | 创建及恢复权限、发送前复核、单次业务输入、真实 SDK 本地回放 |
 
 DeepSeek 归档测试需要本机 `zstd`，缺少命令时部分归档用例会跳过。
+
+## 第 13 题怎样测试单任务成本
+
+[学习路线和测试顺序](../docs/metering.md) · [数据对象](metering/test_contracts.py) · [离线约束](metering/test_schema.py)
+
+在 `agent-workflow/` 执行第一行验证框架。后续命令分别验证四组单元练习和一次离线串联，初始状态会报告 `NotImplementedError`，默认回归不运行它们。测试使用虚构单价、离线事件和临时库。
+
+```sh
+../.venv/bin/python -B -m unittest tests.metering.test_contracts tests.metering.test_schema -v
+../.venv/bin/python -B -m unittest tests.metering.usage_lab -v
+../.venv/bin/python -B -m unittest tests.metering.pricing_lab -v
+../.venv/bin/python -B -m unittest tests.metering.recorder_lab -v
+../.venv/bin/python -B -m unittest tests.metering.report_lab -v
+../.venv/bin/python -B -m unittest tests.metering.pipeline_lab -v
+```
 
 ## 第 06 题怎样测试执行日志
 

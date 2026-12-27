@@ -62,7 +62,7 @@ class MessageAccessTests(TurnFixture):
             self.assertEqual(self.http.get(self.url).status_code, 200)
             self.assertEqual(read.call_args.args[1].epoch, 1)
 
-    def test_local_reads_only_saved_turn_without_raw_data(self):
+    def test_local_shows_arguments_and_output_without_raw_sdk_data(self):
         from agent_harness import AgentHarness
         from agent_harness.config import load_settings as local_settings
         from agent_harness.contracts import Message
@@ -77,8 +77,9 @@ class MessageAccessTests(TurnFixture):
                                             Message("assistant", "旧回答", turn_id="old")))
             store.save_turn("sdk-A", "sdk-turn", (
                 Message("user", "查磁盘\nDEEPSEEK_API_KEY=private", turn_id="sdk-turn"),
-                Message("assistant", "private", "c1", "disk", raw_message="private", turn_id="sdk-turn"),
-                Message("tool", "private", "c1", "disk", turn_id="sdk-turn"),
+                Message("assistant", '{"path": ".", "api_key": "private"}', "c1", "disk",
+                        raw_message="private", turn_id="sdk-turn"),
+                Message("tool", "剩余 32 GiB\nTOKEN=private\n查询完成", "c1", "disk", turn_id="sdk-turn"),
                 Message("assistant", "完成 /Users/private/src", raw_message="private", turn_id="sdk-turn"),
             ))
         settings = local_settings()
@@ -95,6 +96,9 @@ class MessageAccessTests(TurnFixture):
         self.assertEqual([m["role"] for m in data], ["user", "assistant", "tool", "assistant"])
         self.assertEqual([m["call_id"] for m in data], [None, "c1", "c1", None])
         self.assertIn("查磁盘", data[0]["text"])
+        self.assertEqual(json.loads(data[1]["text"]), {"path": ".", "api_key": "[敏感内容已隐藏]"})
+        self.assertIn("剩余 32 GiB", data[2]["text"])
+        self.assertIn("查询完成", data[2]["text"])
         self.assertIn("完成", data[-1]["text"])
         for hidden in ("private", "旧问题", "旧回答", "raw_message", "sdk-A"):
             self.assertNotIn(hidden, response.text)
@@ -128,8 +132,12 @@ class DeepSeekMessagesTests(TurnFixture):
                                                content=[dict(type="text", text="private")])),
             dict(type="assistant/message", data=dict(turn=2, message=dict(content=[
                 dict(type="reasoning", text="private"), dict(type="tool-call", arguments="private")]))),
-            dict(type="tool/call", data=dict(turn=2, callId="c1", name="disk", arguments="private")),
-            dict(type="tool/result", data=dict(turn=2, message=dict(toolCallId="c1", content="private"))),
+            dict(type="tool/call", data=dict(turn=2, callId="c1", name="bash",
+                                             arguments='{"command":"df -h", "description":"查询磁盘"}')),
+            dict(type="tool/result", data=dict(turn=2, meta=dict(cwd="private"), message=dict(
+                toolCallId="c1", content=[dict(type="text", text="磁盘容量\nTOKEN=private"),
+                                          dict(type="image", data="private"),
+                                          dict(type="text", text="剩余 32 GiB")]))),
             dict(type="assistant/message", data=dict(turn=2, message=dict(content=[
                 dict(type="text", text="完成\nAuthorization: Bearer private")]))),
             dict(type="turn/end", data=dict(turn=2, reason=dict(kind="completed"))),
@@ -148,10 +156,44 @@ class DeepSeekMessagesTests(TurnFixture):
         self.assertEqual([m["role"] for m in data], ["user", "assistant", "tool", "assistant"])
         self.assertEqual([m["call_id"] for m in data], [None, "c1", "c1", None])
         self.assertEqual([m["position"] for m in data], [4, 7, 8, 9])
+        self.assertEqual([m["tool_name"] for m in data[1:3]], ["bash", "bash"])
+        self.assertEqual(json.loads(data[1]["text"]), {"command": "df -h", "description": "查询磁盘"})
+        self.assertIn("磁盘容量", data[2]["text"])
+        self.assertIn("剩余 32 GiB", data[2]["text"])
         self.assertNotIn("旧问题", response.text)
         self.assertNotIn("private", response.text)
         self.assertIn("完成", response.text)
         self.assertEqual(self.store.get(self.run_id), before)
+
+    def test_parallel_tools_pair_by_call_id_and_keep_long_output(self):
+        # 与 AG-2 一样，工具输出可能远超对话预览长度。并行工具按返回顺序展示。
+        output = "line\n" * 3200 + "最后一行"
+        self.events[8:8] = [
+            dict(type="tool/call", data=dict(turn=2, callId="c2", name="read", arguments={"file": "demo.py"})),
+            dict(type="tool/result", data=dict(turn=2, message=dict(toolCallId="c2", content=output))),
+        ]
+        self.write()
+        data = self.http.get(self.url).raise_for_status().json()
+        self.assertEqual([(m["tool_name"], m["call_id"]) for m in data[1:5]],
+                         [("bash", "c1"), ("read", "c2"), ("read", "c2"), ("bash", "c1")])
+        self.assertEqual(json.loads(data[2]["text"]), {"file": "demo.py"})
+        self.assertEqual(data[3]["text"], output)
+        self.assertIn("剩余 32 GiB", data[4]["text"])
+
+    def test_multiline_script_and_error_keep_file_names_but_not_credentials(self):
+        script = "cd /Users/private/project\ncat task-result.txt\ncli --token private"
+        self.events[7]["data"]["arguments"] = json.dumps({
+            "command": script, "headers": {"Authorization": "private"},
+        })
+        self.events[8]["data"]["message"].update(
+            isError=True, content="File /Users/private/project/task-result.txt\nexit code 1",
+        )
+        self.write()
+        response = self.http.get(self.url).raise_for_status()
+        self.assertNotIn("private", response.text)
+        args = json.loads(response.json()[1]["text"])
+        self.assertIn("cd ~/project\ncat task-result.txt", args["command"])
+        self.assertEqual(response.json()[2]["text"], "File ~/project/task-result.txt\nexit code 1")
 
     def test_moved_archive_needs_exact_offline_proof_and_original_task_boundary(self):
         # 迁移凭据只认可离线核对过的归档。根目录变化不能放宽任务、步骤或 epoch 的校验。

@@ -13,7 +13,7 @@ from tests.sqlite_fixture import prepare_database
 
 
 class HarnessContractTests(ConfigTestCase):
-    def test_read_turn_keeps_session_positions_and_omits_tool_payloads(self):
+    def test_read_turn_keeps_positions_and_only_loads_tool_text_on_request(self):
         prepare_database(self.db)
         with SQLiteSessionStore(self.db) as store:
             store.save_turn("a", "first", (Message("user", "问题", turn_id="first"),
@@ -30,6 +30,11 @@ class HarnessContractTests(ConfigTestCase):
         self.assertEqual([p for p, _ in lines], [2, 3, 4, 5])
         self.assertEqual([m.text for _, m in lines], ["查磁盘", "", "", "完成"])
         self.assertTrue(all(m.raw_message is None for _, m in lines))
+        full = sdk.read_turn("a", "second", include_tool_text=True)
+        self.assertEqual([p for p, _ in full], [2, 3, 4, 5])
+        self.assertEqual([m.text for _, m in full], ["查磁盘", "参数", "详细结果", "完成"])
+        self.assertTrue(all(m.raw_message is None for _, m in full))
+        self.assertEqual(sdk.read_turn("b", "second", include_tool_text=True), ())
         self.sdk.assert_not_called()
 
     def test_result_is_an_immutable_conversation_snapshot(self):
