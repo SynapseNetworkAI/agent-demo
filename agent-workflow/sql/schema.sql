@@ -155,6 +155,12 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
     -- 新持有人经核实采纳旧回执时填写。原始 epoch、尝试序号和调用 ID 均保留。
     adopted_epoch INTEGER CHECK (adopted_epoch IS NULL OR
         (typeof(adopted_epoch) = 'integer' AND adopted_epoch > epoch AND status = 'COMPLETED')),
+    -- 本次尝试的计量粒度。NULL 表示未采集，CALL 为逐次响应，TURN 为整轮合计。
+    usage_granularity TEXT CHECK (usage_granularity IN ('CALL','TURN')),
+    -- 已核实的应有记录数。NULL 未知，0 表示确认没有消耗。TURN 最多一条。
+    expected_usage_count INTEGER CHECK (expected_usage_count IS NULL OR
+        (usage_granularity IS NOT NULL AND typeof(expected_usage_count) = 'integer'
+         AND expected_usage_count >= 0 AND (usage_granularity = 'CALL' OR expected_usage_count <= 1))),
     PRIMARY KEY (run_id, step_id, epoch),
     UNIQUE (run_id, step_id, attempt_no),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
@@ -174,26 +180,17 @@ CREATE TABLE IF NOT EXISTS workflow_agent_turns (
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_one_unresolved_or_final
     ON workflow_agent_turns(run_id, step_id) WHERE retryable = 0;
 
--- 第 13 题。计量侧只引用已登记的 invocation_id，不修改执行状态、重试次数或租约。
--- 一个批次表示一次 SDK 输入。没有批次表示未采集，不能据此判断任务免费。
-CREATE TABLE IF NOT EXISTS workflow_usage_batches (
-    -- 执行尝试编号，与 ExecutionJournal.begin 的返回值相同。接管旧结果沿用原编号。
-    invocation_id TEXT NOT NULL PRIMARY KEY REFERENCES workflow_agent_turns(invocation_id),
-    -- CALL 保存模型调用明细，TURN 只保存一次 SDK 输入的汇总。同一尝试只能选一种。
-    granularity TEXT NOT NULL CHECK (granularity IN ('CALL','TURN')),
-    -- 应有的计量记录数。NULL 表示尚未核实范围，0 只用于能证明没有消耗的尝试。
-    expected_count INTEGER CHECK (expected_count IS NULL OR
-        (typeof(expected_count) = 'integer' AND expected_count >= 0 AND (granularity = 'CALL' OR expected_count <= 1))),
-    UNIQUE (invocation_id, granularity)
-);
+-- SQLite 要求复合外键引用完整的唯一键。一次尝试只能采用一种计量粒度。
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_usage_scope
+    ON workflow_agent_turns(invocation_id, usage_granularity);
 
--- 明细和批次由计量仓储在同一事务内保存。缺失用量不插占位明细，报告按批次核对条数。
+-- 用量明细直接引用执行尝试。缺失的响应没有占位行，由应有条数判断缺口。
 CREATE TABLE IF NOT EXISTS workflow_model_calls (
     -- 本地明细主键，仅用于定位行。重复上报按执行尝试编号和来源编号去重。
     id INTEGER PRIMARY KEY,
-    -- 关联计量批次，再通过执行日志找到任务和步骤。失败和重试的费用也保留。
+    -- 直接关联执行尝试。失败和重试分别计量，采纳旧回执沿用原编号。
     invocation_id TEXT NOT NULL,
-    -- 计量粒度。复合外键保证与批次一致，防止将整轮汇总再次叠加到明细上。
+    -- 计量粒度。复合外键保证与执行尝试一致，防止将整轮汇总再次叠加到明细上。
     granularity TEXT NOT NULL CHECK (granularity IN ('CALL','TURN')),
     -- 来源稳定编号。逐次计量使用会话和模型消息标识，整轮汇总固定为 @turn。
     source_call_id TEXT NOT NULL CHECK (length(trim(source_call_id)) > 0),
@@ -221,7 +218,7 @@ CREATE TABLE IF NOT EXISTS workflow_model_calls (
     currency TEXT CHECK (currency IS NULL OR currency GLOB '[A-Z][A-Z][A-Z]'),
     -- 用量事件发生时间，固定东八区，精确到秒。不得将历史补录时间当成计价时间。
     created_at TEXT NOT NULL CHECK (created_at IS datetime(created_at, '+0 seconds')),
-    FOREIGN KEY (invocation_id, granularity) REFERENCES workflow_usage_batches(invocation_id, granularity),
+    FOREIGN KEY (invocation_id, granularity) REFERENCES workflow_agent_turns(invocation_id, usage_granularity),
     UNIQUE (invocation_id, source_call_id),
     CHECK ((granularity = 'TURN' AND source_call_id = '@turn')
         OR (granularity = 'CALL' AND source_call_id <> '@turn')),
@@ -361,13 +358,9 @@ CREATE INDEX IF NOT EXISTS workflow_pending_events ON workflow_outbox(created_at
 DROP VIEW IF EXISTS column_descriptions;
 CREATE VIEW column_descriptions (table_name, ordinal_position, column_name, description) AS
 VALUES
-    ('workflow_usage_batches', 1, 'invocation_id', '执行尝试编号，与 ExecutionJournal.begin 的返回值相同。接管旧结果沿用原编号。'),
-    ('workflow_usage_batches', 2, 'granularity', 'CALL 保存模型调用明细，TURN 只保存一次 SDK 输入的汇总。同一尝试只能选一种。'),
-    ('workflow_usage_batches', 3, 'expected_count', '应有的计量记录数。NULL 表示尚未核实范围，0 只用于能证明没有消耗的尝试。'),
-
     ('workflow_model_calls', 1, 'id', '本地明细主键，仅用于定位行。重复上报按执行尝试编号和来源编号去重。'),
-    ('workflow_model_calls', 2, 'invocation_id', '关联计量批次，再通过执行日志找到任务和步骤。失败和重试的费用也保留。'),
-    ('workflow_model_calls', 3, 'granularity', '计量粒度。复合外键保证与批次一致，防止将整轮汇总再次叠加到明细上。'),
+    ('workflow_model_calls', 2, 'invocation_id', '直接关联执行尝试。失败和重试分别计量，采纳旧回执沿用原编号。'),
+    ('workflow_model_calls', 3, 'granularity', '计量粒度。复合外键保证与执行尝试一致，防止将整轮汇总再次叠加到明细上。'),
     ('workflow_model_calls', 4, 'source_call_id', '来源稳定编号。逐次计量使用会话和模型消息标识，整轮汇总固定为 @turn。'),
     ('workflow_model_calls', 5, 'provider', '实际计费供应商或计费路由，不存服务地址和密钥。'),
     ('workflow_model_calls', 6, 'model', '本次调用的模型标识，与供应商和计价时间共同决定价格。'),
@@ -440,6 +433,8 @@ VALUES
     ('workflow_agent_turns', 19, 'finish_reason', '外部 SDK 的结束原因'),
     ('workflow_agent_turns', 20, 'result_ref', '结果或核验凭据的受控引用'),
     ('workflow_agent_turns', 21, 'adopted_epoch', '采纳旧成功凭据的领取代次，原始代次不变'),
+    ('workflow_agent_turns', 22, 'usage_granularity', '计量粒度。空表示未采集，CALL 逐次响应，TURN 整轮汇总。'),
+    ('workflow_agent_turns', 23, 'expected_usage_count', '应有的计量记录数。空表示未知，零只用于已证实没有消耗的尝试。'),
 
     ('workflow_candidates',  1, 'run_id', '所属任务编号，与 candidate_sha 组成主键'),
     ('workflow_candidates',  2, 'candidate_sha', '候选提交号，完整 Git 提交哈希'),

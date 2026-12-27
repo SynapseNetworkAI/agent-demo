@@ -6,11 +6,13 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, create_autospec, patch
+from types import SimpleNamespace
 
-from agent_harness import AgentHarness, FinishReason, Harness, HarnessSession, RunResult
+from agent_harness import AgentHarness, FinishReason, Harness, HarnessSession, RunResult, TokenUsage
 from agent_harness.config import load_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.session.sqllite import SQLiteSessionStore
+from agent_workflow.metering import Granularity, UsageRecorder
 from agent_workflow.workflow.execution.executor import CandidateReader, EngineAgentExecutor
 from agent_workflow.workflow.domain.errors import ExecutionInterrupted
 from agent_workflow.workflow.execution.contracts import AgentResult, WorkerOutcome
@@ -61,6 +63,22 @@ class AdapterTests(unittest.TestCase):
         self.harness.resume_session.assert_called_once_with("sdk-17", workspace=None)
         self.harness.start_session.assert_not_called()
         self.assertEqual(result, AgentResult(turn_id="t2", answer=answer, candidate=None))
+
+    def test_local_metering_uses_one_turn_for_multiple_model_calls(self):
+        self.handle.run.return_value = replace(
+            self.result, model_calls=4, usage=TokenUsage(input_tokens=13, output_tokens=2, total_tokens=15))
+        recorder = create_autospec(UsageRecorder, instance=True)
+        harness = SimpleNamespace(start_session=self.harness.start_session,
+                                  settings=SimpleNamespace(model=SimpleNamespace(provider="demo", model="flash")))
+        self.journal.begin.return_value = "attempt"
+        executor = replace(self.executor, recorder=recorder, harness=harness, candidates=None)
+        executor.execute(RUN, EXECUTE, prompt="测试整轮计量")
+        recorder.record.assert_called_once()
+        batch, = recorder.record.call_args.args
+        self.assertEqual((batch.invocation_id, batch.granularity, batch.expected_count),
+                         ("attempt", Granularity.TURN, 1))
+        usage, = batch.records
+        self.assertEqual((usage.source_call_id, usage.total_tokens, usage.charge), ("@turn", 15, None))
 
     def test_wrong_session_or_blank_turn_stops_before_candidate_lookup(self):
         for invalid, reason in (

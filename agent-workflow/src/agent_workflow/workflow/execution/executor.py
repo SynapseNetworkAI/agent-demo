@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     # 日志由启动入口注入。导入执行协议时无需加载 SQLite 实现。
     from ..persistence.turn_store import ExecutionJournal
 
+from ...adapters.usage import observe_usage
+from ...metering import UsageBatch, UsageRecorder
 from ..domain.entities import AttemptErrorCode, Candidate, WorkflowRun, WorkflowStep
 from ..domain.errors import ConfigurationError, ExecutionInterrupted
 from .contracts import AgentResult, AttemptInterrupted, HealthCheckResult
@@ -110,6 +112,7 @@ class EngineAgentExecutor:
     now_ms: Callable[[], int]
     workspace: Path | None = None
     candidates: CandidateReader | None = None
+    recorder: UsageRecorder | None = None
 
     def initialize(self) -> None:
         """由自研 SDK 确认会话可以跨进程恢复，并与 Workflow 的数据库分开。"""
@@ -161,6 +164,17 @@ class EngineAgentExecutor:
 
         if result.session_id != session.id:
             raise AttemptInterrupted.unknown(invocation, "自研 SDK 返回的会话编号与当前句柄不符")
+        # 已确认回执归属。即使本轮随后因超时或步数限制中止，已知用量仍有价值。
+        if self.recorder is not None:
+            from ...adapters.usage.local import LocalTurn, LocalUsageAdapter
+
+            def collect() -> UsageBatch:
+                config = self.harness.settings.model
+                source = LocalTurn(provider=config.provider, model=config.model,
+                                   at_ms=self.now_ms(), result=result)
+                return LocalUsageAdapter().extract(source, invocation_id=invocation)
+
+            observe_usage(self.recorder, invocation, collect)
         if result.finish_reason is not FinishReason.COMPLETED:
             reason = result.finish_reason.value if isinstance(result.finish_reason, FinishReason) else "unknown"
             code = AttemptErrorCode.TIMEOUT if reason == "timeout" else AttemptErrorCode.INTERRUPTED

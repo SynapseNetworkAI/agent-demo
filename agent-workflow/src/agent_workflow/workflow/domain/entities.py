@@ -135,6 +135,13 @@ class WorkflowStep:
     next_retry_at: int | None = None  # 最早可再次领取的毫秒时刻。落库前向上取整到秒。
 
 
+class Granularity(StrEnum):
+    """执行一次 session.run 可以产生多次模型请求，也可能只拿到一条合计。"""
+
+    CALL = "CALL"  # 每个独立模型响应一条。工具调用次数不等于模型调用次数。
+    TURN = "TURN"  # 整个 SDK 输入最多一条。不能再把同一输入的逐次明细加进来。
+
+
 class AttemptStatus(StrEnum):
     """单次 SDK 调用的证据状态，独立于 WorkflowStep 和整张任务卡的状态。"""
 
@@ -220,6 +227,8 @@ class AgentAttempt:
     finish_reason: str | None  # SDK 结束原因。
     result_ref: str | None  # 可核验的结果引用。
     adopted_epoch: int | None  # 由哪一代持有人采纳了旧成功结果。
+    usage_granularity: Granularity | None = None  # 用量采集方式，与执行成功与否无关。
+    expected_usage_count: int | None = None  # 应有明细数。未知时保留空值，不能推断为免费。
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -268,7 +268,7 @@ flowchart TD
 
 ## 5. SQLite 数据模型
 
-[工作流 SQL](../sql/schema.sql) 管理 8 张任务表和 2 张[单任务费用计量表](metering.md)。计量表只通过 `invocation_id` 关联执行日志。费用采集与查询属于后续练习，当前任务接口保持原样。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
+[工作流 SQL](../sql/schema.sql) 管理 9 张业务表。模型用量通过 `invocation_id` 直接关联执行日志。已接入 Worker 采集和[命令行费用报告](metering.md)，当前任务 HTTP 接口保持原样。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
 
 ```mermaid
 erDiagram
@@ -278,6 +278,7 @@ erDiagram
     workflow_runs ||--o{ workflow_steps : "执行与验收"
     workflow_runs ||--o{ workflow_outbox : "事件时间线"
     workflow_steps ||--o{ workflow_agent_turns : "Agent 执行尝试"
+    workflow_agent_turns ||--o{ workflow_model_calls : "按尝试和计量粒度绑定"
     workflow_steps ||--o| workflow_candidates : "执行产出"
     workflow_candidates ||--o{ workflow_reports : "指定版本的验收"
     workflow_reports ||--o| workflow_approvals : "通过报告可供审批"
@@ -288,6 +289,7 @@ erDiagram
 | --- | --- |
 | `workflow_runs` / `WorkflowRun` | `run_id` 为整数主键。`session_id` 是唯一的逻辑标识。`submitted_by + request_id` 防重复提交。当前候选指针开始为空 |
 | `workflow_steps` / `WorkflowStep` | 主键为任务号和步骤号。`owner + epoch + lease_until` 表示谁在什么期限内有权提交。只有 EXECUTE 可记录轮次 |
+| `workflow_model_calls` | 每次响应或整轮用量一行，同一次尝试只允许一种粒度。通过执行日志的 usage_granularity、expected_usage_count 核对完整度 |
 | `workflow_agent_turns` | 每个执行步骤可登记多次尝试，按原代次和尝试序号追踪。[执行日志与恢复](execution-journal.md)说明失败原因、重试和采纳规则 |
 | `workflow_candidates` / `Candidate` | 每个执行步骤最多产生一个候选。先插入候选，再更新任务当前 SHA。旧候选保留 |
 | `workflow_reports` / `VerificationReport` | 报告绑定任务与候选。`checks_json` 对应 `CheckResult` 数组。PASS 至少要有一项，检查项齐全且全通过由验收器确认 |

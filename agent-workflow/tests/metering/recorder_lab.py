@@ -1,4 +1,4 @@
-"""13.4。区分重放、接管和新尝试，确保计量不改变执行日志。"""
+"""13.4。区分重放、接管和新尝试，确保计量只改变执行日志中的两个计量字段。"""
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +45,23 @@ class SQLiteStoreTests(JournalFixture):
         super().setUp()
         self.usage = SQLiteUsageStore(path=self.path)
         self.batch = replace(BATCH, invocation_id=self.begin())
+
+    def test_scope_is_on_the_attempt_and_zero_cannot_be_overwritten(self):
+        self.usage.save(replace(self.batch, expected_count=0, records=()))
+        self.assertEqual(self.db.execute("""
+            SELECT usage_granularity, expected_usage_count FROM workflow_agent_turns WHERE invocation_id=?
+        """, (self.batch.invocation_id,)).fetchone(), ("CALL", 0))
+        with self.assertRaises(UsageConflict):
+            self.usage.save(self.batch)
+        with self.assertRaises(UsageConflict):
+            self.usage.save(replace(self.batch, expected_count=None))
+        self.assertEqual(self.usage.load_task(self.run_id)[0].batch.expected_count, 0)
+
+    def test_unknown_attempt_never_creates_a_journal_entry(self):
+        with self.assertRaises(UsageConflict):
+            self.usage.save(replace(self.batch, invocation_id="missing"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_agent_turns").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM workflow_model_calls").fetchone()[0], 0)
 
     def test_missing_usage_does_not_drop_failed_attempt(self):
         self.seed_failure()

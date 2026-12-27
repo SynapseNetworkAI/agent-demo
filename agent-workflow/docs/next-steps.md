@@ -1,22 +1,22 @@
-# 下一步手写第 13 题 · 单任务模型费用
+# 第 13 题 · 从计量报告到看板展示
 
-[启动与安装](../README.md) · [四天进度表](python-agent-plan.md) · [架构与三张图](metering.md) · [完整的评测路线](python-agent/04-evaluation.md)
+[运行说明](../README.md) · [完整进度](python-agent-plan.md) · [成本架构与流程图](metering.md) · [DeepSeek 回执](deepseek-usage.md)
 
-第 01～07 题的核心流程和第 10～12 题已接通。第 08、09 题仍需练习工作区冲突、事件去重和补拉。第 14 题保留白板复盘及故障演练。
+## 已完成 13.1～13.4
 
-## 今天只写一个方法
-
-在 [ModelUsage.validate](../src/agent_workflow/metering/models.py) 打断点。看 [CALL 测试数据](../tests/metering/fixtures.py) 的未缓存输入 10、缓存读取 2、缓存写入 1 和输出 2。四项合计 15。先让合法输入通过，再拒绝负数、布尔值和与分项不符的总数。看到只提供整轮总数的回执时，注意输入细分未知与零的区别。
+Worker 已对接两种 SDK。一次调用的计量范围保存在 `workflow_agent_turns`，明细保存在 `workflow_model_calls`。`UsageBatch` 是写入方法的参数，报告也可从查询结果还原该对象。
 
 ```sh
-# 从仓库根目录开始。测试使用临时库，无需运行 Worker。
 cd agent-workflow
-../.venv/bin/python -B -m unittest tests.metering.test_contracts tests.metering.test_schema -v
-../.venv/bin/python -B -m unittest tests.metering.usage_lab.UsageTests.test_valid_usage -v
-../.venv/bin/python -B -m unittest tests.metering.usage_lab.UsageTests -v
+../.venv/bin/python -B -m agent_workflow.metering 2
+../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*.py' -v
 ```
 
-第一组应通过。后两组开始时会指向预留方法。通过后按 [13.2～13.4 的测试顺序](metering.md)继续。当前不需要启动任何 SDK，也不用改 [Worker](../src/agent_workflow/workflow/scheduling/runner.py)。完成计量后再进入工作流版本对照。滑动窗口与增量摘要放在[自研 Harness 选修实验](../../agent-harness/docs/evaluation.md)中。
+查询时将 2 换成目标任务号。先看 coverage 和 complete_attempts，再看按币种统计的金额。旧任务没有用量会显示 UNKNOWN。演示单价只存在于测试和注释示例中。
+
+## 下一步 13.5
+
+在任务详情展示同一份报告。服务端复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py) 并校验任务归属。界面需要区分“暂无计量”“已知小计”和“完整估算”。一次尝试重放不能增加金额，真实重试的两次费用都要保留。后续学习安排见[版本与回归计划](python-agent/04-evaluation.md)。
 
 ## 已接通的 Workflow 复习入口
 

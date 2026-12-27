@@ -3,14 +3,15 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from ...metering import UsageBatch
+from ...db_time import db_time
+from ...metering import Granularity, ModelUsage, UsageBatch, UsageConflict
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TimedEvent:
     """采集时保留调用时刻。不能用稍后重放整份历史的时间覆盖原时间。"""
 
-    at_ms: int                     # 原始事件发生时间，Unix 毫秒。
+    at_ms: int                     # SDK 事件顶层 time，Unix 毫秒。不是步骤的 started_at。
     payload: Mapping[str, object]  # SDK 的单个事件。只读取白名单字段。
 
 
@@ -26,16 +27,101 @@ class DeepSeekTurn:
 
 
 class DeepSeekUsageAdapter:
-    """13.2 练习。按结构实现 UsageAdapter[DeepSeekTurn]，无需继承 SDK 客户端。"""
+    """只解析根会话的一次业务输入，事件列表与通知回调不能叠加计量。"""
+
+    def from_events(self, events: list[dict], *, session_id: str, model: str,
+                    invocation_id: str, complete: bool) -> UsageBatch:
+        """SDK 的时间来自事件顶层。缺失消息或时间时保留其他可信行，不能猜测调用时间。"""
+        timed = []
+        ended = False
+        for event in events:
+            if event.get("type") == "turn/end":
+                ended = True
+            if event.get("type") != "assistant/message":
+                continue
+            at = event.get("time")
+            if type(at) is not int:
+                complete = False
+                continue
+            timed.append(TimedEvent(at_ms=at, payload=event))
+        source = DeepSeekTurn(session_id=session_id, provider="deepseek-official", model=model,
+                              events=tuple(timed), complete=complete and ended)
+        return self.extract(source, invocation_id=invocation_id)
+
+    @staticmethod
+    def _model_usage(source: DeepSeekTurn, timed: TimedEvent, key: str,
+                     usage: Mapping[str, object]) -> ModelUsage:
+        """普通输入已扣除缓存。仅缓存字段允许省略为零，显式 null 代表异常数据。"""
+        def count(name: str, default: int | None = None) -> int:
+            value = usage.get(name, default)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"DeepSeek 用量字段 {name} 必须是非负整数")
+            return value
+
+        uncached = count("inputTokens")
+        read = count("cacheReadTokens", 0)
+        write = count("cacheWriteTokens", 0)
+        output = count("outputTokens")
+        if type(timed.at_ms) is not int:
+            raise ValueError("事件时间必须是整数毫秒")
+        item = ModelUsage(
+            source_call_id=key, provider=source.provider, model=source.model,
+            created_at=db_time(timed.at_ms), input_tokens=uncached, cache_read_tokens=read,
+            cache_write_tokens=write, output_tokens=output,
+            total_tokens=count("totalTokens", uncached + read + write + output),
+        )
+        item.validate()
+        return item
 
     def extract(self, source: DeepSeekTurn, *, invocation_id: str) -> UsageBatch:
         """逐次提取 assistant/message，返回 CALL 批次。此处不定价、不写数据库。
 
-        仅对 data.message.id 对应的最终模型消息取 data.usage。按 session_id:消息号
-        生成稳定来源编号，跳过流式片段、工具响应和整轮汇总。完全相同的重复通知合并，
-        编号相同用量不同抛 UsageConflict。缺少可追溯编号时不编造随机编号。
-        SDK 的 inputTokens 已是未缓存输入。cacheReadTokens 和 cacheWriteTokens
-        在明确省略零值的事件格式下可补 0。总数缺失时由完整分项恢复，矛盾时拒绝。
-        消息缺 usage 仍计入应有条数。缺少编号、流中断或空流时范围未知，用 None。
+        对照 docs/deepseek-usage.md 和 tests/metering/usage_lab.py 的真实字段样本。
+        一次输入对应一个 invocation_id，内部可以产生多个最终消息和更多工具调用。
+
+        ① 遍历 source.events，事件字典在 timed.payload。只处理 assistant/message。
+          data.message.id 标识一次响应，data.usage 与 message 同级。不要统计工具、
+          流式增量或 turn/end。一个响应即使包含多个工具请求，也只记一条。
+        ② 按 session_id:消息号登记。缺 usage 仍保留编号，后到的完整记录可以补齐。
+          原始消息里的 source.provider、source.model 若存在，先核对本次计费归属。
+          用 db_time(timed.at_ms) 生成 created_at，保留到秒，不能拿补录时刻代替。
+        ③ inputTokens 已是未缓存输入。允许省略零值的缓存字段可补 0，缺少总量时
+          由完整分项恢复。构造未计价的 ModelUsage 并调用 validate，矛盾时拒绝。
+        ④ 相同编号、相同计量事实只保留一条，冲突抛 UsageConflict。按首次出现
+          顺序返回有效记录。仅在范围已核实、编号齐全且至少有一个编号时给出
+          expected_count，取去重后的编号总数。中断、缺编号或空流用 None。
         """
-        raise NotImplementedError("13.2 从 DeepSeek SDK 的最终消息提取计量明细")
+        if not source.session_id.strip():
+            raise ValueError("缺少 SDK 会话编号")
+        # 字典保留首次出现顺序。None 只在内存中表示见过消息但尚未拿到用量。
+        seen: dict[str, ModelUsage | None] = {}
+        complete = source.complete
+        for timed in source.events:
+            if timed.payload.get("type") != "assistant/message":
+                continue
+            data = timed.payload.get("data")
+            message = data.get("message") if isinstance(data, Mapping) else None
+            ident = message.get("id") if isinstance(message, Mapping) else None
+            if not isinstance(ident, str) or not ident.strip():
+                complete = False
+                continue
+            origin = message.get("source", {})
+            if not isinstance(origin, Mapping) or (origin.get("provider", source.provider) != source.provider
+                                                   or origin.get("model", source.model) != source.model):
+                raise UsageConflict("响应的供应商或模型与本次输入不一致")
+            key = f"{source.session_id}:{ident}"
+            previous = seen.setdefault(key, None)
+            usage = data.get("usage")
+            if usage is None:
+                continue
+            if not isinstance(usage, Mapping):
+                raise ValueError("DeepSeek usage 格式不正确")
+            item = self._model_usage(source, timed, key, usage)
+            if previous is not None and previous != item:
+                raise UsageConflict("同一模型响应出现互相矛盾的用量")
+            seen[key] = item
+        return UsageBatch(
+            invocation_id=invocation_id, granularity=Granularity.CALL,
+            expected_count=len(seen) if complete and seen else None,
+            records=tuple(item for item in seen.values() if item is not None),
+        )

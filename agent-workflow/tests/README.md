@@ -28,7 +28,7 @@ DeepSeek 归档测试需要本机 `zstd`，缺少命令时部分归档用例会�
 
 [学习路线和测试顺序](../docs/metering.md) · [数据对象](metering/test_contracts.py) · [离线约束](metering/test_schema.py)
 
-在 `agent-workflow/` 执行第一行验证框架。后续命令分别验证四组单元练习和一次离线串联，初始状态会报告 `NotImplementedError`，默认回归不运行它们。测试使用虚构单价、离线事件和临时库。
+在 `agent-workflow/` 执行以下命令可以分组复查。默认 `infra/test.sh` 已包含这些测试，包括原先的计量练习模块。测试只使用离线事件、虚构费率和临时 SQLite。
 
 ```sh
 ../.venv/bin/python -B -m unittest tests.metering.test_contracts tests.metering.test_schema -v

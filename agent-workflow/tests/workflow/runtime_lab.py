@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from agent_workflow.adapters.workspace import WorkspaceManager, git
 from agent_workflow.api.main import app, database_path
+from agent_workflow.metering import VersionedPriceCatalog
 from agent_workflow.config import PermissionMode, load_settings
 from agent_workflow.workflow.worker import main
 from tests.sqlite_fixture import prepare_database
@@ -139,7 +140,7 @@ class RuntimeTests(unittest.TestCase):
                           permission_mode=PermissionMode.READ_ONLY, health_check_enabled=True)
         if edit_files:
             profile = replace(profile, permission_mode=PermissionMode.WORKSPACE_WRITE)
-        settings = replace(settings, database=db, data_root=root,
+        settings = replace(settings, database=db, data_root=root, price_catalog=VersionedPriceCatalog(),
                            default_profile=profile.name, profiles={profile.name: profile})
         self.enterContext(patch("agent_workflow.api.main.get_settings", return_value=settings))
         self.enterContext(patch("agent_workflow.workflow.worker.get_settings", return_value=settings))
@@ -193,6 +194,11 @@ class RuntimeTests(unittest.TestCase):
         with closing(sqlite3.connect(db)) as conn:
             self.assertEqual(conn.execute("SELECT run_id FROM workflow_runs").fetchall(), [(run_id,)])
             sid, external = conn.execute("SELECT session_id, external_session_id FROM workflow_runs").fetchone()
+            # 真实 SDK 与本地回放服务走生产装配。没有配置测试价格就只能报告已知 Token。
+            self.assertEqual(conn.execute("""
+                SELECT t.usage_granularity, t.expected_usage_count, c.total_tokens, c.cost_amount
+                FROM workflow_agent_turns t LEFT JOIN workflow_model_calls c USING(invocation_id)
+            """).fetchall(), [("CALL", 1, 11, None)])
             self.assertEqual(conn.execute(
                 "SELECT status, external_turn, answer_chars FROM workflow_agent_turns"
             ).fetchone(), ("COMPLETED", 1, 2))
@@ -203,6 +209,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((result.session_id, result.finish_reason, result.final_response),
                          (external, "completed", "OK"))
         self.assertEqual([e["data"]["turn"] for e in result.events if e["type"] == "turn/end"], [2])
+        # 13.2 在此处打断点查看本次输入的真实 SDK 事件。上游只连接本地回放服务。
+        # SDK 未必显式返回零值缓存字段，按计量所需的最小字段核对，避免输出消息正文。
+        response, = [e for e in result.events if e["type"] == "assistant/message"]
+        self.assertIs(type(response["time"]), int)
+        data = response["data"]
+        self.assertEqual(data["turn"], 2)
+        self.assertTrue(data["message"]["id"])
+        usage = data["usage"]
+        self.assertEqual((usage["inputTokens"], usage["outputTokens"], usage["totalTokens"]),
+                         (10, 1, 11))
 
     def test_official_runtime_writes_code_then_tests_in_separate_checkouts(self):
         """HTTP 受理后连续调度两步，模型端回放工具指令，其余使用真实 SDK、工作区和 Git。"""

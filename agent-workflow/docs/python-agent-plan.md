@@ -2,7 +2,7 @@
 
 [项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
-**当前手写第 13 题，从一次模型调用开始。** [单任务成本设计和流程图](metering.md) → [ModelUsage.validate](../src/agent_workflow/metering/models.py) → [第一组测试](../tests/metering/usage_lab.py)。看板任务贯穿开发、写测试和修复，统一在 Workflow 统计各阶段的模型用量。
+**13.1～13.4 已完成。** [单任务成本报告](metering.md)已串起 SDK 回执、计价、SQLite 保存和查询。下一步是 13.5，在任务详情展示完整度和费用。
 
 ## 14 道题进度
 
@@ -22,27 +22,27 @@
 | 第三天 | 10 工具与隔离 | ✅ 主流程已实现 | [工作区](../src/agent_workflow/adapters/workspace.py)限制仓库、分支和改动范围，平台沙箱测试需另行启用 |
 | 第三天 | 11 PR 幂等 | ✅ 已实现 | [交付测试](../tests/workflow/test_automated_delivery.py)，模拟丢失响应后只查询原操作 |
 | [第四天](python-agent/04-evaluation.md) | 12 独立验收 | ✅ 已实现，待复盘 | [报告校验](../src/agent_workflow/workflow/domain/verification.py)，讲清错 SHA、零测试和具体断言失败的区别 |
-| 第四天 | **13 Agent 评测与回归** | 🟠 **框架已就绪，业务待手写** | [成本计量](metering.md) → 版本快照 → 真实任务集 → 独立验收 → 配对回归和返工分析 |
+| 第四天 | **13 Agent 评测与回归** | 🟡 **单任务计量已接通** | [成本报告](metering.md) → 看板展示 → 版本快照 → 真实任务集 → 独立验收 → 配对回归和返工分析 |
 | 第四天 | 14 端到端讲解 | 🟡 主流程已接通 | [交付测试](../tests/workflow/test_automated_delivery.py)，独立白板推演正常交付与响应丢失 |
 
 ### 下一次学习安排
 
 - [ ] 09:00–09:30 复习第 08、09 题。手算旧请求应被拒绝的条件和每次收取事件后的游标。
 - [ ] 09:30–10:30 复盘第 12 题。对照报告、候选和远端提交，找出不能交付的具体证据。
-- [ ] 10:30–12:30 先写 13.1 用量校验、13.2 两个 SDK 的数据转换。核对同一尝试的重复事件、缺失记录和整轮汇总。
+- [ ] 10:30–12:30 跟踪一次 SDK 回执，核对任务报告、失败尝试和缺失价目。梳理 13.5 展示字段。
 - [ ] 14:00–15:00 画第 14 题的两个循环，讲清开发与测试为什么要分会话。
 - [ ] 15:00–16:00 注入旧 Worker 接管与草稿响应丢失，核实外部写入次数。
 - [ ] 16:00–17:00 按[模拟面试](python-agent/04-evaluation.md)录一次完整讲解，记下三个薄弱点。
 
 ## 第 13 题分步计划
 
-已完成的是准备工作。每写完一项，运行对应测试，再勾选行为目标。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
+13.1～13.4 已有实现和自动化回归。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
 
 - [x] 建立 [metering 包](../src/agent_workflow/metering/)、[适配器入口](../src/agent_workflow/adapters/usage/)、[离线表结构](../sql/schema.sql#L177)和[分步测试](../tests/metering/)。
-- [ ] **13.1** 校验四类互斥 Token、总数及缺失字段。第一步只写 `ModelUsage.validate`。
-- [ ] **13.2** 从 DeepSeek 最终模型事件或自研整轮回执中提取本次输入的用量。
-- [ ] **13.3** 按供应商、模型和调用时间选择价目版本。手算 1 个缓存 Token 和四项合计。
-- [ ] **13.4** 原子保存计量批次、去重和补价，按任务汇总。接入真实执行路径，验证计量故障不会导致业务重发。
+- [x] **13.1** [ModelUsage.validate](../src/agent_workflow/metering/models.py) 已校验四类互斥 Token、总数、缺失字段、计价结果和东八区日期文本。
+- [x] **13.2** [DeepSeek 最终响应与中断采集](deepseek-usage.md)和自研 SDK 整轮用量适配。
+- [x] **13.3** 按供应商、模型和事件时间选择价目版本。查不到价格保留已知用量。
+- [x] **13.4** 执行日志与模型明细直接关联。已验证并发重放、冲突回滚、补价、失败隔离和任务汇总。
 - [ ] **13.5** 给任务详情增加只读费用报告，分别展示币种、已知金额、完整尝试数和缺口。
 - [ ] **13.6** 固化开发、写测试和修复的 Prompt、模型、SDK、技能、验收器和执行策略版本。
 - [ ] **13.7** 从真实仓库任务建立带固定基线提交、可重复运行环境和风险边界的评估集。
@@ -179,7 +179,7 @@ flowchart TD
 | [第三天](python-agent/03-delivery.md) | 08～11 恢复与安全交付 | 远端查不到和远端查询失败有何区别？ |
 | [第四天](python-agent/04-evaluation.md) | 12～14 验收、评测与讲解 | 正确停止率下降但成功率上升，下一步查哪道题？ |
 
-**只有 90 分钟时**，用 15 分钟跟踪一次 `begin → session.run`，50 分钟写 13.1 和第一条适配器测试，15 分钟手算四类 Token 费用，10 分钟讲清为什么三步只有一步可计价。
+**只有 90 分钟时**，用 15 分钟从执行记录找一次 SDK 输入，30 分钟复盘采集与计价，25 分钟跟踪并发重放与回滚，20 分钟解释费用未知、部分已知和完整估算的区别。
 
 ## 现有代码从哪里接上去
 
@@ -231,4 +231,4 @@ uv sync --locked --all-packages --all-extras
 PYTHONPATH=src ../.venv/bin/python -B -m unittest discover -s tests -q
 ```
 
-**下一步**　打开[第 13 题起步命令](next-steps.md)，先跑 `UsageTests.test_valid_usage`。复习前四题时可运行[完整回放](python-agent/replay.md)。
+**下一步**　先[查询一张任务卡的计量报告](next-steps.md)，再准备 13.5 看板展示。

@@ -174,9 +174,13 @@ flowchart TD
 
 <a id="database"></a>
 
+## 查询任务模型用量
+
+在本目录运行 `../.venv/bin/python -B -m agent_workflow.metering 2` 读取指定任务的总览和步骤小计。先看 coverage，再看已知 Token 与按币种统计的费用。价格和时间口径见[计量文档](docs/metering.md)。
+
 ## 数据库时间格式
 
-[工作流库](sql/schema.sql)包含 8 张任务与执行凭据表，另有 2 张[单任务成本计量练习表](docs/metering.md)。当前已提供离线结构和测试，Worker 尚未写入计量数据。时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
+[工作流库](sql/schema.sql)包含 9 张业务表。[单任务模型用量与费用](docs/metering.md)由执行日志与模型明细直接关联。Worker 自动记录用量，未配置实际价目时不估算金额。时间字段使用固定东八区（UTC+08:00），格式为 `yyyy-MM-dd HH:mm:ss`。例如 `1798167757726` 存为 `2026-12-25 11:02:37`。普通时间舍去毫秒，未发生的时间保留 `NULL`。看板和 Worker 的接口仍使用 Unix 毫秒，转换集中在 [db_time.py](src/agent_workflow/db_time.py)。
 
 租约到期需要精确到毫秒。例如 `lease_until = '2026-12-25 11:09:10'`、`lease_fraction = '203'` 表示在该秒的第 203 毫秒到期。Worker 比较这两列，避免提前接管。`epoch` 是领取代次，首次领取为 1，接管后递增。
 

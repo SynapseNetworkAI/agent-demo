@@ -40,6 +40,13 @@ class WorkerDatabaseTests(unittest.TestCase):
         self.assert_rejected("workflow_steps", "infra/init_db.py")
         self.assertEqual(self.path.read_bytes(), b"")
 
+    def test_metering_schema_checked_before_claim(self):
+        prepare_database(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE workflow_model_calls")
+            db.execute("ALTER TABLE workflow_agent_turns RENAME COLUMN expected_usage_count TO old_count")
+        self.assert_rejected("workflow_model_calls", "workflow_agent_turns.expected_usage_count")
+
     def test_outdated_schema_names_missing_columns_before_next_step(self):
         prepare_database(self.path)
         # 模拟本次故障。即使物理完整性正常，队列 SQL 也不能访问旧库里没有的字段。

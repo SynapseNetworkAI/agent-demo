@@ -21,6 +21,7 @@ from ..domain.entities import (
     Decision,
     DeliveryOperation,
     DeliveryStatus,
+    Granularity,
     OutboxEvent,
     StepKind,
     StepPurpose,
@@ -116,6 +117,8 @@ class SQLiteTaskStore:
         if data["error_code"] is not None:
             data["error_code"] = AttemptErrorCode(data["error_code"])
         data["retryable"] = bool(data["retryable"])
+        if data["usage_granularity"] is not None:
+            data["usage_granularity"] = Granularity(data["usage_granularity"])
         return AgentAttempt(**data)
 
     def create(self, spec: TaskSpec, *, submitted_by: str, request_id: str,

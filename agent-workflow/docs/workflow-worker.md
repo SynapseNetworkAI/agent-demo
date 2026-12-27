@@ -33,7 +33,7 @@
 
 在 [worker.py](../src/agent_workflow/workflow/worker.py) 的 `check_worker_database(settings.database)` 打断点。普通启动解析完 `--database` 和配置后先检查数据库。预检失败会在创建执行器之前退出，既不会消耗一次尝试，也不会把故障报告成空队列。`--check-db` 可以单独复查，退出码为 `0` 表示检查通过，`1` 表示失败。
 
-1. [预检函数](../src/agent_workflow/workflow/persistence/database_check.py) 复用 `open_database`，只打开已存在的文件。检查 8 张表的必需字段、时间列类型、执行日志主键和两个关键部分唯一索引。
+1. [预检函数](../src/agent_workflow/workflow/persistence/database_check.py) 复用 `open_database`，只打开已存在的文件。检查 9 张表的必需字段、时间列类型、执行日志主键、模型明细与执行尝试的复合外键和用量归属索引，以及两个关键部分唯一索引。
 2. 在读事务中执行 `PRAGMA quick_check(1)` 和 `PRAGMA foreign_key_check`。释放读快照后再用 `BEGIN IMMEDIATE` 申请写事务并立即回滚，不修改数据。若其他连接长时间持有写锁，先检查未完成的事务。
 3. 检查只在启动时进行。预检成功不保留写锁，`claim` 和 `finish` 仍须各自核验执行权。普通连接、续租和每次轮询不重复扫描数据库。
 

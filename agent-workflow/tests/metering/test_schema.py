@@ -1,7 +1,9 @@
 """用实际执行日志和临时 SQLite 验证离线结构。这里直接插测试行，不实现生产仓储。"""
 
 import sqlite3
+from dataclasses import replace
 
+from tests.metering.fixtures import CALL
 from tests.workflow.test_execution_journal import JournalFixture
 
 
@@ -10,11 +12,11 @@ class MeteringSchemaTests(JournalFixture):
         super().setUp()
         self.invocation = self.begin()  # 先登记 STARTED，此时没有 turn_id，也可以记录消耗。
 
-    def batch(self, *, grain="CALL", count=None, invocation=None):
+    def batch(self, *, grain="CALL", count=None):
         self.db.execute("""
-            INSERT INTO workflow_usage_batches(invocation_id, granularity, expected_count)
-            VALUES (?, ?, ?)
-        """, (invocation or self.invocation, grain, count))
+            UPDATE workflow_agent_turns SET usage_granularity=?, expected_usage_count=?
+            WHERE invocation_id=?
+        """, (grain, count, self.invocation))
 
     def detail(self, *, grain="CALL", source="sdk:msg-1", tokens=10, total=15,
                amount=None, version=None, currency=None, at="2026-12-26 16:56:33",
@@ -28,14 +30,31 @@ class MeteringSchemaTests(JournalFixture):
         """, (self.invocation, grain, source, tokens, cache_read, cache_write,
               total, amount, version, currency, at))
 
+    def test_detail_has_direct_composite_foreign_key_to_attempt(self):
+        links = self.db.execute("PRAGMA foreign_key_list(workflow_model_calls)").fetchall()
+        self.assertEqual({(row[2], row[3], row[4]) for row in links}, {
+            ("workflow_agent_turns", "invocation_id", "invocation_id"),
+            ("workflow_agent_turns", "granularity", "usage_granularity"),
+        })
+        self.assertEqual(len({row[0] for row in links}), 1)
+
     def test_batch_must_belong_to_an_existing_invocation(self):
         with self.assertRaises(sqlite3.IntegrityError):
-            self.batch(invocation="not-an-attempt")
+            self.detail()  # 尚未声明粒度。
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.batch(grain=None, count=1)
+        self.batch(count=0)
+        self.invocation = "not-an-attempt"
         with self.assertRaises(sqlite3.IntegrityError):
             self.detail()
-        self.batch(count=0)  # 有证据证明从未调用模型，和没有计量批次不同。
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.batch()
+
+    def test_readable_event_time_round_trips_without_another_conversion(self):
+        usage = replace(CALL, created_at="2026-12-26 16:43:19")
+        usage.validate()
+        self.batch(count=1)
+        self.detail(at=usage.created_at)
+        row = self.db.execute("SELECT typeof(created_at), created_at FROM workflow_model_calls").fetchone()
+        self.assertEqual(tuple(row), ("text", usage.created_at))
 
     def test_partial_data_is_legal_but_duplicate_call_is_rejected(self):
         self.batch()
@@ -88,6 +107,7 @@ class MeteringSchemaTests(JournalFixture):
         self.batch()
         for bad in (dict(tokens=-1, total=4), dict(tokens=1.5, total=6.5), dict(total=12),
                     dict(source="@turn"), dict(source=" "), dict(at="bad-date"), dict(tokens=None),
+                    dict(at=1_798_274_599_000), dict(at="2026-12-26T16:43:19"),
                     dict(amount=2), dict(version="v1", currency="CNY"),
                     dict(amount=-1, version="v1", currency="CNY")):
             with self.subTest(bad=bad), self.assertRaises(sqlite3.IntegrityError):

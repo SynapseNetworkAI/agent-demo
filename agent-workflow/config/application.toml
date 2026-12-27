@@ -23,3 +23,17 @@ permission_mode = "workspace-write" # 仅对受控副本开放文件编辑，发
 request_timeout_seconds = 120
 health_check_enabled = true  # 领取前查 /models，严格匹配 model 与 id，不发推理请求
 health_check_interval = 60   # 单位为秒。单次运行的 Worker 每次启动都会重新检查
+
+# 模型计价可选。默认仅记录用量，匹配不到价格时金额为空。下面是虚构样例，不能作为真实报价。
+# 启用时按服务合同填写每百万 Token 的价格。生效时间为东八区，包含起点，不含终点。
+# [[metering.prices]]
+# version = "demo-1"
+# provider = "demo"
+# model = "flash"
+# currency = "CNY"
+# valid_from = "2026-01-01 00:00:00"
+# valid_until = "2027-01-01 00:00:00"  # 无截止日期可省略
+# input_per_million = "1"
+# cache_read_per_million = "0.02"
+# cache_write_per_million = "1"
+# output_per_million = "4"

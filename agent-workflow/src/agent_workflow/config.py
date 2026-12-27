@@ -3,10 +3,13 @@
 import os
 import tomllib
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from functools import cache
 from pathlib import Path
 
+from .db_time import db_time, unix_ms
+from .metering import PriceRule, VersionedPriceCatalog
 from .workflow.domain.errors import ConfigurationError
 from .workflow.domain.repository import Repository
 
@@ -70,6 +73,7 @@ class WorkflowSettings:
     profiles: dict[str, Profile]
     repositories: tuple[str, ...] = ()  # 保留配置中的协议和大小写，供表单自动填入。
     verification_image: str = "python:3.12-slim"
+    price_catalog: VersionedPriceCatalog = field(default_factory=VersionedPriceCatalog)
 
     @property
     def workspace_root(self) -> Path:
@@ -123,6 +127,36 @@ def _data_root(workflow: dict, root: Path) -> Path:
     return data_root
 
 
+def _price_catalog(section: dict) -> VersionedPriceCatalog:
+    """价格只读 Workflow 配置。未配置规则时保留 Token，不套用测试单价。"""
+    if not isinstance(section, dict) or not isinstance(section.get("prices", []), list):
+        raise ConfigurationError("metering.prices 必须是 TOML 表数组")
+
+    def timestamp(value: str) -> int:
+        if not isinstance(value, str):
+            raise ValueError("价目时间需要东八区整秒文本")
+        result = unix_ms(value)
+        if db_time(result) != value:
+            raise ValueError("价目时间需要东八区整秒文本")
+        return result
+
+    rules = []
+    for number, spec in enumerate(section.get("prices", []), start=1):
+        try:
+            rules.append(PriceRule(
+                version=spec["version"], provider=spec["provider"], model=spec["model"],
+                currency=spec["currency"], valid_from_ms=timestamp(spec["valid_from"]),
+                valid_until_ms=timestamp(spec["valid_until"]) if "valid_until" in spec else None,
+                input_per_million=Decimal(str(spec["input_per_million"])),
+                cache_read_per_million=Decimal(str(spec["cache_read_per_million"])),
+                cache_write_per_million=Decimal(str(spec["cache_write_per_million"])),
+                output_per_million=Decimal(str(spec["output_per_million"])),
+            ))
+        except (OSError, OverflowError, ValueError, TypeError, KeyError, InvalidOperation) as exc:
+            raise ConfigurationError(f"metering.prices 第 {number} 条的字段、时间或金额格式错误") from exc
+    return VersionedPriceCatalog(rules=tuple(rules))
+
+
 def _read_settings(path: Path | None) -> WorkflowSettings:
     """解析单个文件，发现无效字段时在接触队列之前终止。"""
     default = Path(__file__).resolve().parents[2] / "config/application.toml"
@@ -130,7 +164,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
     # 默认布局为 <项目>/config/application.toml。自定义单文件配置也可与 data/ 同级。
     root = source.parents[1] if source.parent.name == "config" else source.parent
     with source.open("rb") as stream:
-        data = tomllib.load(stream)
+        data = tomllib.load(stream, parse_float=Decimal)
     workflow = data["workflow"]
     data_root = _data_root(workflow, root)
     urls = workflow.get("repositories", [])
@@ -181,6 +215,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         source=source, data_root=data_root, database=data_root / "workflow.sqlite3",
         default_profile=config["default_profile"], profiles=profiles,
         repositories=repositories, verification_image=image,
+        price_catalog=_price_catalog(data.get("metering", {})),
     )
     settings.profile()
     return settings

@@ -1,210 +1,171 @@
-# 第 13 题 · 一张任务卡用了多少模型费用
+# 第 13 题 · Workflow 单任务用量和费用
 
-[学习计划](python-agent-plan.md) · [第四天的评测设计](python-agent/04-evaluation.md) · [执行日志](execution-journal.md) · [计量包](../src/agent_workflow/metering/) · [测试](../tests/metering/)
+[学习进度](python-agent-plan.md) · [DeepSeek 真实事件](deepseek-usage.md) · [执行日志](execution-journal.md) · [完整实现](../src/agent_workflow/metering/) · [回归测试](../tests/metering/)
 
-**当前进度**　已有离线建表 SQL、不可变数据对象、协议、方法签名和练习测试。13.1～13.4 的业务方法留给你手写。Worker 仍沿用原有执行流程，尚未采集或展示费用。所有金额均为按 Token 计算的模型费用估算，暂不包括机器、工具、网络和人工成本。
+**13.1～13.4 已接入 Worker。** 现在可以按任务查询开发、写测试、修复及其重试产生的模型用量和估算费用。独立验收调用测试命令，没有模型响应就不创建模型明细。费用只涵盖已观察到的模型 Token。外部工具费、机器和人工成本暂未纳入。
 
-## 1. 先读一张部分可计价的报告
+## 1. 怎样读一张任务报告
 
-假设 AG-2 有三次 SDK 输入。开发、补测试和修复分别成功，只有修复能找回完整用量。前两步的归档丢失。独立验收还运行了一次测试命令。
+在 `agent-workflow/` 运行以下命令。替换末尾的任务号即可。该命令只读取 Workflow 数据库，不启动 Worker 或模型。
 
-| 步骤 | 用途 | 日志中的尝试 | 有效计量行 | 已知 Token | 金额信息 |
-| --- | --- | ---: | ---: | ---: | --- |
-| execute-1 | DEVELOP 开发 | 1 | 0 | 未知 | 未知 |
-| execute-2 | WRITE_TESTS 写测试 | 1 | 0 | 未知 | 未知 |
-| execute-3 | REPAIR 修复 | 1 | 17 | 467,479 | 按练习价估算 0.071257 CNY |
-| verify | 独立运行测试 | 0 | 无 | 不适用 | 没有调用模型 |
-| **任务** | **PARTIAL** | **3** | **17** | **已知 467,479** | **仅 1/3 尝试计量完整** |
-
-看板将来应显示 **已知 0.071257 元，另有 2 次尝试缺少用量**。不能把它当成完整的单任务成本，也不能据此认定一个版本更便宜。示例中的 17 条明细经过人工构造，单价用于验算，不能据此推断实际扣款。打开[对应练习](../tests/metering/report_lab.py)中的 `test_three_steps_only_repair_has_usage`。
-
-## 2. 在哪里采集
-
-`run_id` 是任务，`step_id` 是步骤，`invocation_id` 是一次实际登记的执行尝试。一次 `session.run(prompt)` 可能产生多条最终模型消息，每条又可能请求多个工具。只数工具调用、聊天消息或领取次数都会算错。
-
-- 现有 [ExecutionJournal.begin](../src/agent_workflow/workflow/persistence/turn_store.py) 在发送前返回 `invocation_id`。失败时可能还没有 `turn_id`，所以批次直接引用执行日志。
-- [DeepSeek 执行器](../src/agent_workflow/adapters/deepseek.py#L123)和[自研执行器](../src/agent_workflow/workflow/execution/executor.py#L158)都能看到原始回执。后续在该边界收集用量，覆盖异常结束和无最终回答的路径。在转成精简的 AgentResult 后提取会丢失 SDK 字段。
-- [独立验收](../src/agent_workflow/workflow/scheduling/runner.py#L415)直接运行 Verifier。写测试的 Agent 与执行测试的验收器是两个步骤。以后如果增加模型评审，再单独登记其调用。
-- [Harness 的上下文实验](../../agent-harness/docs/evaluation.md)只针对自研实现。Workflow 统一读取调用凭据，无需假定其他 SDK 也支持同一套滑动窗口和摘要配置。
-
-### 接入后的时序
-
-下图中计量相关箭头是待实现的接入点。现有日志和工作流仍负责业务结果。计量只观察本轮，绝不为补账再次执行任务。
-
-```mermaid
-sequenceDiagram
-    participant W as Worker
-    participant X as AgentExecutor
-    participant J as ExecutionJournal
-    participant S as Harness SDK
-    participant A as UsageAdapter
-    participant R as UsageRecorder
-    participant D as SQLiteUsageStore
-    W->>X: 执行已领取的步骤
-    X->>J: begin 登记真实尝试
-    J-->>X: invocation_id
-    X->>S: 复核执行权后发送一次业务输入
-    S-->>X: 响应事件、回执或中断
-    X->>A: 提交本次可核实的事件与编号
-    A-->>X: UsageBatch 或采集错误
-    alt 有可信用量或已确认范围
-        X->>R: record
-        R->>R: 校验并按发生时刻计价
-        R->>D: save 一次短事务
-        D-->>R: 新增行数或写入错误
-    else 无可靠证据
-        X->>X: 标记缺口，保留原始执行结论
-    end
-    alt 业务回执通过现有校验
-        X->>J: confirm_result 调用 complete
-        X-->>W: 返回 AgentResult
-    else 业务输入失败或结果未知
-        X-->>W: 传递原有 AttemptInterrupted
-        W->>J: 依据有效租约调用 record_failure_outcome
-    end
+```sh
+../.venv/bin/python -B -m agent_workflow.metering 2
 ```
 
-**接入前的故障约定**　计量层抛出原始异常。在执行器边界单独捕获计量故障，记录异常堆栈、任务、步骤和尝试号，不能覆盖 SDK 异常或把已完成的业务输入改成可重试。尽快确认业务结果，计量不持有业务事务。若写入失败，通过已有可靠回执补录，缺少可重放数据就显示未知。后续接线需验证进程在两次提交之间退出时的恢复行为。
+[命令入口](../src/agent_workflow/metering/__main__.py)调用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。返回 `summary` 和 `steps`。先读 `coverage`，再看费用。汇总中的 `known_tokens=0` 和 `known_costs=[]` 本身无法证明任务免费。
 
-## 3. 怎样把不同 SDK 变成统一用量
+| 字段 | 含义 |
+| --- | --- |
+| attempt_count | 实际登记的 SDK 输入尝试数，包括失败、超时、未采集和进行中的尝试 |
+| complete_attempts | 已确认范围、收齐记录且已计价的尝试数，包括已证实零消耗 |
+| record_count | 用量明细行数。整轮汇总一行可能包含多次模型调用 |
+| known_tokens | 已收到的总 Token 数量，尚未计价的记录也计入 |
+| known_costs | 按币种分别累计的已定价金额。cost_amount 除以十亿得到主币金额 |
+| coverage | COMPLETE 为当前已登记尝试的完整估算，PARTIAL 为部分已知，UNKNOWN 为暂无可核实证据 |
 
-[ModelUsage 和 UsageBatch](../src/agent_workflow/metering/models.py)不携带原始 JSON。专属解析器按 [UsageAdapter](../src/agent_workflow/metering/recorder.py) 的协议接收各自类型的输入。只保存来源编号、计费路由、模型、计数、时间和价格，不保存 prompt、工具内容、密钥或完整 SDK 事件。
+旧任务没有自动回填。举例来说，假设开发和补测试的归档缺失，只有修复步骤能核实 17 个响应并完整计价，报告将显示 3 次尝试、1 次完整、17 行用量、467,479 个已知 Token，整体为 PARTIAL。这里用的是[三步骤报告测试](../tests/metering/report_lab.py)中的情景。仅能在 SDK 归档中看到用量并不会让旧任务的数据库报告自动变成 PARTIAL。
 
-| 来源 | 可核实的范围 | 适配规则 |
-| --- | --- | --- |
-| [DeepSeekTurn](../src/agent_workflow/adapters/usage/deepseek.py) | CALL，最终模型消息 | 在本次输入内按 `session_id:message.id` 去重。取 `assistant/message` 的 `data.usage`。跳过分片、工具和整轮统计 |
-| [LocalTurn](../src/agent_workflow/adapters/usage/local.py) | TURN，每轮最多一个 `@turn` | [RunResult.usage](../../agent-harness/src/agent_harness/harness/result.py) 只有输入合计、输出和总量。保留已知信息，缓存无法拆分时三项输入均空，金额未知 |
-| 其他 SDK，后续扩展 | 视有证据的粒度确定 | 先确认返回的是本轮增量还是整个会话的累计值。只有累计快照时先核对同一会话的连续边界，不能将每一轮的累计数相加 |
+## 2. 为什么只用两张表
 
-**DeepSeek 练习采用的事件口径**　`data.message.id` 唯一定位最终消息。`inputTokens` 已表示未缓存输入，`cacheReadTokens`、`cacheWriteTokens` 另计，`outputTokens` 已包含的细分用量不用再加。只有在事件契约明确省略零值时才补 0。不要直接把 Chat Completions 的 `prompt_tokens` 套入这一约定。若两个不同模型共享一次输入，应先分清每条的模型和事件时间，再汇入同一批次。缺少归属证据的行不可猜测。
-
-回执里的根会话事件和实时通知可能重复。第一步只用一种来源。后续扩展到子 Agent 时，需校验父子归属、去重和事件是否齐全。如果只见到根会话或 SDK 隐藏内部重试，不能宣布全部调用已覆盖。发生中断仍可保留已知行，设置 `expected_count=None`。无事件不等于零消耗。
-
-## 4. 数据关系与离线建表
+[UsageBatch](../src/agent_workflow/metering/models.py) 是一次写入的 Python 参数，也是读取时恢复的内存对象。它没有独立生命周期。一个已登记的尝试至多有一种计量范围，范围直接保存在执行记录，模型明细通过 `invocation_id` 归属该尝试。
 
 ```mermaid
 erDiagram
     workflow_runs ||--o{ workflow_steps : contains
     workflow_steps ||--o{ workflow_agent_turns : attempts
-    workflow_agent_turns ||--o| workflow_usage_batches : observes
-    workflow_usage_batches ||--o{ workflow_model_calls : contains
+    workflow_agent_turns ||--o{ workflow_model_calls : invocation_id
     workflow_agent_turns {
         string invocation_id UK
         int run_id
         string step_id
         int attempt_no
         string status
-    }
-    workflow_usage_batches {
-        string invocation_id PK,FK
-        string granularity
-        int expected_count
+        string usage_granularity
+        int expected_usage_count
     }
     workflow_model_calls {
         int id PK
         string invocation_id FK
         string granularity FK
         string source_call_id
+        string provider
+        string model
         int total_tokens
         string price_version
         int cost_amount
         string currency
+        string created_at
     }
 ```
 
-图中只显示关键列，完整说明见 [schema.sql](../sql/schema.sql#L177) 和 `column_descriptions` 视图。保留原有 8 张业务表，增加两张计量表，不向步骤表重复写总价。
+[离线 SQL](../sql/schema.sql) 共 9 张业务表。`workflow_usage_scope` 是执行日志上的复合唯一索引。明细的 `(invocation_id, granularity)` 必须与父记录的 `(invocation_id, usage_granularity)` 匹配。这个约束可以阻止把一轮合计和 17 条明细叠加。`UNIQUE(invocation_id, source_call_id)` 防止重复记录同一响应。两个执行尝试可以使用相同的上游消息编号。
 
-| 数据事实 | 能回答的问题 | 谁负责检查 |
-| --- | --- | --- |
-| `workflow_usage_batches` 每个尝试至多一条 | 是否采集过、采用何种粒度、应该收到几条 | SQL 主键和范围约束，仓储复核累计条数 |
-| `workflow_model_calls` 按 `(invocation_id, source_call_id)` 唯一 | 两次收到同一回执会不会重复收费 | 唯一键兜底，仓储对比原字段。内容冲突需回滚 |
-| 复合外键包含粒度 | 同一尝试能否既收 17 条调用又加一条整轮合计 | SQLite 拒绝混存。TURN 固定使用 `@turn` |
-| 价格版本、币种、整数金额全有或全空 | 当时是否成功计价 | 缺价仍保留 Token。金额为 0 表示已知免费 |
-| 发生时刻 | 应查哪一版价格 | 使用 [db_time](../src/agent_workflow/db_time.py) 转为东八区文本，保留到秒。规则边界按整秒设置，回放按相同精度比较 |
+| 执行日志的 usage_granularity | expected_usage_count | 现有明细数 | 解释 |
+| --- | ---: | ---: | --- |
+| NULL | NULL | 0 | 未采集，例如启用计量之前的旧任务 |
+| CALL | NULL | 2 | 中断或覆盖范围未知，已观察到两个响应 |
+| CALL | 0 | 0 | 有证据证明没有消耗。单纯的空响应不能推断为零 |
+| CALL | 17 | 15 | 有两条响应缺少用量，等待补齐 |
+| CALL | 17 | 17 | 用量齐全，若仍有未定价行则费用为部分已知 |
+| TURN | 1 | 1 | 整轮合计，source_call_id 固定为 `@turn` |
 
-离线练习命令在 `agent-workflow/` 执行。显式传入临时路径不会触碰日常任务库。单元测试会自行建立临时数据库，无需提前运行这条命令。
-
-```sh
-practice_dir=$(mktemp -d)
-../.venv/bin/python -B infra/init_db.py --database "$practice_dir/workflow.sqlite3"
-```
-
-在该库打开以下查询，可核对每列用途。生产接入前再对目标库离线建表。启动 Worker 或创建仓储都不自动建表。
+以下查询按每次尝试核对明细。`COUNT(c.id)` 避免将左连接中的空行算作一次调用。数据库没有保存具体 Token 时，`SUM` 返回 NULL。
 
 ```sql
-SELECT table_name, column_name, description
-FROM column_descriptions
-WHERE table_name IN ('workflow_usage_batches', 'workflow_model_calls')
-ORDER BY table_name, ordinal_position;
+SELECT t.run_id, t.step_id, t.attempt_no, t.invocation_id, t.status,
+       t.usage_granularity, t.expected_usage_count,
+       COUNT(c.id) AS actual_count, SUM(c.total_tokens) AS known_tokens,
+       COUNT(c.cost_amount) AS priced_count
+FROM workflow_agent_turns AS t
+LEFT JOIN workflow_model_calls AS c ON c.invocation_id = t.invocation_id
+WHERE t.run_id = 2
+GROUP BY t.invocation_id
+ORDER BY t.started_at, t.step_id, t.attempt_no;
 ```
 
-### 重试、接管和并发写入
+## 3. 一次调用如何进入数据库
 
-| 发生了什么 | 预期结果 |
-| --- | --- |
-| 同一事件再次投递，两条连接同时保存 | 一次新增 1，一次新增 0。同编号不同内容抛 UsageConflict |
-| 失租后采用已有执行回执 | 沿用原 invocation_id。epoch 改变不增加一次费用 |
-| 任务确实重新发给 Agent | 新尝试有新的 invocation_id。上一次失败的用量也保留 |
-| 先到部分事件，后补齐终态 | 范围从未知变为已知。旧通知不能抹去已知范围，也不能超过上限 |
-| 后来补到缺失的价格 | 只允许空价格补为一个确定快照。不得用新版本覆盖已计价行 |
+[装配入口](../src/agent_workflow/bootstrap.py)为两个执行器注入同样的价格目录、计算器和用量仓储。配置读取和建表相互独立，运行时不修改表结构。
 
-持久化时在同一连接开启短写事务、核对归属及已有值，再保存整批。价格计算、模型调用都在锁外完成。明细表没有行时，单靠它无法区分“调用前就中断”和“回执遗失”。额外的批次表保留了这个差别。
+```mermaid
+sequenceDiagram
+    participant X as SDK 执行器
+    participant J as ExecutionJournal
+    participant M as Harness
+    participant A as UsageAdapter
+    participant R as UsageRecorder
+    participant D as SQLiteUsageStore
+    X->>J: begin 登记本次尝试
+    J-->>X: invocation_id
+    X->>M: 复核租约后发送一次业务输入
+    alt 正常返回或返回失败回执
+        M-->>X: result
+        X->>A: 确认会话归属，解析本次用量
+    else DeepSeek 调用中途抛错
+        X->>A: 仅取本次已收到的根会话响应，范围未知
+    end
+    A-->>X: UsageBatch
+    X->>R: record 校验并在事务外计价
+    R->>D: save 一次事务
+    D->>D: 写执行记录的计量字段和模型明细
+    alt 计量成功
+        D-->>R: 新插入的明细条数
+    else 解析、定价或保存失败
+        X->>X: 计量边界记录异常堆栈和尝试号
+    end
+    X->>J: 原业务路径独立确认成功或由 Worker 记录失败
+```
 
-## 5. 用纸笔核对金额
+- [DeepSeek 执行器](../src/agent_workflow/adapters/deepseek.py)正常返回时使用 `result.events`。抛出传输类异常时使用本次通知回调暂存的根会话响应，两种来源只取一种。未确认来源、返回中断或出现子会话时，不能推断完整计量范围。详见[事件字段与去重](deepseek-usage.md)。
+- [自研执行器](../src/agent_workflow/workflow/execution/executor.py)读取 [RunResult.usage](../../agent-harness/src/agent_harness/harness/result.py)，通过 [LocalUsageAdapter](../src/agent_workflow/adapters/usage/local.py)保存整轮总量与输出。三种输入缺少拆分，金额保留未知。没有回执时不推算用量。
+- [异常边界](../src/agent_workflow/adapters/usage/__init__.py)只隔离计量错误。执行确认与费用保存分开提交，进程在两次提交之间中断时可能需要核对原回执。计量缺失不能触发再次调用 Agent。接管已有回执沿用同一尝试，技术重试才使用新的尝试编号。
 
-[PriceRule](../src/agent_workflow/metering/pricing.py) 匹配供应商、实际模型和调用发生时刻。生效区间含开始、不含结束。重叠规则或非法费率是配置错误。找不到规则就留空。正式计量前应归档不可变价目版本，当前练习只注入内存价目。
-
-| 收费项 | 练习用量 | 虚构单价，CNY / 百万 Token | 对应金额，CNY |
-| --- | ---: | ---: | ---: |
-| 未缓存输入 | 26,433 | 1.00 | 0.026433 |
-| 读缓存 | 432,000 | 0.02 | 0.008640 |
-| 写缓存 | 0 | 1.00 | 0 |
-| 输出 | 9,046 | 4.00 | 0.036184 |
-| **合计** | **467,479** | | **0.071257** |
-
-同价示例可以合并手算。实际逐条按当时的价目计算，四项相加后只舍入一次。用 `Decimal` 和 `ROUND_HALF_UP`，金额存为十亿分之一主币单位。一次缓存命中按示例单价只值 0.00000002 元，存成微元会舍为 0，存成纳元是 20。示例合计 `71_257_000` 纳元。跨币种按币种分别展示，不用浮点数换汇。
-
-## 6. 汇总时如何判断完整性
-
-[TaskCostReporter](../src/agent_workflow/metering/report.py) 从任务全部执行尝试出发，左连接批次和明细。按尝试还原记录后再按步骤分组，避免一对多连接把尝试数放大。任务不存在抛 `KeyError`。已有任务但从未登记过尝试时报告未知。
+## 4. 保存和补录
 
 ```mermaid
 flowchart TD
-    A["按 run_id 读全部尝试与可选计量行"] --> B{"有明细或已确认零消耗吗"}
-    B -- 否 --> U["UNKNOWN · 暂无有效证据"]
-    B -- 是 --> C["保留所有已知 Token，已定价金额按币种合计"]
-    C --> D{"每次尝试均已确定范围、条数一致且每行有价格吗"}
-    D -- 否 --> P["PARTIAL · 展示已知小计和完整尝试数"]
-    D -- 是 --> F["COMPLETE · 展示完整估算"]
-    P --> R["同时返回任务总览和各步骤小计"]
-    F --> R
-    U --> R
+    A["UsageBatch.validate 校验单批数据"] --> B["按事件时间给未定价行查价"]
+    B --> C["BEGIN IMMEDIATE 取得写锁"]
+    C --> D{"尝试存在且粒度与条数兼容吗"}
+    D -- 否 --> X["回滚并抛出 UsageConflict"]
+    D -- 是 --> E["仅更新执行尝试的两个计量字段"]
+    E --> F{"按来源编号逐行核对"}
+    F -- 新响应 --> I["插入明细"]
+    F -- 重放 --> J["保持原记录，允许首次补价"]
+    F -- 用量矛盾或改价 --> X
+    I --> L{"累计记录超过已知上限吗"}
+    J --> L
+    L -- 是 --> X
+    L -- 否 --> S["提交事务，返回新增行数"]
 ```
 
-- 无批次、空批次且预期未知、预期 1 条但没有明细，都不能证明免费。
-- 有证据证明调用前中断，用 `expected_count=0` 和空集合表示。这个尝试可以算完整，不能凭空指定一种货币。
-- 统计只覆盖截至读取时已登记的尝试。即使当前完整，运行中的任务仍可能新增修复步骤。用于回归比较时还要固定任务终态与统计截止时间。
+[SQLiteUsageStore](../src/agent_workflow/metering/sqlite_store.py) 取得写锁后重新读取状态。两个并发写者重放同一条响应，返回值分别为 1 和 0。未确认条数可补为已知，旧通知不能反向清空该值。未定价行可以补价，已定价行禁止改价。整批发生冲突时，前面写入的明细和范围变更全部撤销。
 
-## 7. 按方法逐个调试
+恢复时用原 `invocation_id` 和原始用量重新调用 [UsageRecorder.record](../src/agent_workflow/metering/recorder.py)，不要重发任务。日志状态、租约与重试预算仍由原工作流管理。报告从所有尝试左连接明细，先按尝试归并再按步骤汇总。相同尝试只计一次，步骤内真实重试的费用全部保留。
 
-在 PyCharm 选择根目录 `.venv/bin/python`，工作目录为 `agent-workflow`。先跑默认契约，再单独跑一条练习。第一处断点放在 [ModelUsage.validate](../src/agent_workflow/metering/models.py)。
+## 5. 计价和时间口径
+
+[application.toml](../config/application.toml) 中的 `[[metering.prices]]` 为注释示例。**默认只记录用量，未提供真实价目时费用未知。** 按实际计费合同配置版本号、供应商、模型、币种、生效区间与四项每百万 Token 单价，重启 Worker 生效。数字支持十进制字符串或 TOML 数值。不同版本不能重名，同一模型的时间窗口不能重叠，结束时刻不包含在旧版本内。
+
+[ModelUsage](../src/agent_workflow/metering/models.py) 的 `created_at` 与 SQLite 均使用东八区时间，例如 `2026-12-26 16:43:19`。按原始事件时间转换到整秒，查价时 `created_at_ms` 还原整秒对应的毫秒数。价目使用相同时间精度。`duration_ms` 仍代表耗时。
+
+| 收费项 | 样本 Token | 虚构单价，CNY / 百万 Token | 金额，CNY |
+| --- | ---: | ---: | ---: |
+| 未缓存输入 | 26,433 | 1.00 | 0.026433 |
+| 读取缓存 | 432,000 | 0.02 | 0.008640 |
+| 写入缓存 | 0 | 1.00 | 0 |
+| 输出 | 9,046 | 4.00 | 0.036184 |
+| 合计 | 467,479 | | 0.071257 |
+
+同价例子合并手算。实际由 [CostCalculator](../src/agent_workflow/metering/calculator.py) 逐条查价。四项相加后用 Decimal 和 ROUND_HALF_UP 舍入一次，单位为十亿分之一主币。例子合计 71,257,000 纳元，单个缓存命中值 20 纳元。总 Token 不重复计价，币种之间不自动换算。新增价目不会自动覆写历史记录。
+
+## 6. 如何验证
+
+在 `agent-workflow/` 运行默认回归即可覆盖计量和官方 SDK 本机回放。要单独复查计量，可以按下列命令运行。使用临时数据库和虚构费率，不发送付费请求。
 
 ```sh
-../.venv/bin/python -B -m unittest tests.metering.test_contracts tests.metering.test_schema -v
-../.venv/bin/python -B -m unittest tests.metering.usage_lab.UsageTests.test_valid_usage -v
+../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*.py' -v
+../.venv/bin/python -B -m unittest tests.workflow.test_harness tests.workflow.executor_lab.AdapterTests -v
 ```
 
-| 顺序 | 打开的方法 | 测试模块，前缀为 `tests.metering.` | 完成标志 |
-| --- | --- | --- | --- |
-| 13.1 | [ModelUsage.validate](../src/agent_workflow/metering/models.py) | [usage_lab.UsageTests](../tests/metering/usage_lab.py) | 合法值通过，负数、布尔值、拆分冲突明确报错 |
-| 13.2 | [DeepSeek](../src/agent_workflow/adapters/usage/deepseek.py) 和 [Local](../src/agent_workflow/adapters/usage/local.py) 的 `extract` | [usage_lab](../tests/metering/usage_lab.py) | 重放、缺失、整轮汇总三种情况可区分 |
-| 13.3 | [resolve](../src/agent_workflow/metering/pricing.py)、[quote](../src/agent_workflow/metering/calculator.py) | [pricing_lab](../tests/metering/pricing_lab.py) | 跨时间边界能查历史价，单个缓存 Token 仍可计价 |
-| 13.4 | [record、save、load_task](../src/agent_workflow/metering/recorder.py) | [recorder_lab](../tests/metering/recorder_lab.py) | 允许安全重放，冲突整批回滚 |
-| 13.4 | [summarize、for_task](../src/agent_workflow/metering/report.py) | [report_lab](../tests/metering/report_lab.py) | 复现本页开头的三步报告 |
-| 13.4 | [离线串联](../tests/metering/pipeline_lab.py) | `pipeline_lab` | 同一输入的两个模型响应重放两次，仍只计两条 |
-
-```sh
-../.venv/bin/python -B -m unittest discover -s tests/metering -t . -p '*_lab.py' -v
-```
-
-练习开始时应停在 `NotImplementedError`。完成这组测试后再接执行器，增加断点恢复、计量写入失败时业务不重发的集成测试。之后再做只读查询和页面展示，见[后续路线](python-agent/04-evaluation.md)。
+[整条计量链路](../tests/metering/pipeline_lab.py) 验证同一输入两个模型响应重放两次仍只有两行。[并发与冲突回滚](../tests/metering/recorder_lab.py) 和 [报告覆盖率](../tests/metering/report_lab.py) 可独立运行。[官方 SDK 回放](../tests/workflow/runtime_lab.py)还会从两张表联合查询，核对一次真实 SDK 输入产生的 11 个测试 Token。

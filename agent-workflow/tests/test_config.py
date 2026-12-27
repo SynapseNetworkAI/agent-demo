@@ -7,9 +7,45 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent_workflow.config import DeepSeekProfile, PermissionMode, load_settings
+from agent_workflow.metering import CostCalculator
+from agent_workflow.workflow.domain.errors import ConfigurationError
+from tests.metering.fixtures import CALL, PRICE
 
 
 class WorkflowConfigTests(unittest.TestCase):
+    def test_metering_prices_are_optional_and_checked_when_loading(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "application.toml"
+        base = """
+[workflow]
+data_root = "data"
+[harness]
+default_profile = "local"
+[harness.profiles.local]
+backend = "local"
+"""
+        rule = """
+[[metering.prices]]
+version = "demo-1"
+provider = "demo"
+model = "flash"
+currency = "CNY"
+valid_from = "1970-01-01 08:00:01"
+valid_until = "1970-01-01 08:00:05"
+input_per_million = "1"
+cache_read_per_million = 0.02
+cache_write_per_million = 1
+output_per_million = "4"
+"""
+        path.write_text(base)
+        self.assertIsNone(CostCalculator(catalog=load_settings(path).price_catalog).quote(CALL))
+        path.write_text(base + rule)
+        self.assertEqual(CostCalculator(catalog=load_settings(path).price_catalog).quote(CALL), PRICE)
+        for invalid in (rule + rule, rule.replace("0.02", "-1"), rule.replace("08:00:05", "08:00:00")):
+            path.write_text(base + invalid)
+            with self.assertRaises(ConfigurationError):
+                load_settings(path)
+
     def test_workflow_has_independent_paths(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         config = root / "config/application.toml"

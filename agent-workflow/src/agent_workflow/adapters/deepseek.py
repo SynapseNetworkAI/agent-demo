@@ -8,9 +8,13 @@ from uuid import UUID
 
 from deepseek_harness import DeepSeekHarness, RunResult
 from deepseek_harness.errors import HarnessError
+from deepseek_harness.models import Notification
 from deepseek_harness_runtime import resolve_bundled_launch_args
 
 from ..config import DeepSeekProfile, PermissionMode
+from ..metering import UsageRecorder
+from .usage import observe_usage
+from .usage.deepseek import DeepSeekUsageAdapter
 from ..workflow.domain.entities import WorkflowRun, WorkflowStep
 from ..workflow.domain.errors import ConfigurationError, HarnessFailure
 from ..workflow.execution.executor import CandidateReader, confirm_result, interrupted_input
@@ -47,6 +51,7 @@ class DeepSeekHarnessExecutor:
     journal: ExecutionJournal
     now_ms: Callable[[], int]
     candidates: CandidateReader | None = None
+    recorder: UsageRecorder | None = None
     workspace: Path | None = None  # 单次领取的隔离工作树。在 SDK 退出后由工作区管理器回收。
 
     def initialize(self) -> None:
@@ -117,15 +122,39 @@ class DeepSeekHarnessExecutor:
             # 先登记，再复核执行权。权限已在初始化时设置，新会话与恢复会话共用这一条路径。
             invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
             self.journal.check_before_input(run, step, self.now_ms)
-            # 只捕获提交业务输入时的 SDK 故障。失租、数据库错误或后续核验失败
-            # 不代表 Agent 执行失败，不能把已经确认的成功改写成可重试失败。
+            # SDK 若中途抛错就没有 RunResult。回调只缓存在本次输入内，绝不逐条写库。
+            # 正常返回只解析 result.events，避免把同一响应的事件和通知重复计入。
+            pending: list[dict] = []
+            has_children = False
+
+            def on_notification(note: Notification) -> None:
+                nonlocal has_children
+                if note.method != "session.event":
+                    return
+                if note.payload.get("sessionId") != session.id:
+                    has_children = True
+                    return
+                event = note.payload.get("event")
+                if isinstance(event, dict) and event.get("type") == "assistant/message":
+                    pending.append(event)
+
+            def record(events: list[dict], *, complete: bool) -> None:
+                if self.recorder is not None:
+                    observe_usage(self.recorder, invocation, lambda: DeepSeekUsageAdapter().from_events(
+                        events, session_id=session.id, invocation_id=invocation,
+                        model=self.profile.model, complete=complete and not has_children,
+                    ))
+
             try:
-                result = session.run(prompt)
+                result = session.run(prompt, on_notification=on_notification)
             except (HarnessError, TimeoutError, OSError) as exc:
+                record(pending, complete=False)
                 raise interrupted_input(invocation, "DeepSeek", exc) from exc
             # 聊天补全的 stop 与 Harness 的 completed 属于不同层次。
             if result.session_id != session.id:
                 raise AttemptInterrupted.unknown(invocation, "DeepSeek 返回的会话编号与当前句柄不符")
+            # 必须先确认会话归属。错误结束也可能已经产生多次调用，先记录可信明细。
+            record(result.events, complete=result.finish_reason == "completed")
             if result.finish_reason != "completed":
                 failure = describe_failure(result.events, result.finish_reason, self.profile.model)
                 raise AttemptInterrupted(invocation, failure)

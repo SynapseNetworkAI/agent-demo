@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ...database import open_database
 from ...db_time import TIME_COLUMNS
+from ...metering.models import ModelUsage
 from ..domain.entities import (
     AgentAttempt,
     Approval,
@@ -25,6 +26,7 @@ _TABLES = {
     "workflow_runs": WorkflowRun,
     "workflow_steps": WorkflowStep,
     "workflow_agent_turns": AgentAttempt,
+    "workflow_model_calls": ModelUsage,
     "workflow_candidates": Candidate,
     "workflow_reports": VerificationReport,
     "workflow_approvals": Approval,
@@ -43,7 +45,16 @@ def _schema_problems(db: sqlite3.Connection) -> list[str]:
             continue
 
         expected = {field.name for field in fields(entity)}
-        if entity is WorkflowStep:
+        if entity is ModelUsage:
+            # Charge 在表中展开为价格版本、币种和整数金额。
+            expected.remove("charge")
+            expected.update({"id", "invocation_id", "granularity", "price_version", "currency", "cost_amount"})
+            links = {(row["table"], row["from"], row["to"])
+                     for row in db.execute("PRAGMA foreign_key_list(workflow_model_calls)")}
+            if not {("workflow_agent_turns", "invocation_id", "invocation_id"),
+                    ("workflow_agent_turns", "granularity", "usage_granularity")} <= links:
+                problems.append("workflow_model_calls 应直接关联执行尝试与计量粒度")
+        elif entity is WorkflowStep:
             # 一个毫秒截止时间在库里拆成整秒文本和三位毫秒尾数。
             expected.add("lease_fraction")
         elif entity is VerificationReport:
@@ -61,6 +72,9 @@ def _schema_problems(db: sqlite3.Connection) -> list[str]:
 
         # 旧库即使手动补了新列，旧主键仍可能阻止同一步登记第二次尝试。
         if entity is AgentAttempt:
+            index = db.execute("PRAGMA index_list(workflow_agent_turns)")
+            if not any(r["name"] == "workflow_usage_scope" and r["unique"] and not r["partial"] for r in index):
+                problems.append("缺少用量归属唯一索引 workflow_usage_scope")
             key_fields = sorted((row for row in columns if row["pk"]), key=lambda row: row["pk"])
             primary_key = tuple(row["name"] for row in key_fields)
             if primary_key != ("run_id", "step_id", "epoch"):

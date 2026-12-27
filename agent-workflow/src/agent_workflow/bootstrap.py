@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from .config import DeepSeekProfile, Profile, WorkflowSettings
+from .metering import CostCalculator, SQLiteUsageStore, UsageRecorder
 from .workflow.domain.errors import ConfigurationError
 from .workflow.execution.contracts import AgentExecutor
 from .workflow.persistence.turn_store import ExecutionJournal
@@ -12,12 +13,15 @@ def create_executor(settings: WorkflowSettings, profile: Profile,
                     now_ms: Callable[[], int]) -> AgentExecutor:
     """按受控类型装配。缺少依赖时在领取前报错，绝不自动切换到另一家 SDK。"""
     journal = ExecutionJournal(settings.database, profile=profile.name)
+    # 两种执行器共享计价与存储协议。只注入配置和路径，不持有长连接。
+    recorder = UsageRecorder(calculator=CostCalculator(catalog=settings.price_catalog),
+                             store=SQLiteUsageStore(path=settings.database))
     if isinstance(profile, DeepSeekProfile):
         try:
             from .adapters.deepseek import DeepSeekHarnessExecutor
         except ModuleNotFoundError as exc:
             raise ConfigurationError("请安装 agent-workflow 的 deepseek 可选依赖") from exc
-        return DeepSeekHarnessExecutor(profile=profile, journal=journal, now_ms=now_ms)
+        return DeepSeekHarnessExecutor(profile=profile, journal=journal, now_ms=now_ms, recorder=recorder)
 
     try:
         from agent_harness import AgentHarness
@@ -30,4 +34,4 @@ def create_executor(settings: WorkflowSettings, profile: Profile,
         harness = AgentHarness()
     except (OSError, ValueError, KeyError) as exc:
         raise ConfigurationError(f"自研 Harness 初始化失败，请检查模型和会话配置，{type(exc).__name__}") from exc
-    return EngineAgentExecutor(harness=harness, journal=journal, now_ms=now_ms)
+    return EngineAgentExecutor(harness=harness, journal=journal, now_ms=now_ms, recorder=recorder)

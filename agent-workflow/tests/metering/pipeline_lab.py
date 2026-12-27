@@ -1,4 +1,4 @@
-"""13.4 最后一道离线练习。用真实执行日志和 SQLite 把前面手写的组件串起来。"""
+"""13.4 用真实执行日志和 SQLite 验证计量端到端流程。"""
 
 from agent_workflow.adapters.usage.deepseek import DeepSeekTurn, DeepSeekUsageAdapter
 from agent_workflow.metering import (

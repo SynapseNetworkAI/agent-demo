@@ -6,9 +6,10 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from deepseek_harness import RunResult
+from deepseek_harness.models import Notification
 
 from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
 from agent_workflow.bootstrap import create_executor
@@ -93,7 +94,7 @@ class ExecutorTests(unittest.TestCase):
     def test_submit_to_worker_persists_turn_before_reporting_no_candidate(self):
         run_id = submit_task(self.worker, "new", now=1)
 
-        def observe(prompt):
+        def observe(prompt, *, on_notification):
             # 权限已在启动参数里设置，在唯一一次业务输入收到回答前只能看到调用意图。
             self.assertIsNone(self.worker.get(run_id).run.external_session_id)
             self.assertEqual(self.db.execute(
@@ -196,7 +197,7 @@ class ExecutorTests(unittest.TestCase):
         result = self.executor.execute(run, work.step, prompt="上次测试没有通过")
         self.sdk.resume_session.assert_called_once_with("remote-17", {"permission_mode": "read-only"})
         self.sdk.start_session.assert_not_called()
-        remote.run.assert_called_once_with("上次测试没有通过")
+        remote.run.assert_called_once_with("上次测试没有通过", on_notification=ANY)
         self.assertEqual(result.answer, "完成")
 
     def test_workspace_write_applies_to_both_fresh_and_restored_sessions(self):
@@ -204,7 +205,7 @@ class ExecutorTests(unittest.TestCase):
         executor = replace(self.executor, profile=replace(self.profile, permission_mode=PermissionMode.WORKSPACE_WRITE))
         first = self.claim()
         executor.execute(first.snapshot.run, first.step, prompt="检查")
-        self.session.run.assert_called_once_with("检查")
+        self.session.run.assert_called_once_with("检查", on_notification=ANY)
         self.assertEqual(self.factory.call_args.kwargs["env"], {"DSH_PERMISSION_MODE": "workspace-write"})
         second = submit_task(self.worker, "restored", now=2)
         with self.db:
@@ -215,7 +216,7 @@ class ExecutorTests(unittest.TestCase):
         remote.run.return_value = response(session_id=remote.id)
         executor.execute(work.snapshot.run, work.step, prompt="继续")
         self.sdk.resume_session.assert_called_once_with("sdk-2", {"permission_mode": "workspace-write"})
-        remote.run.assert_called_once_with("继续")
+        remote.run.assert_called_once_with("继续", on_notification=ANY)
 
     def test_rejects_returned_diagnostics_and_refuses_replay(self):
         work = self.claim()
@@ -224,7 +225,7 @@ class ExecutorTests(unittest.TestCase):
             self.executor.execute(work.snapshot.run, work.step, prompt="修复")
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(work.snapshot.run, work.step, prompt="再来一次")
-        self.session.run.assert_called_once_with("修复")
+        self.session.run.assert_called_once_with("修复", on_notification=ANY)
         self.assertIsNone(self.worker.get(work.ticket.run_id).run.external_session_id)
         self.assertEqual(self.db.execute("SELECT status FROM workflow_agent_turns").fetchone(), ("STARTED",))
 
@@ -277,6 +278,41 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.db.execute(
             "SELECT status, retryable, error_message, finish_reason FROM workflow_agent_turns"
         ).fetchone(), ("UNKNOWN", 0, step.error, "error"))
+
+    def test_timeout_keeps_partial_usage_without_replaying_agent(self):
+        run_id = submit_task(self.worker, "partial", now=1)
+
+        def interrupted(prompt, *, on_notification):
+            # SDK 已经返回一次模型响应，随后中断。通知属于当前会话，不能把子会话混进来。
+            event = {"type": "assistant/message", "time": 1_798_275_396_129, "data": {
+                "message": {"id": "m1"}, "usage": {"inputTokens": 10, "outputTokens": 1},
+            }}
+            for sid in ("child", self.session.id, self.session.id):
+                on_notification(Notification(method="session.event", payload={"sessionId": sid, "event": event}))
+            raise TimeoutError("超时")
+
+        self.session.run.side_effect = interrupted
+        with self.assertLogs("agent_workflow.workflow.worker", level="WARNING"):
+            self.assertIs(self.runner.run_once("A"), WorkerOutcome.PAUSED)
+        attempt = self.executor.journal.latest(run_id, "execute-1")
+        self.assertEqual((attempt.status, attempt.usage_granularity, attempt.expected_usage_count),
+                         ("UNKNOWN", "CALL", None))
+        self.assertEqual(self.db.execute(
+            "SELECT source_call_id, total_tokens FROM workflow_model_calls"
+        ).fetchall(), [("remote-17:m1", 11)])
+        self.session.run.assert_called_once()
+
+    def test_metering_failure_keeps_sdk_result_and_logs_context(self):
+        work = self.claim()
+        with patch("agent_workflow.metering.UsageRecorder.record", side_effect=OSError("写入失败")), \
+                self.assertLogs("agent_workflow.adapters.usage", level="ERROR") as logs:
+            result = self.executor.execute(work.snapshot.run, work.step, prompt="检查")
+        self.assertEqual(result.answer, "完成")
+        attempt = self.executor.journal.latest(work.ticket.run_id, "execute-1")
+        self.assertEqual((attempt.status, attempt.usage_granularity), ("COMPLETED", None))
+        self.assertIn(attempt.invocation_id, logs.output[0])
+        self.assertIn("Traceback", logs.output[0])
+        self.session.run.assert_called_once()
 
     def test_transport_timeout_after_input_pauses_and_redacts_sensitive_data(self):
         run_id = submit_task(self.worker, "timeout", now=1)
@@ -344,7 +380,7 @@ class ExecutorTests(unittest.TestCase):
     def test_lease_expired_after_call_leaves_unknown_result(self):
         work = self.claim()
 
-        def answer(prompt):
+        def answer(prompt, *, on_notification):
             if not prompt.startswith("/"):
                 self.clock.return_value = work.ticket.lease_until
             return response()
@@ -421,4 +457,4 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaises(ExecutionConflict):
             self.executor.execute(second.snapshot.run, second.step, prompt="不可跨任务继续")
         self.assertIsNone(self.worker.get(second.ticket.run_id).run.external_session_id)
-        self.session.run.assert_called_once_with("首次执行")
+        self.session.run.assert_called_once_with("首次执行", on_notification=ANY)

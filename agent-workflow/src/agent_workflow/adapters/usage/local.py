@@ -4,7 +4,8 @@ from dataclasses import dataclass
 
 from agent_harness import RunResult
 
-from ...metering import UsageBatch
+from ...db_time import db_time
+from ...metering import Granularity, ModelUsage, UsageBatch
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -18,13 +19,33 @@ class LocalTurn:
 
 
 class LocalUsageAdapter:
-    """13.2 练习。整轮统计时不能将一次 SDK 输入当成一次模型请求。"""
+    """整轮统计时不能将一次 SDK 输入当成一次模型请求。"""
 
     def extract(self, source: LocalTurn, *, invocation_id: str) -> UsageBatch:
         """返回 TURN 批次，应有一条 @turn。没有 usage 时保留空批次，不能补出免费行。
 
         TokenUsage 的 input_tokens 是输入总数。先核对输入总数与输出之和，再保留
         output_tokens、total_tokens 和整轮 duration_ms。三项输入拆分均未知，留空。
+        使用 db_time(source.at_ms) 构造 created_at，耗时 duration_ms 不做日期转换。
         不根据 model_calls 平摊数据，不用上下文窗口估算量代替回执。
         """
-        raise NotImplementedError("13.2 提取自研 Harness 的整轮用量")
+        usage = source.result.usage
+        records = ()
+        if usage is not None:
+            counts = (usage.input_tokens, usage.output_tokens, usage.total_tokens)
+            if any(type(v) is not int or v < 0 for v in counts):
+                raise ValueError("整轮用量必须是非负整数")
+            if usage.input_tokens + usage.output_tokens != usage.total_tokens:
+                raise ValueError("整轮总量与输入、输出不符")
+            if type(source.at_ms) is not int:
+                raise ValueError("整轮时间必须是整数毫秒")
+            item = ModelUsage(
+                source_call_id="@turn", provider=source.provider, model=source.model,
+                created_at=db_time(source.at_ms), duration_ms=source.result.duration_ms,
+                input_tokens=None, cache_read_tokens=None, cache_write_tokens=None,
+                output_tokens=usage.output_tokens, total_tokens=usage.total_tokens,
+            )
+            item.validate()
+            records = (item,)
+        return UsageBatch(invocation_id=invocation_id, granularity=Granularity.TURN,
+                          expected_count=1, records=records)
