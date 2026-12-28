@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CircleX,
   Clock3,
   GitBranch,
@@ -24,6 +26,7 @@ import {
   taskInput,
   type TaskInput,
   type TaskReceipt,
+  type TurnMessage,
   type VerificationReport,
 } from './contracts'
 import { ApiError, taskApi } from './data'
@@ -347,6 +350,72 @@ function Timeline({ id }: { id: number }) {
   )
 }
 
+const previewLines = 10
+
+function MessageTrace({ message }: { message: TurnMessage }) {
+  const contentId = useId()
+  const content = useRef<HTMLSpanElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [long, setLong] = useState(false)
+  const Body = message.call_id ? 'pre' : 'p'
+  const toolResult = message.role === MessageRole.Tool
+  const empty = message.call_id ? (toolResult ? '（无文本输出）' : '（无参数）') : ''
+
+  useLayoutEffect(() => {
+    const text = content.current!
+    // 文件路径和长命令在窄屏上会自动换行。测量不含边框和内边距的正文，按实际显示行数判断。
+    const measure = () => {
+      const lineHeight = parseFloat(getComputedStyle(text).lineHeight)
+      setLong(Math.round(text.scrollHeight / lineHeight) > previewLines)
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(text)
+    return () => observer.disconnect()
+  }, [message.text])
+
+  return (
+    <div className="trace">
+      <div className="trace-heading">
+        <div>
+          <b>
+            {message.role} {message.tool_name}
+            {message.call_id && (toolResult ? ' · 返回结果' : ' · 调用参数')}
+          </b>
+          {message.call_id && <small>{message.call_id}</small>}
+        </div>
+        {long && (
+          <button
+            type="button"
+            className="trace-toggle"
+            aria-expanded={expanded}
+            aria-controls={contentId}
+            onClick={(event) => {
+              const button = event.currentTarget
+              setExpanded(!expanded)
+              // 从长输出中途折叠时，标题会解除吸顶。等布局更新后让按钮留在视野内。
+              if (expanded) requestAnimationFrame(() => button.scrollIntoView({ block: 'nearest' }))
+            }}
+          >
+            {expanded ? '折叠' : '展开'}
+            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+        )}
+      </div>
+      <Body>
+        <span
+          id={contentId}
+          ref={content}
+          className="trace-text"
+          style={{ maxHeight: long && !expanded ? `${previewLines}lh` : undefined }}
+        >
+          {message.text || empty}
+        </span>
+      </Body>
+    </div>
+  )
+}
+
 function Messages({ id, turn }: { id: number; turn: string }) {
   const load = useCallback((signal: AbortSignal) => taskApi.turn(id, turn, signal), [id, turn])
   const { data, error, refresh } = useResource(load)
@@ -354,20 +423,7 @@ function Messages({ id, turn }: { id: number; turn: string }) {
   if (data.length === 0) {
     return <p>未找到本轮可展示的会话原文。执行结果仍可在任务动态中查看。</p>
   }
-  return data.map((message) => (
-    <div className="trace" key={message.position}>
-      <b>
-        {message.role} {message.tool_name}
-        {message.call_id && (message.role === MessageRole.Tool ? ' · 返回结果' : ' · 调用参数')}
-      </b>
-      <small>{message.call_id}</small>
-      {message.call_id ? (
-        <pre>{message.text || (message.role === MessageRole.Tool ? '（无文本输出）' : '（无参数）')}</pre>
-      ) : (
-        <p>{message.text}</p>
-      )}
-    </div>
-  ))
+  return data.map((message) => <MessageTrace key={message.position} message={message} />)
 }
 
 function Turn({ id, turn }: { id: number; turn: string }) {

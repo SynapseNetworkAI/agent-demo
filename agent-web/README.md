@@ -16,12 +16,16 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./agent-workflow/infra/start.sh
 ```
 
-[Worker 的工作目录和自动交付说明](../agent-workflow/docs/automated-development.md)。在另一个终端启动前端，使用 Node.js 22 和 npm。
+在另一个终端从仓库根目录运行[前端启动脚本](infra/start.sh)，建议使用 Node.js 22.12+ 和 npm。
 
 ```sh
-cd agent-web
-npm ci
-npm run dev
+./agent-web/infra/start.sh
+```
+
+脚本只启动前端。首次运行没有 `node_modules` 时自动执行 `npm ci`，后续直接复用依赖。按 `Ctrl+C` 停止。默认端口被占用时会报错，可显式指定前端端口和后端地址。
+
+```sh
+AGENT_API_ORIGIN=http://127.0.0.1:8001 ./agent-web/infra/start.sh --port 5174
 ```
 
 打开 [本地看板](http://127.0.0.1:5173/) 或 [FastAPI 文档](http://127.0.0.1:8000/docs)。Vite 开发和预览均将 `/api/tasks` 转发至 `http://127.0.0.1:8000`。其他端口可通过 `AGENT_API_ORIGIN` 指定。部署静态文件时需要配置同源反向代理。本机版本使用固定本地身份，尚无多用户认证，请只绑定回环地址。
@@ -77,6 +81,6 @@ npm run test:e2e
 
 ## English
 
-Start the [Workflow API](../agent-workflow/README.md) on port 8000. Run `npm ci` and `npm run dev` from `agent-web/`, then open the [board](http://127.0.0.1:5173/). Vite forwards `/api/tasks` to the Python API. Use `AGENT_API_ORIGIN` to change the upstream. Keep this single-user instance on loopback.
+Start the [Workflow API](../agent-workflow/README.md) on port 8000. Run `./agent-web/infra/start.sh` from the repository root, then open the [board](http://127.0.0.1:5173/). The script runs `npm ci` if `node_modules` is missing. Pass `--port 5174` to change the frontend port. Vite forwards `/api/tasks` to the Python API. Use `AGENT_API_ORIGIN` to change the upstream. Keep this single-user instance on loopback.
 
 A separate Worker processes the queue. Open a card to review the timeline, sanitized turn messages and verification results. Expand the cost breakdown to check recorded tokens, model calls, missing prices and per-step estimates by currency. Retrying a cost or message read only refreshes that section. A confirmed task retry requeues an eligible step. After verification, the Worker publishes the candidate and confirms a GitHub draft PR.

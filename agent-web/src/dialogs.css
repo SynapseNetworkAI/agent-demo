@@ -478,11 +478,37 @@ details > small {
   margin-left: 12px;
   overflow-wrap: anywhere;
 }
+.trace-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+/* 滚动长输出时，折叠按钮随消息标题停留在弹窗内，离开该消息后自然滚走。 */
+.trace-heading:has([aria-expanded="true"]) {
+  position: sticky;
+  top: 0;
+  background: #1c1d25;
+}
+.trace-toggle {
+  flex: none;
+  min-height: 32px;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--accent);
+}
+.trace-toggle:hover {
+  background: #302b46;
+}
+.trace-text {
+  display: block;
+  overflow: clip;
+}
 .trace pre {
   margin-top: 6px;
   padding: 10px 12px;
-  max-height: min(45vh, 420px);
-  overflow: auto;
   background: #15161c;
   border: 1px solid #33353f;
   border-radius: 6px;

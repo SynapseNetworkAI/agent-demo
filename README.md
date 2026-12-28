@@ -85,12 +85,10 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./agent-workflow/infra/start.sh api
 ```
 
-在终端 B 启动前端。
+在终端 B 启动[前端](agent-web/README.md#启动)。没有安装依赖时脚本会自动运行 `npm ci`。
 
 ```sh
-cd agent-web
-npm ci
-npm run dev
+./agent-web/infra/start.sh
 ```
 
 打开[本地看板](http://127.0.0.1:5173/) 或 [FastAPI 文档](http://127.0.0.1:8000/docs)。只运行这两个服务时，提交的任务会留在「待执行」。当前版本使用固定本地身份，请只绑定回环地址。
@@ -187,9 +185,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 
 ```sh
 # Terminal B — start the board
-cd agent-web
-npm ci
-npm run dev
+./agent-web/infra/start.sh
 ```
 
 Open the [board](http://127.0.0.1:5173/) or [API docs](http://127.0.0.1:8000/docs). Keep both services on loopback. The API uses a fixed local identity. Submissions wait in the queue until a Worker runs.

@@ -20,7 +20,7 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      command: `npm run dev -- --strictPort --port ${webPort}`,
+      command: `./infra/start.sh --port ${webPort}`,
       env: { AGENT_API_ORIGIN: origin(apiPort) },
       url: origin(webPort),
       reuseExistingServer: false,
