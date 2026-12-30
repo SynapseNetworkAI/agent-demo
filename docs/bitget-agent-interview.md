@@ -116,7 +116,7 @@ JD 还特别强调了：
 | Coding Agent 自动化交付 | Agent Workflow | 🟢 高 |
 | 工作流编排 | Growing、Agent Workflow | 🟢 高 |
 | Git、自动测试、PR | Agent Workflow、Synapse Network | 🟢 高 |
-| React、TypeScript | Agent Web、Growing Dashboard | 🟡 需要证明独立开发深度 |
+| React、TypeScript | Agent Workflow Web、Growing Dashboard | 🟡 需要证明独立开发深度 |
 | 执行隔离、权限管理 | 隔离工作区、测试沙箱、工具权限 | 🟡 有实践，需讲清边界 |
 | 上下文检索和管理 | Context Manager、Token Meter | 🟡 管理有实践，仓库检索可加强 |
 | Agent 评测和回归 | 已有设计及工程测试基础 | 🟡 需要补齐真实评测数据 |
@@ -136,7 +136,7 @@ JD 还特别强调了：
 
 | 项目 | 介绍占比 | 核心目的 |
 |---|---:|---|
-| **Agent Workflow + Agent Web** | **40%** | 证明你能独立开发 AI 研发交付平台 |
+| **Agent Workflow + Agent Workflow Web** | **40%** | 证明你能独立开发 AI 研发交付平台 |
 | **自研 Agent Harness** | **20%** | 证明你理解 Coding Agent 底层原理 |
 | Growing | 15% | 证明复杂工作流与多 Agent 架构能力 |
 | CoinW | 15% | 证明真实 AI 业务、交易所及 Java 工程经验 |
@@ -209,7 +209,7 @@ JD 还特别强调了：
 ```mermaid
 flowchart TB
     subgraph PLATFORM["平台交互层"]
-        UI["Agent Web<br/>React + TypeScript"]
+        UI["Agent Workflow Web<br/>React + TypeScript"]
         API["FastAPI<br/>任务 API"]
         UI --> API
     end
@@ -264,7 +264,7 @@ flowchart TB
 ```text
 agent-demo/
 │
-├── agent-web/
+├── agent-workflow-web/
 │   └── React + TypeScript
 │
 ├── agent-workflow/
@@ -285,7 +285,7 @@ agent-demo/
 
 | 模块 | 负责什么 |
 |---|---|
-| Agent Web | 用户输入、任务状态、执行详情、错误展示和重试 |
+| Agent Workflow Web | 用户输入、任务状态、执行详情、错误展示和重试 |
 | Agent Workflow | 决定什么时候执行、如何验证、失败如何处理 |
 | Agent Harness | 决定如何调用模型和工具完成具体任务 |
 
@@ -640,7 +640,7 @@ flowchart TB
 
 你需要准备打开：
 
-[Agent Web 项目](../agent-web/README.md)
+[Agent Workflow Web 项目](../agent-workflow-web/README.md)
 
 现场介绍：
 
@@ -776,7 +776,7 @@ flowchart TD
 
 ##### 主题一：Agent Loop
 
-打开你的 [engine.py](../agent-harness/src/agent_harness/engine.py)。
+打开你的 [engine.py](../local-harness/src/agent_harness/engine.py)。
 
 解释：
 
@@ -1516,7 +1516,7 @@ READY
 
 **现场回答**　一次模型调用会产生一条响应。Agent 还要把响应解释成行动，执行后获取新的环境事实，再决定下一步。比如 CoinW 查询直属客户交易量，模型提出查询，后端依据登录身份确定可查范围，接口结果才是回答中的数字来源。研发任务则要在修改之后看测试和 Git 差异。
 
-**核心源码**　[run · engine.py L52–59](../agent-harness/src/agent_harness/engine.py#L52-L59)
+**核心源码**　[run · engine.py L52–59](../local-harness/src/agent_harness/engine.py#L52-L59)
 
 ```python
 model_calls += 1
@@ -1533,7 +1533,7 @@ if isinstance(decision, Answer):
 
 **追问与边界**　即使只调用一次工具，也可以完成简单查询。是否需要循环取决于下一步是否依赖工具结果。CoinW 例子按简历业务说明原理，展示的源码来自个人项目。
 
-延伸阅读 · [contracts.py](../agent-harness/src/agent_harness/contracts.py)
+延伸阅读 · [contracts.py](../local-harness/src/agent_harness/contracts.py)
 
 <a id="q2"></a>
 
@@ -1541,7 +1541,7 @@ if isinstance(decision, Answer):
 
 **现场回答**　一次 Session 可跨多次提问。每次 run 创建一个 turn_id，用户输入只追加一次，每次决策前重新构造请求。模型选择工具时先保存调用，再执行工具并把结果写回同一轮，下一步才能看到刚查到的事实。
 
-**核心源码**　[run 的决策循环 · engine.py L42–54](../agent-harness/src/agent_harness/engine.py#L42-L54)
+**核心源码**　[run 的决策循环 · engine.py L42–54](../local-harness/src/agent_harness/engine.py#L42-L54)
 
 ```python
 for step in range(max_steps):
@@ -1563,7 +1563,7 @@ for step in range(max_steps):
 
 **追问与边界**　第 69 行返回 EngineResult。原文里的 return decision.text 是教学简写。默认自动开发走官方 SDK，不能把这个自研循环当成官方 SDK 的内部代码。
 
-延伸阅读 · [test_engine.py](../agent-harness/tests/engine/test_engine.py)
+延伸阅读 · [test_engine.py](../local-harness/tests/engine/test_engine.py)
 
 <a id="q3"></a>
 
@@ -1571,7 +1571,7 @@ for step in range(max_steps):
 
 **现场回答**　我用三道限制控制失控执行。第一道拒绝同一 call_id 重放，第二道限制最大决策次数，第三道用单调时钟检查期限。最后一次如果仍请求工具，就停止，避免发生模型已没有机会读取结果的副作用。
 
-**核心源码**　[调用去重与步数上限 · engine.py L74–85](../agent-harness/src/agent_harness/engine.py#L74-L85)
+**核心源码**　[调用去重与步数上限 · engine.py L74–85](../local-harness/src/agent_harness/engine.py#L74-L85)
 
 ```python
 if not decision.call_id.strip():
@@ -1619,7 +1619,7 @@ if (
 
 **追问与边界**　当前代码能证明任务上下文选择。全仓 AST、LSP 和向量召回是扩展方案。可以用一个同名类分布在两个模块的案例测试定位精度，记录改对模块的比例及首次有效编辑前读取的 Token。
 
-延伸阅读 · [manager.py](../agent-harness/src/agent_harness/context/manager.py)
+延伸阅读 · [manager.py](../local-harness/src/agent_harness/context/manager.py)
 
 <a id="q5"></a>
 
@@ -1627,7 +1627,7 @@ if (
 
 **现场回答**　我保留原始消息，按整轮划分历史和当前输入。摘要记录覆盖到哪里，以及对应历史前缀的指纹。下次请求复用前先核验前缀，只摘要新增移出的历史，近期原文和当前轮继续保留。
 
-**核心源码**　[SummaryStrategy.build · strategy.py L149–155](../agent-harness/src/agent_harness/context/summary/strategy.py#L149-L155)
+**核心源码**　[SummaryStrategy.build · strategy.py L149–155](../local-harness/src/agent_harness/context/summary/strategy.py#L149-L155)
 
 ```python
 if self.meter.count(input_messages) + self.tool_tokens > self.threshold_tokens:
@@ -1643,7 +1643,7 @@ return input_messages
 
 **追问与边界**　指纹能证明摘要对应哪段历史，无法证明语义完整。我会在首轮放入“禁止改公共接口”，中间插入长日志，最后检查实际 diff 和兼容性测试，并比较滑窗与摘要策略。
 
-延伸阅读 · [compressor.py](../agent-harness/src/agent_harness/context/summary/compressor.py)
+延伸阅读 · [compressor.py](../local-harness/src/agent_harness/context/summary/compressor.py)
 
 <a id="q6"></a>
 
@@ -1651,7 +1651,7 @@ return input_messages
 
 **现场回答**　我把工具描述、运行时参数校验和权限判断分开。模型先从工具清单选名称，执行端按名称查注册表，解析参数，再由服务端决定允许的资源范围。CoinW 的代理身份和渠道范围应从登录态推导，不能信任模型给出的任意代理 ID。
 
-**核心源码**　[工具参数解析 · engine.py L104–121](../agent-harness/src/agent_harness/engine.py#L104-L121)
+**核心源码**　[工具参数解析 · engine.py L104–121](../local-harness/src/agent_harness/engine.py#L104-L121)
 
 ```python
 # 大模型返回的是 JSON 字符串
@@ -1678,7 +1678,7 @@ if not isinstance(arguments, dict):
 
 **追问与边界**　当前引擎没有在这里执行完整 JSON Schema 校验。可在调用前增加字段类型、枚举、额外参数检查，并对敏感写入增加审批及幂等键。现场可演示未知工具、数组参数和错误返回类型。
 
-延伸阅读 · [registry.py](../agent-harness/src/agent_harness/tools/registry.py)
+延伸阅读 · [registry.py](../local-harness/src/agent_harness/tools/registry.py)
 
 <a id="q7"></a>
 
@@ -1686,7 +1686,7 @@ if not isinstance(arguments, dict):
 
 **现场回答**　Tool 是可以调用的具体能力，比如查询磁盘空间。Skill 是针对一类任务整理的步骤、适用条件、约束和验收方法。以 Java 修复为例，Skill 说明怎样定位模块和验证兼容性，搜索、读文件、运行测试由受控工具完成。
 
-**核心源码**　[create_default_registry · bootstrap.py L11–22](../agent-harness/src/agent_harness/tools/bootstrap.py#L11-L22)
+**核心源码**　[create_default_registry · bootstrap.py L11–22](../local-harness/src/agent_harness/tools/bootstrap.py#L11-L22)
 
 ```python
 registry.register(
@@ -1956,7 +1956,7 @@ except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, In
 
 **现场回答**　从有清晰验收标准的历史 Issue 和 PR 取题。用修复前快照作为起点，只给 Agent 原始问题和允许的工具。由验收器持有隐藏测试，先证明旧代码可复现失败、参考修复能通过、旧功能仍然正常。
 
-**核心源码**　[EvaluationCase · models.py L33–42](../agent-harness/src/agent_harness/evaluation/models.py#L33-L42)
+**核心源码**　[EvaluationCase · models.py L33–42](../local-harness/src/agent_harness/evaluation/models.py#L33-L42)
 
 ```python
 class EvaluationCase:
@@ -1974,7 +1974,7 @@ class EvaluationCase:
 
 **追问与边界**　避免把修复提交、隐藏测试或可访问答案的 Git 历史放进工作区。按仓库和时间划分开发集与保留集。当前离线判分器、Runner 和指标计算仍留有 NotImplementedError，实际仓库跑分不能提前承诺。
 
-延伸阅读 · [evaluator.py](../agent-harness/src/agent_harness/evaluation/evaluator.py)
+延伸阅读 · [evaluator.py](../local-harness/src/agent_harness/evaluation/evaluator.py)
 
 <a id="q17"></a>
 
@@ -1982,7 +1982,7 @@ class EvaluationCase:
 
 **现场回答**　先固定题集版本、仓库基线、模型路由、工具权限、执行预算和验收器。只替换一个变量，例如 Prompt 内容哈希。随机交错运行 A/B，每次独立会话和工作区，以 case_id 对齐结果。
 
-**核心源码**　[Metrics 指标契约 · metrics.py L12–20](../agent-harness/src/agent_harness/evaluation/metrics.py#L12-L20)
+**核心源码**　[Metrics 指标契约 · metrics.py L12–20](../local-harness/src/agent_harness/evaluation/metrics.py#L12-L20)
 
 ```python
 complete_cases: int                  # 应完成任务数，每题只计一次。
@@ -1999,7 +1999,7 @@ cost_per_success: Decimal | None      # 完成题全部尝试费用 / 最终通�
 
 **追问与边界**　对比旧过新败和旧败新过的逐题清单，关键越权回归需暂停发布。小样本先复测波动题，按题汇总多次尝试，避免把同一任务的重复采样当成独立任务。当前片段是目标字段定义，计算器尚未完成。
 
-延伸阅读 · [runner.py](../agent-harness/src/agent_harness/evaluation/runner.py)
+延伸阅读 · [runner.py](../local-harness/src/agent_harness/evaluation/runner.py)
 
 <a id="q18"></a>
 
@@ -2104,7 +2104,7 @@ def _claim_one(self, worker: str) -> ClaimedStep | WorkerOutcome:
 从仓库根目录运行。需要已配置的项目虚拟环境和 SDK 依赖。以下是本次整理时跑过的命令。
 
 ```bash
-(cd agent-harness && ../.venv/bin/python -m unittest tests.engine.test_engine)
+(cd local-harness && ../.venv/bin/python -m unittest tests.engine.test_engine)
 (cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_automated_delivery tests.workflow.test_workflow_lease tests.workflow.test_worker_recovery tests.api.test_task_cost tests.api.test_turn_messages)
 ```
 
@@ -2116,6 +2116,6 @@ def _claim_one(self, worker: str) -> ClaimedStep | WorkerOutcome:
 
 **三分钟演示。** 打开[故障注入测试](../agent-workflow/tests/workflow/test_automated_delivery.py#L174)，先让面试官预测第二次 POST 的风险。再切到[交付分支](#q12)，展示如何回读。最后打开[错误 SHA 测试](../agent-workflow/tests/workflow/test_automated_delivery.py#L298)，解释为什么远端已有 PR 依然可能停止。分开演示用例，避免将模拟 GitHub 响应描述成线上成功案例。
 
-**全栈追问。** 顺着 [Dialogs.tsx](../agent-web/src/Dialogs.tsx) → [接口契约](../agent-web/src/contracts.ts) → [FastAPI](../agent-workflow/src/agent_workflow/api/main.py) → [计费汇总](../agent-workflow/src/agent_workflow/metering/report.py) 讲一次成本查询。用[接口测试](../agent-workflow/tests/api/test_task_cost.py)说明零费用、无记录、只有部分报价为何必须分别显示。
+**全栈追问。** 顺着 [Dialogs.tsx](../agent-workflow-web/src/Dialogs.tsx) → [接口契约](../agent-workflow-web/src/contracts.ts) → [FastAPI](../agent-workflow/src/agent_workflow/api/main.py) → [计费汇总](../agent-workflow/src/agent_workflow/metering/report.py) 讲一次成本查询。用[接口测试](../agent-workflow/tests/api/test_task_cost.py)说明零费用、无记录、只有部分报价为何必须分别显示。
 
-**继续学习。** [自动交付原理](../agent-workflow/docs/automated-development.md) · [执行日志与恢复](../agent-workflow/docs/execution-journal.md) · [评测练习](../agent-harness/docs/evaluation.md) · [链路追踪与回归设计](../agent-harness/docs/agent-tracing-evaluation-regression.md) · [返回题目目录](#part2)
+**继续学习。** [自动交付原理](../agent-workflow/docs/automated-development.md) · [执行日志与恢复](../agent-workflow/docs/execution-journal.md) · [评测练习](../local-harness/docs/evaluation.md) · [链路追踪与回归设计](../local-harness/docs/agent-tracing-evaluation-regression.md) · [返回题目目录](#part2)

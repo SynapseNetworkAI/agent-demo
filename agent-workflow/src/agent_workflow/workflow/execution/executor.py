@@ -1,22 +1,26 @@
-"""在 Workflow 与自研 SDK 之间转换输入和结果。"""
+"""所有供应商共用的执行器。应用负责租约、执行凭据和独立核验 Git 产物。"""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-if TYPE_CHECKING:
-    from agent_harness import AgentHarness
+from agent_harness_sdk.contracts import AgentClient, Invocation, SessionScope
+from agent_harness_sdk.errors import CallError, Failure, FailureKind, SessionError, SetupError
+from agent_harness_sdk.metering import UsageBatch, UsageRecorder
+from agent_harness_sdk.telemetry import observe_usage
 
-    # 日志由启动入口注入。导入执行协议时无需加载 SQLite 实现。
+from ..domain.entities import (
+    AttemptErrorCode, AttemptFailure, AttemptStatus, Candidate, WorkflowRun, WorkflowStep,
+)
+from ..domain.errors import ConfigurationError, HarnessFailure
+from .contracts import AgentResult, AttemptInterrupted, HealthCheckResult
+
+if TYPE_CHECKING:
     from ..persistence.turn_store import ExecutionJournal
 
-from ...adapters.usage import observe_usage
-from ...metering import UsageBatch, UsageRecorder
-from ..domain.entities import AttemptErrorCode, Candidate, WorkflowRun, WorkflowStep
-from ..domain.errors import ConfigurationError, ExecutionInterrupted
-from .contracts import AgentResult, AttemptInterrupted, HealthCheckResult
-from .health import check_model_service
+logger = logging.getLogger(__name__)
 
 
 class CandidateReader(Protocol):
@@ -71,7 +75,7 @@ def verified_candidate(reader: CandidateReader | None, run: WorkflowRun, step: W
 def confirm_result(executor: JournaledExecutor, run: WorkflowRun, step: WorkflowStep, invocation: str, *,
                    session_id: str, answer: str, clock: Callable[[], int],
                    turn_id: str | None = None, external_turn: int | None = None) -> AgentResult:
-    """两种 SDK 共用同一条成功路径。先在事务外核对 Git，再一次提交轮次、会话与引用。"""
+    """所有会话后端共用同一条成功路径。先在事务外核对 Git，再一次提交轮次、会话与引用。"""
     candidate = None
     try:
         workspace = getattr(executor, "workspace", None)
@@ -89,25 +93,20 @@ def confirm_result(executor: JournaledExecutor, run: WorkflowRun, step: Workflow
     return AgentResult(turn_id=confirmed, answer=answer, candidate=candidate)
 
 
-def interrupted_input(invocation: str, provider: str, exc: Exception) -> AttemptInterrupted:
-    """发送后失联不能证明工具没有执行。只传递异常类型，禁止把 SDK 原始响应写进看板。"""
-    reason = exc.__cause__ or exc
-    if isinstance(reason, TimeoutError):
-        code = AttemptErrorCode.TIMEOUT
-    elif isinstance(reason, OSError):
-        code = AttemptErrorCode.DISCONNECTED
-    else:
-        code = AttemptErrorCode.INTERRUPTED
-    return AttemptInterrupted.unknown(
-        invocation, f"{provider} 调用中断，原因类型={type(reason).__name__}，请核对执行记录", code=code,
+def attempt_failure(failure: Failure) -> AttemptFailure:
+    """公共层只描述事实。只有明确的首步拒绝可以标记 FAILED，是否再试由工作流决定。"""
+    return AttemptFailure(
+        status=AttemptStatus.FAILED if failure.kind is FailureKind.REJECTED else AttemptStatus.UNKNOWN,
+        error_code=AttemptErrorCode(failure.kind.value), error_message=failure.message,
+        finish_reason=failure.finish_reason,
     )
 
 
 @dataclass(frozen=True, kw_only=True)
-class EngineAgentExecutor:
-    """本地 SDK 适配器。这里读取自研配置和运行结果，Worker 只依赖 AgentExecutor。"""
+class HarnessExecutor:
+    """每个 Worker 持有一个无会话状态的客户端。每次领取只替换隔离工作树与候选读取器。"""
 
-    harness: "AgentHarness"
+    client: AgentClient
     journal: "ExecutionJournal"
     now_ms: Callable[[], int]
     workspace: Path | None = None
@@ -115,78 +114,54 @@ class EngineAgentExecutor:
     recorder: UsageRecorder | None = None
 
     def initialize(self) -> None:
-        """由自研 SDK 确认会话可以跨进程恢复，并与 Workflow 的数据库分开。"""
         try:
-            self.harness.require_persistence(separate_from=self.journal.path)
-        except ValueError as exc:
-            raise ConfigurationError("自研 Harness 需要开启 SQLite 自动保存，并与工作流使用独立数据库") from exc
+            self.client.initialize(separate_from=self.journal.path)
+        except SetupError as exc:
+            raise ConfigurationError(str(exc)) from exc
 
     def health_check(self) -> HealthCheckResult:
-        """沿用自研 SDK 已加载的配置，不重新读取 TOML，不执行 decide 或工具。"""
-        settings = self.harness.settings
-        if not settings.session.database.is_file():
-            return HealthCheckResult(False, "自研会话库不存在，请先离线初始化")
-        if self.harness.model is not None:
-            # 手写或离线模型由调用方直接注入，不能转而探测 TOML 里配置的付费服务。
-            return HealthCheckResult(True, "会话库存在，已注入模型，跳过外部模型探测")
-        config = settings.model
-        if config.provider == "openai":
-            # 当前项目保留了 OpenAIModel.decide 手写入口，避免领取后才失败。
-            return HealthCheckResult(False, "自研 OpenAI 适配器的模型调用尚未实现")
-        return check_model_service(base_url=config.base_url, api_key_env=config.api_key_env,
-                                   model=config.model, timeout=config.timeout)
+        probe = self.client.health_check()
+        return HealthCheckResult(probe.healthy, probe.message, probe.retryable, probe.probe_trace)
 
     def close(self) -> None:
-        """自研 SDK 在每轮执行结束时已释放连接，当前不持有长期资源。"""
+        """每次 open 的 with 负责释放资源，执行器不跨任务保留会话。"""
 
     def execute(self, run: WorkflowRun, step: WorkflowStep, *, prompt: str) -> AgentResult:
-        """首次让 SDK 生成编号，后续只使用绑定的编号恢复，失败时不改用新会话。"""
-        from agent_harness import FinishReason, HarnessError
-
-        if not prompt.strip() or step.run_id != run.run_id:
-            raise ValueError("输入为空或步骤不属于当前任务")
+        if run.harness_profile != self.client.profile or step.run_id != run.run_id:
+            raise ValueError("任务与执行配置或步骤不匹配")
+        self.client.validate_input(prompt)
         try:
-            if run.external_session_id is None:
-                session = self.harness.start_session(workspace=self.workspace)
-            else:
-                session = self.harness.resume_session(run.external_session_id, workspace=self.workspace)
-        except (HarnessError, TimeoutError, OSError) as exc:
-            # 尚未登记调用，没有 invocation_id，只能报告步骤级中断。
-            reason = type(exc.__cause__ or exc).__name__
-            raise ExecutionInterrupted(f"自研 Agent 调用中断，原因类型={reason}，请核对执行记录") from exc
+            return self._run(run, step, prompt)
+        except SessionError as exc:
+            # 尚未发送输入。不能伪造一个本轮调用编号或在恢复失败后改用新会话。
+            raise HarnessFailure(str(exc)) from exc
 
-        invocation = self.journal.begin(run, step, session.id, prompt, self.now_ms)
-        self.journal.check_before_input(run, step, self.now_ms)
-        try:
-            result = session.run(prompt)
-        except (HarnessError, TimeoutError, OSError) as exc:
-            raise interrupted_input(invocation, "自研 Agent", exc) from exc
+    def _record(self, invocation: str, usage: UsageBatch | None) -> None:
+        if self.recorder is not None and usage is not None:
+            observe_usage(self.recorder, invocation, lambda: usage, logger=logger)
 
-        if result.session_id != session.id:
-            raise AttemptInterrupted.unknown(invocation, "自研 SDK 返回的会话编号与当前句柄不符")
-        # 已确认回执归属。即使本轮随后因超时或步数限制中止，已知用量仍有价值。
-        if self.recorder is not None:
-            from ...adapters.usage.local import LocalTurn, LocalUsageAdapter
-
-            def collect() -> UsageBatch:
-                config = self.harness.settings.model
-                source = LocalTurn(provider=config.provider, model=config.model,
-                                   at_ms=self.now_ms(), result=result)
-                return LocalUsageAdapter().extract(source, invocation_id=invocation)
-
-            observe_usage(self.recorder, invocation, collect)
-        if result.finish_reason is not FinishReason.COMPLETED:
-            reason = result.finish_reason.value if isinstance(result.finish_reason, FinishReason) else "unknown"
-            code = AttemptErrorCode.TIMEOUT if reason == "timeout" else AttemptErrorCode.INTERRUPTED
-            raise AttemptInterrupted.unknown(invocation, f"自研 Agent 未完成，结束原因={reason}",
-                                             code=code, finish_reason=reason)
-        if not result.turn_id or not result.turn_id.strip():
-            raise AttemptInterrupted.unknown(invocation, "自研 SDK 缺少有效的轮次编号")
-        if not result.final_response or not result.final_response.strip():
-            raise AttemptInterrupted.unknown(invocation, "自研 Agent 最终回答为空")
-
-        # SDK 已确认会话保存成功。工作流只写自己的映射和执行凭据，不读取 SDK 消息表。
-        return confirm_result(
-            self, run, step, invocation, session_id=result.session_id, turn_id=result.turn_id,
-            answer=result.final_response, clock=self.now_ms,
-        )
+    def _run(self, run: WorkflowRun, step: WorkflowStep, prompt: str) -> AgentResult:
+        scope = SessionScope(run.session_id, self.workspace)
+        with self.client.open(scope=scope, external_session_id=run.external_session_id) as session:
+            # 打开运行时可能很慢。此时还未发送业务输入，取得真实会话号后再登记本次尝试。
+            session_id = session.external_session_id
+            invocation = self.journal.begin(run, step, session_id, prompt, self.now_ms)
+            call = Invocation(trace_id=run.session_id, invocation_id=invocation,
+                              profile=self.client.profile, timeout_ms=self.client.timeout_ms)
+            # 紧邻发送复查 owner、epoch、截止时间和绑定。失败时原异常直接交给调度器。
+            self.journal.check_before_input(run, step, self.now_ms)
+            try:
+                result = session.run(call, prompt=prompt)
+            except CallError as exc:
+                self._record(invocation, exc.usage)
+                raise AttemptInterrupted(invocation, attempt_failure(exc.failure)) from (exc.__cause__ or exc)
+            if result.external_session_id != session_id:
+                raise AttemptInterrupted.unknown(invocation, "回执会话编号与当前句柄不符")
+            self._record(invocation, result.usage)
+            if not result.text.strip():
+                raise AttemptInterrupted.unknown(invocation, "最终回答为空")
+            # 只有执行器可以确认工作区提交。模型输出的 SHA 和自然语言不能充当交付证据。
+            return confirm_result(
+                self, run, step, invocation, session_id=session_id, answer=result.text, clock=self.now_ms,
+                turn_id=result.external_turn_id, external_turn=result.external_turn,
+            )

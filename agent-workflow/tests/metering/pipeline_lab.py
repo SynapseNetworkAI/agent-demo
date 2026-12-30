@@ -1,10 +1,8 @@
 """13.4 用真实执行日志和 SQLite 验证计量端到端流程。"""
 
-from agent_workflow.adapters.usage.deepseek import DeepSeekTurn, DeepSeekUsageAdapter
-from agent_workflow.metering import (
-    CostCalculator, Coverage, Money, SQLiteUsageStore, TaskCostReporter, UsageRecorder,
-    VersionedPriceCatalog,
-)
+from agent_harness_sdk.metering.deepseek import DeepSeekTurn, DeepSeekUsageAdapter
+from agent_harness_sdk.metering import CostCalculator, Money, UsageRecorder, VersionedPriceCatalog
+from agent_workflow.metering import Coverage, SQLiteUsageStore, TaskCostReporter
 from tests.metering.fixtures import RULE
 from tests.metering.usage_lab import message
 from tests.workflow.test_execution_journal import JournalFixture

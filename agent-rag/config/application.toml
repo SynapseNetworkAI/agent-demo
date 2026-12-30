@@ -1,0 +1,40 @@
+# 本文件只放实验参数。相对路径以 agent-rag 项目根目录为准。
+[corpus]
+manifest = "examples/sources.csv"
+questions = "examples/questions.csv"
+snapshot = "lab-v1"
+
+[chunk]
+# 首个练习按 Unicode 码点计数。接入模型后需要再检查 Token 限制。
+size = 240
+overlap = 40
+
+[embedding]
+# 本地 BGE 模型目录，包含 config.json、分词器文件和 model.safetensors。
+# 相对路径从 agent-rag 根目录解析，也支持绝对路径和 ~/。不要填单个文件名。
+model_dir = "data/models/bge-small-zh-v1.5"
+# 一次前向计算处理的文本条数。内存不足时调小，不影响每条向量的维度。
+batch_size = 16
+
+[retrieval]
+top_k = 3
+candidates = 10
+rrf_k = 60
+
+[agent]
+# 只允许选择下方文本配置。运行 check 不会访问模型服务。
+profile = "rag_readonly"
+max_searches = 2
+timeout_ms = 15000
+
+# 生成侧通过公共 SDK 请求兼容 Chat Completions 的服务，不会启动开发 Agent 或终端。
+# 切换服务时新增同结构的配置，并修改 agent.profile。这里只保存密钥环境变量名。
+[harness.text.rag_readonly]
+provider = "deepseek-official"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+max_tokens = 1024
+
+[metering]
+catalog = "deepseek-v1"

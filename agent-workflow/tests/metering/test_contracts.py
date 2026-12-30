@@ -5,9 +5,8 @@ from dataclasses import FrozenInstanceError, replace
 from unittest.mock import create_autospec
 
 from agent_workflow.db_time import db_time
-from agent_workflow.metering import (
-    AttemptUsage, Coverage, Granularity, PriceCatalog, UsageAdapter, UsageStore,
-)
+from agent_harness_sdk.metering import Granularity, PriceCatalog, UsageAdapter
+from agent_workflow.metering import AttemptUsage, Coverage, TaskUsageReader
 from agent_workflow.workflow.domain.entities import AttemptStatus, StepPurpose
 from tests.metering.fixtures import BATCH, CALL, PRICE
 
@@ -55,4 +54,4 @@ class MeteringContracts(unittest.TestCase):
         with self.assertRaises(TypeError):
             create_autospec(PriceCatalog, instance=True).resolve(provider="demo", model="flash")
         with self.assertRaises(TypeError):
-            create_autospec(UsageStore, instance=True).load_task()
+            create_autospec(TaskUsageReader, instance=True).load_task()

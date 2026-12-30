@@ -1,6 +1,6 @@
 # 从看板到 Agent Loop · 跟着一张任务卡读懂 Worker 和状态机
 
-[项目首页](../../agent-harness/README.md) · [状态流转图](python-agent/02-workflow.md#task05) · [第 06 题领取练习](workflow-claim.md) · [Worker 详细设计](workflow-worker.md)
+[项目首页](../../local-harness/README.md) · [状态流转图](python-agent/02-workflow.md#task05) · [第 06 题领取练习](workflow-claim.md) · [Worker 详细设计](workflow-worker.md)
 
 > 本文示例以 `local_v1` 的自研循环为主。默认的 `ds_v1` 请先参阅[真实 SDK 调试](next-steps.md)。
 
@@ -27,7 +27,7 @@ flowchart TD
     Tx -->|修复或接管| Commit
     Commit --> Get["get 重读并核验租约"]
     Get -->|租约有效| Work["_process · 按步骤分派"]
-    Work -->|EXECUTE| Engine["EngineAgentExecutor<br/>通过 SDK 调用 engine.run"]
+    Work -->|EXECUTE| Engine["HarnessExecutor<br/>通过 SDK 调用 engine.run"]
     Work -.->|VERIFY| Check["Verifier 独立验收"]
 ```
 
@@ -66,7 +66,7 @@ flowchart TD
         │   ├── store.claim()              返回租约 Lease，竞争失败则停止
         │   └── store.get()                领取提交后，重读快照并核对票据
         ├── _process()                     在写事务外处理，长任务需要续租
-        │   ├── EXECUTE → _execute() → EngineAgentExecutor.execute() → HarnessSession.run() → engine.run()
+        │   ├── EXECUTE → _execute() → HarnessExecutor.execute() → HarnessSession.run() → engine.run()
         │   └── VERIFY  → _verify()  → Verifier.verify()
         └── store.finish()                 保存本步结果，必要时登记下一步
 ```
@@ -146,7 +146,7 @@ sequenceDiagram
 
 ### engine.run 在哪一层？
 
-[EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) 首次让 SDK 创建会话，后续只用 `external_session_id` 恢复。`s17` 是 Workflow 的追踪号，示例里的 SDK 句柄编号为 `sdk-90`。按[执行时序](workflow-process.md#harness)跟到 `session.run(prompt)`，从这里开始才会进入引擎。这里有两层循环。
+[HarnessExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) 首次让 SDK 创建会话，后续只用 `external_session_id` 恢复。`s17` 是 Workflow 的追踪号，示例里的 SDK 句柄编号为 `sdk-90`。按[执行时序](workflow-process.md#harness)跟到 `session.run(prompt)`，从这里开始才会进入引擎。这里有两层循环。
 
 
 | 循环 | 每次处理的单位 | 什么时候结束这一次？ |

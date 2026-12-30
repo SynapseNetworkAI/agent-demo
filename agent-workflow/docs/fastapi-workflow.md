@@ -2,7 +2,7 @@
 
 > 本文沿自研 `local_v1` 路径讲解。默认 `ds_v1` 由官方 SDK 执行，见[当前运行路线](next-steps.md)和[部署说明](../README.md)。
 
-[项目首页](../../agent-harness/README.md) · [前端现状](../../agent-web/docs/architecture.md) · [状态机练习](python-agent/02-workflow.md#task05) · [完整离线回放](python-agent/replay.md)
+[项目首页](../../local-harness/README.md) · [前端现状](../../agent-workflow-web/docs/architecture.md) · [状态机练习](python-agent/02-workflow.md#task05) · [完整离线回放](python-agent/replay.md)
 
 **第一版约定一张卡片对应一个工作流实例，独占一个主 Session。** 看板的 `Task.id` 就是 `run_id`。工作流决定下一步做什么，会话保存 Agent 说过什么。一次用户提交可能引起多轮模型执行，也可能在执行前就中断。
 
@@ -26,7 +26,7 @@
 | 人工批准 B | WAITING_APPROVAL → DELIVERING | 无，审批是用户动作 | s17 | 空 | 决定绑定 B、R2、审批人和版本 |
 | 远端核对成功 | DELIVERING → READY | deliver-1 | s17 | 空 | 草稿编号和对应提交，未合并 |
 
-`s17`、`t1`、`A` 是简写。每次调用 [engine.run](../../agent-harness/src/agent_harness/engine.py) 都在内部生成新的 `turn_id`。同一轮可以有多次 `model.decide` 和多组 `call_id`。例如首轮读取和编辑各用一次工具，可得到下列记录。
+`s17`、`t1`、`A` 是简写。每次调用 [engine.run](../../local-harness/src/agent_harness/engine.py) 都在内部生成新的 `turn_id`。同一轮可以有多次 `model.decide` 和多组 `call_id`。例如首轮读取和编辑各用一次工具，可得到下列记录。
 
 ```text
 run_id = 17                            工作流与看板的共同标识
@@ -63,9 +63,9 @@ run_id = 17                            工作流与看板的共同标识
 
 ```mermaid
 flowchart LR
-    UI["agent-web 看板"] -->|提交、查询、审批| API["FastAPI 路由与 Pydantic"]
-    API --> S["TaskService 应用服务"]
-    S --> Store["WorkflowStore"]
+    UI["agent-workflow-web 看板"] -->|提交、查询、审批| API["FastAPI 路由与 Pydantic"]
+    API --> S["LocalTaskBoard 应用服务"]
+    S --> Store["SQLiteTaskStore"]
     Store <--> DB[("workflow.sqlite3 任务、步骤与事件")]
     W["WorkflowRunner.run_once"] -->|领取与完成| Store
     Store -->|校验事件| ST["transition 纯状态机"]
@@ -90,16 +90,16 @@ flowchart LR
 | --- | --- |
 | [api/main.py](../src/agent_workflow/api/main.py) | 路由注入本机用户和看板服务，任务提交、列表、详情和事件已接通 |
 | [api/schemas.py](../src/agent_workflow/api/schemas.py) | Pydantic 对象描述 JSON。`CreateTask` 管输入，`TaskCard`、`TaskDetail` 管信息展示 |
-| [api/service.py](../src/agent_workflow/api/service.py) | [LocalTaskBoard](../src/agent_workflow/api/board.py) 实现 TaskBoard 协议，TaskService 预留后续审批等能力 |
+| [api/service.py](../src/agent_workflow/api/service.py) | [LocalTaskBoard](../src/agent_workflow/api/board.py) 实现 `TaskBoard` 协议，人工审批与手动核对路由仍返回 501 |
 | [workflow/domain/entities.py](../src/agent_workflow/workflow/domain/entities.py) | 冻结的 dataclass 和枚举，用来传递领域数据。这里没有数据库连接或 HTTP 依赖 |
-| [workflow/domain/store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkflowStore` 协议与 `Lease`、`RunSnapshot`、`StepResult`。[SQLiteTaskStore](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 已提供任务登记与读取，领取和完成步骤留作练习 |
+| [workflow/domain/store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkerStore` 协议与 `Lease`、`RunSnapshot`、`StepResult`。[SQLiteTaskStore](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 提供任务登记与读取，[SQLiteWorkerStore](../src/agent_workflow/workflow/persistence/sqlite_worker.py) 负责领取、续租和提交结果 |
 | [workflow/domain/state.py](../src/agent_workflow/workflow/domain/state.py) | 已有第 05 题。`transition` 根据当前状态、事实事件和预算决定单步迁移 |
 | [workflow/execution/contracts.py](../src/agent_workflow/workflow/execution/contracts.py) | 定义 `WorkflowRunner`、`AgentExecutor`、`Verifier` 与后续交付协议 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | 装配依赖。[PollingWorker](../src/agent_workflow/workflow/scheduling/polling.py) 管外层轮询，[DefaultWorkflowRunner.run_once](../src/agent_workflow/workflow/scheduling/runner.py) 一次处理一步 |
 | [workflow/persistence/sqlite_worker.py](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | 领取与完成分别使用短事务，在事务中核对票据并调用状态机 |
-| [workflow/execution/executor.py](../src/agent_workflow/workflow/execution/executor.py) | `EngineAgentExecutor` 调用 SDK，再核对可选候选 |
-| [harness/session.py](../../agent-harness/src/agent_harness/harness/session.py) | `HarnessSession` 组装引擎参数，核对真实轮次，按配置保存会话 |
-| [engine.py](../../agent-harness/src/agent_harness/engine.py) | 继续复用 `run` 同步循环。引擎不需要了解卡片、审批或 PR |
+| [workflow/execution/executor.py](../src/agent_workflow/workflow/execution/executor.py) | `HarnessExecutor` 调用 SDK，再核对可选候选 |
+| [harness/session.py](../../local-harness/src/agent_harness/harness/session.py) | `HarnessSession` 组装引擎参数，核对真实轮次，按配置保存会话 |
+| [engine.py](../../local-harness/src/agent_harness/engine.py) | 继续复用 `run` 同步循环。引擎不需要了解卡片、审批或 PR |
 
 `Protocol` 只声明调用方可依赖的方法。你可以先写满足签名的内存测试替身，再写 SQLite 实现。不要实例化协议本身。`dataclass` 负责保存数据，`BaseModel` 在 HTTP 边界校验格式，数据库约束负责最后一层数据关系。
 
@@ -108,8 +108,8 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant UI as 看板
-    participant A as FastAPI 与 TaskService
-    participant DB as WorkflowStore
+    participant A as FastAPI 与 LocalTaskBoard
+    participant DB as SQLite 任务库
     participant W as Worker
     participant E as AgentExecutor 与引擎
     participant V as 独立验收器
@@ -188,7 +188,7 @@ sequenceDiagram
 
 1. [find_turn](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) 在同一条 SQL 中关联工单、执行步骤和已完成的调用。核对提交人、轮次、配置和代次。若旧成功已被新 Worker 采纳，用 `adopted_epoch` 核对步骤，仍按原 `epoch` 查找工作区来源。
 2. [消息读取器](../src/agent_workflow/adapters/messages.py) 按这次执行的 `harness_profile` 选取存储。开发和写测试可能各自从第 1 轮开始，必须使用对应记录的 `sdk_session_id`。工单最新的 `external_session_id` 无法代表过往的每个步骤。
-3. `local_v1` 通过 [AgentHarness.read_turn](../../agent-harness/src/agent_harness/harness/sdk.py) 只读查询自研会话库，保留原始消息位置。`ds_v1` 从 [DeepSeek v4 归档](../src/agent_workflow/adapters/deepseek_archive.py) 按 `external_turn` 定位完整的 `turn/start` 和 `turn/end`，以归档中的顺序作为位置。过滤后的序号可以不连续。
+3. `local_v1` 通过 [AgentHarness.read_turn](../../local-harness/src/agent_harness/harness/sdk.py) 只读查询自研会话库，保留原始消息位置。`ds_v1` 从 [DeepSeek v4 归档](../src/agent_workflow/adapters/deepseek_archive.py) 按 `external_turn` 定位完整的 `turn/start` 和 `turn/end`，以归档中的顺序作为位置。过滤后的序号可以不连续。
 4. 普通对话每条最多预览 2,000 个字符。工具请求的 `text` 展示参数，工具返回的 `text` 展示输出，保留换行和末尾信息，通过 `call_id` 配对。`local_v1` 读取时传入 `include_tool_text=True`，`ds_v1` 读取 `tool/call` 的 `arguments` 和 `tool/result` 的文本内容。服务端遮盖常见凭据，将工具文本中的用户主目录缩写为 `~`。系统提醒、推理块、图片与 SDK 回放元数据不进入响应。
 
 | 返回值 | 含义 |
@@ -231,7 +231,7 @@ DeepSeek 模式要求 API 能读取 Worker 的 `<data_root>/dsh/` 并可执行 `
 {"request_id": "retry-17-1", "expected_version": 3}
 ```
 
-成功返回 `202` 和版本 4。工单保持在执行阶段，原步骤变为 `PENDING`，卡片回到「待执行」。自动和手动重试共用相同的 Worker 领取与登记路径。详见[五列分组和重试流程图](../../agent-web/docs/features.md)。浏览器刷新详情和时间线，Worker 下次才会执行模型预检。模型配置修正后重启使用该配置的进程。无须重新创建任务。
+成功返回 `202` 和版本 4。工单保持在执行阶段，原步骤变为 `PENDING`，卡片回到「待执行」。自动和手动重试共用相同的 Worker 领取与登记路径。详见[五列分组和重试流程图](../../agent-workflow-web/docs/features.md)。浏览器刷新详情和时间线，Worker 下次才会执行模型预检。模型配置修正后重启使用该配置的进程。无须重新创建任务。
 
 | 情况 | HTTP 结果 |
 | --- | --- |
@@ -282,14 +282,14 @@ flowchart TD
 
 ### 前端已如何接入
 
-- [TaskApi 与 PythonTaskApi](../../agent-web/src/data.ts) 通过 Vite 同源代理访问 Python 服务。请求与响应的类型和运行时校验见 [contracts.ts](../../agent-web/src/contracts.ts)。
-- [Task 和 TaskDetail](../../agent-web/src/domain.ts) 复用任务编号、状态、角色与动作规则。用户提交表单不能指定任务状态、审批人或会话编号。
-- [看板](../../agent-web/src/main.tsx) 每 15 秒重读卡片，[详情弹窗](../../agent-web/src/Dialogs.tsx) 每 8 秒重读详情，事件序号变化后刷新时间线。展示已确认的步骤，不在前端推演工作流。
+- [TaskApi 与 PythonTaskApi](../../agent-workflow-web/src/data.ts) 通过 Vite 同源代理访问 Python 服务。请求与响应的类型和运行时校验见 [contracts.ts](../../agent-workflow-web/src/contracts.ts)。
+- [Task 和 TaskDetail](../../agent-workflow-web/src/domain.ts) 复用任务编号、状态、角色与动作规则。用户提交表单不能指定任务状态、审批人或会话编号。
+- [看板](../../agent-workflow-web/src/main.tsx) 每 15 秒重读卡片，[详情弹窗](../../agent-workflow-web/src/Dialogs.tsx) 每 8 秒重读详情，事件序号变化后刷新时间线。展示已确认的步骤，不在前端推演工作流。
 - 后端尚未开放审批，`allowed_actions` 为空。真正接入后，前端仍需依据用户看到的版本、完整候选 SHA 和报告编号发送命令。凭证与原始模型响应只留在后端。
 
 ## 5. SQLite 数据模型
 
-[工作流 SQL](../sql/schema.sql) 管理 9 张业务表。模型用量通过 `invocation_id` 直接关联执行日志。Worker 采集后，命令行和任务详情读取[同一份费用报告](metering.md)。[Harness SQL](../../agent-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
+[工作流 SQL](../sql/schema.sql) 管理 9 张业务表。模型用量通过 `invocation_id` 直接关联执行日志。Worker 采集后，命令行和任务详情读取[同一份费用报告](metering.md)。[Harness SQL](../../local-harness/sql/schema.sql) 管理 3 张会话表。工作流不直接打开 SDK 数据库。自研 SDK 的 `sessions.session_id` 对应 `workflow_runs.external_session_id`，两个库没有跨库外键。工作流凭 `workflow_agent_turns` 确认本步骤的实绩，中途失败先核查 STARTED 记录。
 
 ```mermaid
 erDiagram

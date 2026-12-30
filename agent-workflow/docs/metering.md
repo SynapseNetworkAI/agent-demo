@@ -1,8 +1,8 @@
 # 第 13 题 · Workflow 单任务用量和费用
 
-[学习进度](python-agent-plan.md) · [DeepSeek 真实事件](deepseek-usage.md) · [执行日志](execution-journal.md) · [完整实现](../src/agent_workflow/metering/) · [回归测试](../tests/metering/)
+[学习进度](python-agent-plan.md) · [DeepSeek 真实事件](deepseek-usage.md) · [执行日志](execution-journal.md) · [任务存储与报告](../src/agent_workflow/metering/) · [公共计量](../../agent-harness/src/agent_harness_sdk/metering/) · [共享设计](../../agent-harness/docs/architecture.md) · [回归测试](../tests/metering/)
 
-**13.1～13.5 已接通。** 打开[任务详情](../../agent-web/docs/ui-design.md)或运行命令行，可查询开发、写测试、修复及其重试产生的模型用量和估算费用。独立验收调用测试命令，没有模型响应就不创建模型明细。费用只涵盖已观察到的模型 Token。外部工具费、机器和人工成本暂未纳入。
+**13.1～13.5 已接通。** 打开[任务详情](../../agent-workflow-web/docs/ui-design.md)或运行命令行，可查询开发、写测试、修复及其重试产生的模型用量和估算费用。独立验收调用测试命令，没有模型响应就不创建模型明细。费用只涵盖已观察到的模型 Token。外部工具费、机器和人工成本暂未纳入。
 
 ## 1. 怎样读一张任务报告
 
@@ -43,7 +43,7 @@
 | 完整估算 | 所有已登记尝试的用量齐全且已计价，或有证据确认零消耗。实际扣款以供应商账单为准 |
 | 读取失败 | 在费用区点击「重试」只会重读报告，不影响任务状态、业务重试次数或执行记录 |
 
-例如开发步骤有 12,350 Token，估算 0.01235404 CNY，写测试有 15 Token 但尚未计价。两次尝试都已收齐，**用量采集 2 / 2，计价 1 / 2**。按[浏览器测试](../../agent-web/tests/board.spec.ts)的练习费率补齐第二步后，采集仍为 2 / 2，计价升至 2 / 2，完整估算变成 0.01237308 CNY。总量仍为 12,365 Token。
+例如开发步骤有 12,350 Token，估算 0.01235404 CNY，写测试有 15 Token 但尚未计价。两次尝试都已收齐，**用量采集 2 / 2，计价 1 / 2**。按[浏览器测试](../../agent-workflow-web/tests/board.spec.ts)的练习费率补齐第二步后，采集仍为 2 / 2，计价升至 2 / 2，完整估算变成 0.01237308 CNY。总量仍为 12,365 Token。
 
 ```mermaid
 flowchart TD
@@ -81,11 +81,11 @@ sequenceDiagram
     end
 ```
 
-[接口](../src/agent_workflow/api/main.py)与命令行使用同一个报告器。HTTP 将 `cost_amount` 的纳单位整数编码成十进制字符串，防止浏览器丢失精度。命令行仍返回整数。前端只做[格式化](../../agent-web/src/cost.ts)，不会读取 SDK 归档或用当前价目重新计价。弹窗打开期间每 8 秒独立刷新，关闭时取消请求。补价需要后端写入价格快照，仅刷新页面不会给旧任务补价。
+[接口](../src/agent_workflow/api/main.py)与命令行使用同一个报告器。HTTP 将 `cost_amount` 的纳单位整数编码成十进制字符串，防止浏览器丢失精度。命令行仍返回整数。前端只做[格式化](../../agent-workflow-web/src/cost.ts)，不会读取 SDK 归档或用当前价目重新计价。弹窗打开期间每 8 秒独立刷新，关闭时取消请求。补价需要后端写入价格快照，仅刷新页面不会给旧任务补价。
 
 ## 2. 为什么只用两张表
 
-[UsageBatch](../src/agent_workflow/metering/models.py) 是一次写入的 Python 参数，也是读取时恢复的内存对象。它没有独立生命周期。一个已登记的尝试至多有一种计量范围，范围直接保存在执行记录，模型明细通过 `invocation_id` 归属该尝试。
+[UsageBatch](../../agent-harness/src/agent_harness_sdk/metering/models.py) 是一次写入的 Python 参数，也是读取时恢复的内存对象。它没有独立生命周期。一个已登记的尝试至多有一种计量范围，范围直接保存在执行记录，模型明细通过 `invocation_id` 归属该尝试。
 
 ```mermaid
 erDiagram
@@ -143,13 +143,13 @@ ORDER BY t.started_at, t.step_id, t.attempt_no;
 
 ## 3. 一次调用如何进入数据库
 
-[装配入口](../src/agent_workflow/bootstrap.py)为两个执行器注入同样的价格目录、计算器和用量仓储。配置读取和建表相互独立，运行时不修改表结构。
+[装配入口](../src/agent_workflow/bootstrap.py)为统一执行器注入公共价格目录、计算器和工作流用量仓储。配置读取和建表相互独立，运行时不修改表结构。
 
 ```mermaid
 sequenceDiagram
-    participant X as SDK 执行器
+    participant X as HarnessExecutor
     participant J as ExecutionJournal
-    participant M as Harness
+    participant M as 公共 AgentSession
     participant A as UsageAdapter
     participant R as UsageRecorder
     participant D as SQLiteUsageStore
@@ -157,12 +157,12 @@ sequenceDiagram
     J-->>X: invocation_id
     X->>M: 复核租约后发送一次业务输入
     alt 正常返回或返回失败回执
-        M-->>X: result
-        X->>A: 确认会话归属，解析本次用量
+        M->>A: 确认会话归属，解析本次用量
     else DeepSeek 调用中途抛错
-        X->>A: 仅取本次已收到的根会话响应，范围未知
+        M->>A: 仅取本次已收到的根会话响应，范围未知
     end
-    A-->>X: UsageBatch
+    A-->>M: 可归属的 UsageBatch
+    M-->>X: 由 AgentResult 或 CallError 带回用量
     X->>R: record 校验并在事务外计价
     R->>D: save 一次事务
     D->>D: 写执行记录的计量字段和模型明细
@@ -174,9 +174,10 @@ sequenceDiagram
     X->>J: 原业务路径独立确认成功或由 Worker 记录失败
 ```
 
-- [DeepSeek 执行器](../src/agent_workflow/adapters/deepseek.py)正常返回时使用 `result.events`。抛出传输类异常时使用本次通知回调暂存的根会话响应，两种来源只取一种。未确认来源、返回中断或出现子会话时，不能推断完整计量范围。详见[事件字段与去重](deepseek-usage.md)。
-- [自研执行器](../src/agent_workflow/workflow/execution/executor.py)读取 [RunResult.usage](../../agent-harness/src/agent_harness/harness/result.py)，通过 [LocalUsageAdapter](../src/agent_workflow/adapters/usage/local.py)保存整轮总量与输出。三种输入缺少拆分，金额保留未知。没有回执时不推算用量。
-- [异常边界](../src/agent_workflow/adapters/usage/__init__.py)只隔离计量错误。执行确认与费用保存分开提交，进程在两次提交之间中断时可能需要核对原回执。计量缺失不能触发再次调用 Agent。接管已有回执沿用同一尝试，技术重试才使用新的尝试编号。
+- [DeepSeek 适配器](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py)正常返回时使用 `result.events`。抛出传输类异常时使用本次通知回调暂存的根会话响应，两种来源只取一种。未确认来源、返回中断或出现子会话时，不能推断完整计量范围。详见[事件字段与去重](deepseek-usage.md)。
+- [自研适配器](../../agent-harness/src/agent_harness_sdk/providers/local.py)读取 [RunResult.usage](../../local-harness/src/agent_harness/harness/result.py)，通过 [LocalUsageAdapter](../../agent-harness/src/agent_harness_sdk/metering/local.py)保存整轮总量与输出。三种输入缺少拆分，金额保留未知。没有回执时不推算用量。
+- [Codex 适配器](../../agent-harness/src/agent_harness_sdk/providers/codex.py)只把新线程首轮的累计用量计入当前调用。已有线程的历史总量不重复入账，无法核实增量时保持未知。默认 DeepSeek 价目不会给 Codex 套价。
+- [公共计量异常边界](../../agent-harness/src/agent_harness_sdk/telemetry.py)只隔离计量错误。执行确认与费用保存分开提交，进程在两次提交之间中断时可能需要核对原回执。计量缺失不能触发再次调用 Agent。接管已有回执沿用同一尝试，技术重试才使用新的尝试编号。
 
 ## 4. 保存和补录
 
@@ -199,11 +200,11 @@ flowchart TD
 
 [SQLiteUsageStore](../src/agent_workflow/metering/sqlite_store.py) 取得写锁后重新读取状态。两个并发写者重放同一条响应，返回值分别为 1 和 0。未确认条数可补为已知，旧通知不能反向清空该值。未定价行可以补价，已定价行禁止改价。整批发生冲突时，前面写入的明细和范围变更全部撤销。
 
-恢复时用原 `invocation_id` 和原始用量重新调用 [UsageRecorder.record](../src/agent_workflow/metering/recorder.py)，不要重发任务。日志状态、租约与重试预算仍由原工作流管理。报告从所有尝试左连接明细，先按尝试归并再按步骤汇总。相同尝试只计一次，步骤内真实重试的费用全部保留。
+恢复时用原 `invocation_id` 和原始用量重新调用 [UsageRecorder.record](../../agent-harness/src/agent_harness_sdk/metering/recorder.py)，不要重发任务。日志状态、租约与重试预算仍由原工作流管理。报告从所有尝试左连接明细，先按尝试归并再按步骤汇总。相同尝试只计一次，步骤内真实重试的费用全部保留。
 
 ## 5. 计价和时间口径
 
-[application.toml](../config/application.toml) 的 `[[metering.prices]]` 已配置 `deepseek-official` 的两个模型。下表按[官方人民币价目](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)整理，核对日期为 2026-12-27。单位为元 / 百万 Token。
+[application.toml](../config/application.toml) 通过 `catalog = "deepseek-v1"` 选择[公共版本化价目](../../agent-harness/src/agent_harness_sdk/metering/deepseek-v1.toml)，其中配置了 `deepseek-official` 的两个模型。下表按[官方人民币价目](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)整理，核对日期为 2026-12-27。单位为元 / 百万 Token。
 
 | 模型 | 时段 | 缓存命中输入 | 未命中输入 | 输出 |
 | --- | --- | ---: | ---: | ---: |
@@ -214,7 +215,7 @@ flowchart TD
 
 当前项目估价窗口为 `[2026-12-01, 2028-01-01)`，覆盖现有用量和已配置假期。调价时截断旧版本，追加新版本，更新放假日期并重启常驻 Worker。超出窗口或模型不匹配时保留用量，等待有依据的补价。只有匹配的官方 API 路由使用这些价格。事件时间可能与实际计费时刻有差异，优惠、余额和实际扣费以供应商账单为准。
 
-[ModelUsage](../src/agent_workflow/metering/models.py) 的 `created_at` 与 SQLite 均使用东八区时间，例如 `2026-12-26 16:43:19`。按原始事件时间转换到整秒，查价时 `created_at_ms` 还原整秒对应的毫秒数。价目使用相同时间精度。`duration_ms` 仍代表耗时。
+[ModelUsage](../../agent-harness/src/agent_harness_sdk/metering/models.py) 的 `created_at` 与 SQLite 均使用东八区时间，例如 `2026-12-26 16:43:19`。按原始事件时间转换到整秒，查价时 `created_at_ms` 还原整秒对应的毫秒数。价目使用相同时间精度。`duration_ms` 仍代表耗时。
 
 | 收费项 | 样本 Token | 虚构单价，CNY / 百万 Token | 金额，CNY |
 | --- | ---: | ---: | ---: |
@@ -224,7 +225,7 @@ flowchart TD
 | 输出 | 9,046 | 4.00 | 0.036184 |
 | 合计 | 467,479 | | 0.071257 |
 
-同价例子合并手算。实际由 [CostCalculator](../src/agent_workflow/metering/calculator.py) 逐条查价。四项相加后用 Decimal 和 ROUND_HALF_UP 舍入一次，单位为十亿分之一主币。例子合计 71,257,000 纳元，单个缓存命中值 20 纳元。总 Token 不重复计价，币种之间不自动换算。新增价目不会自动覆写历史记录。
+同价例子合并手算。实际由 [CostCalculator](../../agent-harness/src/agent_harness_sdk/metering/calculator.py) 逐条查价。四项相加后用 Decimal 和 ROUND_HALF_UP 舍入一次，单位为十亿分之一主币。例子合计 71,257,000 纳元，单个缓存命中值 20 纳元。总 Token 不重复计价，币种之间不自动换算。新增价目不会自动覆写历史记录。
 
 <a id="reprice"></a>
 

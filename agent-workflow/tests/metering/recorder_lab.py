@@ -6,9 +6,8 @@ from dataclasses import replace
 from threading import Barrier
 from unittest.mock import create_autospec
 
-from agent_workflow.metering import (
-    CostCalculator, Granularity, SQLiteUsageStore, UsageConflict, UsageRecorder, UsageStore,
-)
+from agent_harness_sdk.metering import CostCalculator, Granularity, UsageConflict, UsageRecorder, UsageWriter
+from agent_workflow.metering import SQLiteUsageStore
 from agent_workflow.workflow.domain.entities import AttemptStatus
 from tests.metering.fixtures import BATCH, CALL, PRICE
 from tests.workflow.test_execution_journal import JournalFixture
@@ -16,7 +15,7 @@ from tests.workflow.test_execution_journal import JournalFixture
 
 class RecorderTests(unittest.TestCase):
     def setUp(self):
-        self.store = create_autospec(UsageStore, instance=True)
+        self.store = create_autospec(UsageWriter, instance=True)
         self.calculator = create_autospec(CostCalculator, instance=True)
         self.recorder = UsageRecorder(store=self.store, calculator=self.calculator)
 

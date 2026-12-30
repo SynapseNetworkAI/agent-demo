@@ -14,7 +14,7 @@ cd agent-workflow
 
 查询时将 2 换成目标任务号。用 `usage_status` 检查采集，用 `pricing_status` 检查已知记录的计价情况，再看各币种金额。已配置 DeepSeek 官方分时价。复盘 [AG-4 历史补价](metering.md#reprice)，解释为什么用量采集一直为 2 / 2，计价从 0 / 28 变为 28 / 28。
 
-打开[任务详情](../../agent-web/docs/ui-design.md)展开「费用明细」，用相同任务号对照命令行。两者复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。[只读接口测试](../tests/api/test_task_cost.py)覆盖归属校验、重复上报、失败后重试和分币种金额。
+打开[任务详情](../../agent-workflow-web/docs/ui-design.md)展开「费用明细」，用相同任务号对照命令行。两者复用 [TaskCostReporter.for_task](../src/agent_workflow/metering/report.py)。[只读接口测试](../tests/api/test_task_cost.py)覆盖归属校验、重复上报、失败后重试和分币种金额。
 
 ## 下一步 13.6
 
@@ -37,7 +37,7 @@ cd agent-workflow
 
 1. 从仓库根目录运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_health tests.workflow.test_harness -v)`。测试不访问真实模型。在 [worker.main](../src/agent_workflow/workflow/worker.py) 看 `initialize`，在 `_claim_one` 看 `health.ensure_ready`。说明为什么健康检查失败时不会新增 `workflow_agent_turns`。
 2. 需要检查本机配置时，运行 `(cd agent-workflow && ./infra/start.sh worker --profile ds_v1 --check)`。它用当前环境的凭据访问模型列表，不提交任务。对照[检查流程图](workflow-harness.md#health)，说出这个检查无法保证什么。
-3. 在 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 观察首次启动的 `DSH_PERMISSION_MODE` 和恢复时的 `permission_mode`，再检查 `check_before_input` 与唯一一次 `session.run(prompt)` 的先后顺序。比较领取前认证失败和 `begin` 后推理失败各能读到哪些日志。
+3. 在 [DeepSeek 适配器](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py) 观察首次启动的 `DSH_PERMISSION_MODE` 和恢复时的 `permission_mode`，再检查 `check_before_input` 与唯一一次 `session.run(prompt)` 的先后顺序。比较领取前认证失败和 `begin` 后推理失败各能读到哪些日志。
 
 4. 运行 `(cd agent-workflow && ../.venv/bin/python -m unittest tests.workflow.test_worker_outcomes -v)`。在[调度结果与异常](workflow-worker.md#outcomes)的表格中找到空队列、查到候选后缺少密钥和失租三条路径。随后运行 `tests.workflow.test_harness.ExecutorTests.test_terminal_error_is_paused_without_exposing_raw_diagnostics`，对比调度结果 `PAUSED`、步骤 `FAILED` 和尝试 `UNKNOWN` 为什么可以同时出现。
 
@@ -58,10 +58,10 @@ cd agent-workflow
 ## 第 1 步，观察 SDK 怎样返回一轮结果
 
 ```sh
-(cd agent-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab -v)
+(cd local-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab -v)
 ```
 
-在 [engine.run](../../agent-harness/src/agent_harness/engine.py) 和 [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) 打断点。观察 `EngineResult.turn_id` 与本轮四条消息一致，`model_calls=2`、`tool_calls=1`。校验轮次并退出保存上下文后，SDK 才返回成功。
+在 [engine.run](../../local-harness/src/agent_harness/engine.py) 和 [HarnessSession.run](../../local-harness/src/agent_harness/harness/session.py) 打断点。观察 `EngineResult.turn_id` 与本轮四条消息一致，`model_calls=2`、`tool_calls=1`。校验轮次并退出保存上下文后，SDK 才返回成功。
 
 ## 第 2 步，观察工单怎样绑定 SDK 会话
 

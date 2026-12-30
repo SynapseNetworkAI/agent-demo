@@ -5,7 +5,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import create_autospec
 
-from agent_workflow.metering import CostCalculator, PriceCatalog, VersionedPriceCatalog
+from agent_harness_sdk.metering import CostCalculator, PriceCatalog, VersionedPriceCatalog
 from tests.metering.fixtures import CALL, PRICE, RULE
 
 

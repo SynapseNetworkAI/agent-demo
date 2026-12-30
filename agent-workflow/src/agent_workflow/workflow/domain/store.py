@@ -12,13 +12,11 @@ from .entities import (
     Approval,
     Candidate,
     DeliveryOperation,
-    OutboxEvent,
-    TaskSpec,
     VerificationReport,
     WorkflowRun,
     WorkflowStep,
 )
-from .state import WorkflowEvent, WorkflowState
+from .state import WorkflowEvent
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -67,8 +65,8 @@ class StepResult:
 class WorkerStore(Protocol):
     """Worker 所需的最小存储接口。轮询、领取、续租和提交都可单独测试。
 
-    get 复用已有 SQLiteTaskStore 的读快照能力。其余方法的手写位置见
-    sqlite_worker.py。所有 now、ttl、lease_until 都以毫秒表示。
+    SQLiteWorkerStore 复用 SQLiteTaskStore.get 读取快照。
+    所有 now、ttl、lease_until 都以毫秒表示。
     """
 
     def get(self, run_id: int) -> RunSnapshot | None:
@@ -107,50 +105,4 @@ class WorkerStore(Protocol):
         核验证据后调用 transition，并在同一事务保存步骤结果、任务版本、
         必要的预算扣减、后续步骤和事件。只有执行步骤可以写 turn_id。
         """
-        ...
-
-
-class WorkflowStore(WorkerStore, Protocol):
-    """完整工作流的仓储协议，包含 WorkerStore 的全部方法和看板、审批、交付操作。
-
-    Python 的结构化协议允许具体类只满足自己需要的那部分接口。
-    练习领取任务时只依赖 WorkerStore，无需提前实现审批和远端写入。
-    """
-
-    def create(self, spec: TaskSpec, *, submitted_by: str, request_id: str,
-               now: int) -> WorkflowRun:
-        """分配新 session_id，原子写入 PENDING 任务、execute-1 与提交事件。
-
-        同一人重发同一请求要返回原任务。相同请求 ID 却更改输入应报告冲突。
-        不从客户端接收 session_id，防止任务意外接入其他人的聊天记录。
-        """
-        ...
-
-    def list_runs(self, *, submitted_by: str, status: WorkflowState | None,
-                  q: str | None, limit: int, offset: int) -> tuple[WorkflowRun, ...]:
-        """按用户和条件过滤，按 updated_at、run_id 降序排列，分页时不读取消息正文。"""
-        ...
-
-    def events(self, run_id: int, *, after_seq: int, limit: int) -> tuple[OutboxEvent, ...]:
-        """取 seq 严格大于游标的连续事件，按序号升序，首次查询从 0 开始。"""
-        ...
-
-    def mark_sending(self, ticket: Lease, *, operation_id: str, now: int) -> bool:
-        """写远端前只允许有效持有人把待发送操作改为 SENDING，重复请求返回 False。
-
-        这里只登记发送意图，不访问 Git。接管时发现已发送或结果不明，先走核对。
-        """
-        ...
-
-    def decide(self, approval: Approval, *, expected_version: int) -> WorkflowRun:
-        """在一个事务中核对版本、等待审批状态、当前 SHA 和通过报告，记录人工决定。
-
-        批准时一并创建唯一的待交付操作、交付步骤与事件。拒绝时进入 CANCELLED。
-        相同请求先核对是否已经受理，避免把同一次重发误判为新版本冲突。
-        """
-        ...
-
-    def request_reconciliation(self, run_id: int, *, operation_id: str, request_id: str,
-                               expected_version: int, now: int) -> WorkflowRun:
-        """仅为 UNKNOWN 的原操作登记核对步骤和事件，按请求去重，不能排入新建 PR 步骤。"""
         ...

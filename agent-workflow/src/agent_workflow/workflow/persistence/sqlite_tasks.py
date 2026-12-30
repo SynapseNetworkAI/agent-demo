@@ -89,7 +89,7 @@ def _step(row: sqlite3.Row) -> WorkflowStep:
 
 
 class SQLiteTaskStore:
-    """实现 WorkflowStore 的任务登记和读取部分。实例只保存路径，不在线程间共用连接。"""
+    """处理看板的任务登记、查询、重试与重验。实例只保存路径，不在线程间共用连接。"""
 
     def __init__(self, path: Path, *, profile: str = "local_v1") -> None:
         self.path = path
@@ -168,11 +168,6 @@ class SQLiteTaskStore:
                 VALUES (?, ?, 1, 'SUBMITTED', ?, ?, '任务已提交，等待执行', ?)
             """, (str(uuid4()), run.run_id, run.version, request_id, timestamp))
             return run
-
-    def list_runs(self, *, submitted_by: str, status: WorkflowState | None,
-                  q: str | None, limit: int, offset: int) -> tuple[WorkflowRun, ...]:
-        cards = self.list_cards(submitted_by=submitted_by, status=status, q=q, limit=limit, offset=offset)
-        return tuple(run for run, _ in cards)
 
     def list_cards(self, *, submitted_by: str, status: WorkflowState | None,
                    q: str | None, limit: int, offset: int) -> tuple[tuple[WorkflowRun, WorkflowStep | None], ...]:

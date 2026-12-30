@@ -1,8 +1,8 @@
 # 13.2 · 从 DeepSeek Harness 的一次输入提取模型用量
 
-[单任务成本设计](metering.md) · [学习进度](python-agent-plan.md) · [解析实现](../src/agent_workflow/adapters/usage/deepseek.py#L76) · [练习测试](../tests/metering/usage_lab.py#L67)
+[单任务成本设计](metering.md) · [学习进度](python-agent-plan.md) · [解析实现](../../agent-harness/src/agent_harness_sdk/metering/deepseek.py#L80) · [练习测试](../tests/metering/usage_lab.py#L67)
 
-**执行结果**　每次已登记的 SDK 输入先转换为一个内存中的 `UsageBatch`，再由 [UsageRecorder](../src/agent_workflow/metering/recorder.py) 计价和保存。每条可核实的模型响应对应一条明细，范围保留在执行尝试上。
+**执行结果**　每次已登记的 SDK 输入先转换为一个内存中的 `UsageBatch`，再由 [UsageRecorder](../../agent-harness/src/agent_harness_sdk/metering/recorder.py) 计价和保存。每条可核实的模型响应对应一条明细，范围保留在执行尝试上。
 
 ## 1. 先在 PyCharm 看见返回值
 
@@ -25,7 +25,7 @@
 {"inputTokens": 10, "outputTokens": 1, "totalTokens": 11}
 ```
 
-另一个观察点是[生产执行器的 session.run](../src/agent_workflow/adapters/deepseek.py#L149)。SDK 的 `deepseek_harness/api.py` 中，`_RunActivity.record` 只把当前根会话的 `session.event` 加入 `RunResult.events`，而 `notifications` 还包含会话树通知。二者有重叠。第一版只看根事件。若存在子 Agent 或内部调用不可见，应标明覆盖范围，避免把根会话数据当作全部费用。
+另一个观察点是[生产执行器的 session.run](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py)。SDK 的 `deepseek_harness/api.py` 中，`_RunActivity.record` 只把当前根会话的 `session.event` 加入 `RunResult.events`，而 `notifications` 还包含会话树通知。二者有重叠。第一版只看根事件。若存在子 Agent 或内部调用不可见，应标明覆盖范围，避免把根会话数据当作全部费用。
 
 ## 2. 一个 Workflow 步骤为什么有 17 条模型消息
 
@@ -107,9 +107,9 @@ sequenceDiagram
 
 ### 从 SDK 到方法参数
 
-[DeepSeekTurn](../src/agent_workflow/adapters/usage/deepseek.py#L18) 是项目定义的输入对象。执行器通过 from_events 将 `result.session_id`、已核实的模型与供应商、当前输入的事件和是否完整组装起来。不要让 `extract` 再从数据库寻找最后一个会话。
+[DeepSeekTurn](../../agent-harness/src/agent_harness_sdk/metering/deepseek.py#L18) 是项目定义的输入对象。执行器通过 from_events 将 `result.session_id`、已核实的模型与供应商、当前输入的事件和是否完整组装起来。不要让 `extract` 再从数据库寻找最后一个会话。
 
-- `result.events` 中的每个元素是一个字典。包装成 [TimedEvent](../src/agent_workflow/adapters/usage/deepseek.py#L10) 时，原字典放到 `payload`，顶层 `time` 放到 `at_ms`。因此在方法中先取 `timed.payload`，时间读 `timed.at_ms`。本地最小测试样本允许 payload 省略 time。
+- `result.events` 中的每个元素是一个字典。包装成 [TimedEvent](../../agent-harness/src/agent_harness_sdk/metering/deepseek.py#L10) 时，原字典放到 `payload`，顶层 `time` 放到 `at_ms`。因此在方法中先取 `timed.payload`，时间读 `timed.at_ms`。本地最小测试样本允许 payload 省略 time。
 - `invocation_id` 单独传入，来源是 [ExecutionJournal.begin](../src/agent_workflow/workflow/persistence/turn_store.py#L96)。新尝试换编号，采纳原执行结果保留编号。不要生成随机的来源编号。
 - `complete` 表示调用方能否确认本次输入的计量范围。只有 `turn/end` 不足以证明所有内部调用都可见。练习截取第一条时明确传 `False`。
 
@@ -189,9 +189,9 @@ flowchart TD
 
 ### 第四步，映射并校验
 
-只对当前 SDK 确认可能省略的两个缓存字段，在键缺失时补 0。明确的 `null`、负数、布尔值和小数不能当作 0。普通输入和输出属于必要分项，不要用 `int()` 强转掩盖异常。缺少总数字段时才由四个完整分项相加。上游给出总数就交给 [ModelUsage.validate](../src/agent_workflow/metering/models.py) 验证，不能先用自行计算的值覆盖矛盾数据。
+只对当前 SDK 确认可能省略的两个缓存字段，在键缺失时补 0。明确的 `null`、负数、布尔值和小数不能当作 0。普通输入和输出属于必要分项，不要用 `int()` 强转掩盖异常。缺少总数字段时才由四个完整分项相加。上游给出总数就交给 [ModelUsage.validate](../../agent-harness/src/agent_harness_sdk/metering/models.py) 验证，不能先用自行计算的值覆盖矛盾数据。
 
-同一来源编号再次出现，比较归一化后的记录。完全一致就跳过。有差异则抛 [UsageConflict](../src/agent_workflow/metering/models.py)。不需要比较消息正文或整份原始字典。跨进程重复投递由后续仓储唯一键兜底。
+同一来源编号再次出现，比较归一化后的记录。完全一致就跳过。有差异则抛 [UsageConflict](../../agent-harness/src/agent_harness_sdk/metering/models.py)。不需要比较消息正文或整份原始字典。跨进程重复投递由后续仓储唯一键兜底。
 
 ### 第五步，返回批次
 

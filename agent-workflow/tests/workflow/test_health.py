@@ -12,13 +12,16 @@ from unittest.mock import Mock, call, create_autospec, patch
 
 import httpx
 
+from agent_harness_sdk.contracts import AgentClient
+from agent_harness_sdk.health import check_model_service
 from agent_harness import AgentHarness
 from agent_harness.config import get_settings as harness_settings
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import load_settings
 from agent_workflow.workflow.domain.errors import ExecutorUnavailableError
-from agent_workflow.workflow.execution.executor import EngineAgentExecutor
-from agent_workflow.workflow.execution.health import HealthMonitor, check_model_service
+from agent_harness_sdk.providers.local import LocalAgentClient
+from agent_workflow.workflow.execution.executor import HarnessExecutor
+from agent_workflow.workflow.execution.health import HealthMonitor
 from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult
 from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
 from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
@@ -34,12 +37,17 @@ DOWN = HealthCheckResult(False, "服务暂时不可用")
 
 class ModelProbeTests(unittest.TestCase):
     def setUp(self):
-        self.get = self.enterContext(patch("agent_workflow.workflow.execution.health.httpx.get"))
+        self.get = self.enterContext(patch("agent_harness_sdk.health.httpx.get"))
         self.enterContext(patch.dict(os.environ, {"PROBE_TEST_KEY": "offline-secret"}))
 
     def probe(self):
-        return check_model_service(base_url="https://example.invalid/v1/", api_key_env="PROBE_TEST_KEY",
-                                   model="demo", timeout=90)
+        # 通过实际的执行器把 SDK 探测结果转换为 Worker 的就绪状态。
+        client = Mock(spec=AgentClient)
+        client.health_check.return_value = check_model_service(
+            base_url="https://example.invalid/v1/", api_key_env="PROBE_TEST_KEY", model="demo", timeout=90,
+        )
+        executor = HarnessExecutor(client=client, journal=Mock(spec=ExecutionJournal), now_ms=lambda: 0)
+        return executor.health_check()
 
     def test_get_only_with_bounded_timeout(self):
         """模型探测只向模型列表发起带超时限制的 GET 请求，不发起对话。"""
@@ -133,9 +141,9 @@ class ExecutorLifecycleTests(unittest.TestCase):
 
     def test_deepseek_initialize_does_not_start_a_session(self):
         """DeepSeek 初始化只检查本机环境，显式健康检查才探测服务，两者都不创建会话或数据库。"""
-        with patch("agent_workflow.adapters.deepseek.DeepSeekHarness") as sdk, \
-                patch("agent_workflow.adapters.deepseek.resolve_bundled_launch_args") as resolve, \
-                patch("agent_workflow.adapters.deepseek.check_model_service", return_value=UP) as probe, \
+        with patch("agent_harness_sdk.providers.deepseek.DeepSeekHarness") as sdk, \
+                patch("agent_harness_sdk.providers.deepseek.resolve_bundled_launch_args") as resolve, \
+                patch("agent_harness_sdk.providers.deepseek.check_model_service", return_value=UP) as probe, \
                 patch.dict(os.environ, {"DEEPSEEK_BASE_URL": "https://example.invalid"}):
             self.executor.initialize()
             resolve.assert_called_once()
@@ -154,9 +162,9 @@ class ExecutorLifecycleTests(unittest.TestCase):
         session = replace(config.session, database=self.root / "session.db", storage="sqlite", auto_save=True)
         config = replace(config, session=session, model=replace(config.model, provider="deepseek",
                          api_key_env="LOCAL_TEST_KEY", base_url="https://local.invalid", model="custom"))
-        executor = EngineAgentExecutor(harness=AgentHarness(settings=config),
+        executor = HarnessExecutor(client=LocalAgentClient(profile="local_v1", harness=AgentHarness(settings=config)),
                                        journal=ExecutionJournal(self.settings.database), now_ms=lambda: 100)
-        with patch("agent_workflow.workflow.execution.executor.check_model_service", return_value=UP) as probe, \
+        with patch("agent_harness_sdk.providers.local.check_model_service", return_value=UP) as probe, \
                 patch.object(AgentHarness, "start_session") as start:
             executor.initialize()
             self.assertFalse(executor.health_check().healthy)  # 只报告缺库，不在线建库。
@@ -177,13 +185,13 @@ class ExecutorLifecycleTests(unittest.TestCase):
         session = replace(config.session, database=self.root / "session.db", storage="sqlite", auto_save=True)
         prepare_session_database(session.database)
         config = replace(config, session=session, model=replace(config.model, provider="openai"))
-        executor = EngineAgentExecutor(harness=AgentHarness(settings=config),
+        executor = HarnessExecutor(client=LocalAgentClient(profile="local_v1", harness=AgentHarness(settings=config)),
                                        journal=ExecutionJournal(self.settings.database), now_ms=lambda: 100)
-        with patch("agent_workflow.workflow.execution.executor.check_model_service") as probe:
+        with patch("agent_harness_sdk.providers.local.check_model_service") as probe:
             # 尚未实现的 OpenAI 适配器没有可执行的 decide，不能只凭模型列表领取任务。
             self.assertFalse(executor.health_check().healthy)
             model = Mock()
-            offline = replace(executor, harness=AgentHarness(settings=config, model=model))
+            offline = replace(executor, client=replace(executor.client, harness=AgentHarness(settings=config, model=model)))
             offline.initialize()
             self.assertTrue(offline.health_check().healthy)
             probe.assert_not_called()

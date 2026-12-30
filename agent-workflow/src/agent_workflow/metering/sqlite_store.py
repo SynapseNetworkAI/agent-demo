@@ -6,9 +6,11 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 
+from agent_harness_sdk.metering import Charge, Granularity, ModelUsage, Money, UsageBatch, UsageConflict
+
 from ..database import open_database
 from ..workflow.domain.entities import AttemptStatus, StepPurpose
-from .models import AttemptUsage, Charge, Granularity, ModelUsage, Money, UsageBatch, UsageConflict
+from .models import AttemptUsage
 
 
 def _usage(row: sqlite3.Row) -> ModelUsage:

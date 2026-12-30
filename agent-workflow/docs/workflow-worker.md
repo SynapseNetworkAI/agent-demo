@@ -227,7 +227,7 @@ flowchart LR
         Poll["PollingWorker"] --> Runner["DefaultWorkflowRunner"]
         Runner --> Store["SQLiteWorkerStore"]
         Store -->|首次领取或完成事件| State["transition"]
-        Runner -->|EXECUTE| Executor["EngineAgentExecutor"]
+        Runner -->|EXECUTE| Executor["HarnessExecutor"]
         Runner -->|VERIFY| Verify["Verifier"]
         Runner --> Heart["LeaseHeartbeat"]
         Heart -->|renew| Store
@@ -235,7 +235,10 @@ flowchart LR
     Store <--> DB
     Executor --> Journal["ExecutionJournal"]
     Journal <--> DB
-    Executor --> SDK["HarnessSession.run"]
+    Executor --> Client["公共 AgentClient"]
+    Client -->|ds_v1| DSH["DeepSeek Harness"]
+    Client -->|codex_v1| CX["Codex"]
+    Client -->|local_v1| SDK["HarnessSession.run"]
     SDK --> Engine["engine.run"]
     Engine --> Model["Model.decide 与受控工具"]
     SDK --> Session["SessionManager"]
@@ -249,19 +252,19 @@ flowchart LR
 | 文件 | 类或方法 | 你要补的职责 |
 | --- | --- | --- |
 | [sqlite_tasks.py](../src/agent_workflow/workflow/persistence/sqlite_tasks.py) | `SQLiteTaskStore.create / get / _transaction` | 已实现，先读这些方法。沿用已有连接和事务管理 |
-| [store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | 已声明最小仓储协议与数据。完整 `WorkflowStore` 继承这组方法 |
+| [store.py](../src/agent_workflow/workflow/domain/store.py) | `WorkerStore`、`Lease`、`RunSnapshot`、`StepResult` | Worker 仅依赖调度所需的仓储协议和数据，不依赖看板接口 |
 | [sqlite_worker.py](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | `SQLiteWorkerStore` | 已有 `next_step / claim / renew / finish`。复习[续租和提交共用的票据条件](workflow-recovery.md#renew) |
 | [state.py](../src/agent_workflow/workflow/domain/state.py) | `transition` | 接收状态和事件枚举，返回下一状态枚举，不读写数据库 |
 | [contracts.py](../src/agent_workflow/workflow/execution/contracts.py) | `WorkflowRunner`、`AgentExecutor`、`Verifier`、`AgentResult` | 调用方依赖的协议和返回对象，协议里的 `...` 保留 |
 | [health.py](../src/agent_workflow/workflow/execution/health.py) | `HealthMonitor`、`check_model_service` | 控制领取前的检查频率，验证凭据和模型列表，不发送推理请求 |
-| [deepseek.py](../src/agent_workflow/adapters/deepseek.py) | `DeepSeekHarnessExecutor` | 按配置传递会话权限，记录调用意图，发送业务输入并确认结果 |
+| [deepseek.py](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py) | `DeepSeekAgentClient` | 设置会话权限、调用供应商、解析回执与用量 |
 | [scheduling/runner.py](../src/agent_workflow/workflow/scheduling/runner.py) | `DefaultWorkflowRunner`、`ClaimedStep` | 处理一次领取，取新快照，分派步骤，提交结果 |
 | [worker.py](../src/agent_workflow/workflow/worker.py) | `main` | 解析配置、检查数据库、装配执行器，选择单次调度或持续轮询 |
 | [scheduling/polling.py](../src/agent_workflow/workflow/scheduling/polling.py) | `PollingWorker` | `--watch` 外层循环与故障退避 |
 | [scheduling/heartbeat.py](../src/agent_workflow/workflow/scheduling/heartbeat.py) | `LeasePolicy`、`LeaseHeartbeat` | [续租与停止心跳](workflow-recovery.md#heartbeat) |
-| [executor.py](../src/agent_workflow/workflow/execution/executor.py) | `EngineAgentExecutor`、`CandidateReader` | 调用自研 SDK，检查返回的会话和轮次，核实候选 |
-| [harness/sdk.py](../../agent-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness` | 创建或恢复 [HarnessSession](../../agent-harness/src/agent_harness/harness/session.py)，由句柄运行引擎、校验本轮并返回 `RunResult` |
-| [engine.py](../../agent-harness/src/agent_harness/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
+| [executor.py](../src/agent_workflow/workflow/execution/executor.py) | `HarnessExecutor`、`CandidateReader` | 调用公共 SDK，检查返回的会话和轮次，核实候选 |
+| [harness/sdk.py](../../local-harness/src/agent_harness/harness/sdk.py) | `Harness`、`AgentHarness` | 创建或恢复 [HarnessSession](../../local-harness/src/agent_harness/harness/session.py)，由句柄运行引擎、校验本轮并返回 `RunResult` |
+| [engine.py](../../local-harness/src/agent_harness/engine.py) | `run` | 已实现，按原签名复用，不接收租约或工作流状态 |
 
 **方法写在哪里？** 例如 `WorkflowRunner.run_once` 是约定，真正手写的位置是 `DefaultWorkflowRunner.run_once`。实现类只要满足协议签名即可。`SQLiteWorkerStore` 继承普通类 `SQLiteTaskStore` 是为了复用已有方法。它支持 Worker 所需的最小协议，当前不负责批准和远端写入。
 
@@ -277,7 +280,7 @@ flowchart LR
 | `renew` | `Lease 或 None` | 续租后使用最新票据。失租时停止提交，禁止自行重试 |
 | `engine.run` | `EngineResult` | 引擎生成的轮次号、回答、结束原因与调用次数 |
 | `HarnessSession.run` | `RunResult` | 会话、真实轮次与回答，不包含任务状态或 Git 候选 |
-| `EngineAgentExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
+| `HarnessExecutor.execute` | `AgentResult` | 回答、轮次、可选候选是否来自同一次执行 |
 | `_process` | `StepResult` | 应提交哪个事实事件，以及能证明该事件的证据 |
 | `finish` | `bool` | 有效票据提交一次为真，旧票据和重复结果为假 |
 | `run_once` | `WorkerOutcome` | 区分七种调度结果。检查、数据、续租和数据库故障向外抛出 |
@@ -320,8 +323,11 @@ classDiagram
     SQLiteTaskStore <|-- SQLiteWorkerStore
     WorkerStore <|.. SQLiteWorkerStore
     WorkflowRunner <|.. DefaultWorkflowRunner
-    AgentExecutor <|.. EngineAgentExecutor
-    AgentExecutor <|.. DeepSeekHarnessExecutor
+    AgentExecutor <|.. HarnessExecutor
+    HarnessExecutor --> AgentClient
+    AgentClient <|.. DeepSeekAgentClient
+    AgentClient <|.. CodexAgentClient
+    AgentClient <|.. LocalAgentClient
     DefaultWorkflowRunner --> HealthMonitor
     HealthMonitor --> AgentExecutor
     PollingWorker --> WorkflowRunner
@@ -329,9 +335,8 @@ classDiagram
     DefaultWorkflowRunner --> AgentExecutor
     DefaultWorkflowRunner --> Verifier
     DefaultWorkflowRunner --> LeaseHeartbeat
-    EngineAgentExecutor --> CandidateReader
-    EngineAgentExecutor --> AgentHarness
-    Harness <|.. AgentHarness
+    HarnessExecutor --> CandidateReader
+    LocalAgentClient --> AgentHarness
 ```
 
 ## 3. 一次轮询到底做几件事
@@ -397,7 +402,7 @@ sequenceDiagram
     participant W as DefaultWorkflowRunner
     participant S as SQLiteWorkerStore
     participant T as transition
-    participant A as EngineAgentExecutor
+    participant A as HarnessExecutor
     participant J as ExecutionJournal
     participant K as AgentHarness 与 HarnessSession
     participant E as engine.run
@@ -458,21 +463,21 @@ sequenceDiagram
 
 ### 两次事务之间 · 一次 Agent Loop
 
-[执行器](../src/agent_workflow/workflow/execution/executor.py) 只向 [SDK](../../agent-harness/src/agent_harness/harness/sdk.py) 传入提问和可选工作区，恢复时提供 SDK 自己的编号。SDK 负责准备 [引擎](../../agent-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
+[执行器](../src/agent_workflow/workflow/execution/executor.py) 只向 [SDK](../../local-harness/src/agent_harness/harness/sdk.py) 传入提问和可选工作区，恢复时提供 SDK 自己的编号。SDK 负责准备 [引擎](../../local-harness/src/agent_harness/engine.py) 的参数。手写顺序见[练习 E](workflow-process.md#harness)。这里没有工作流写锁。会话保存、摘要保存和心跳各有自己的短事务。
 
 | 输入或输出 | 从哪里取得 | 注意点 |
 | --- | --- | --- |
 | `prompt` | `_build_prompt` 读取标题、验收条件和任务目标 | 修复轮附上匹配候选的失败断言。历史由上下文管理器准备 |
-| `model` | 按统一配置由 [create_model](../../agent-harness/src/agent_harness/models/factory.py) 创建 | SDK 优先使用注入的模型，未注入时才按配置选择 |
-| `tools` | [ToolRegistry.tools](../../agent-harness/src/agent_harness/tools/registry.py) | 模型声明的工具与可执行工具来自同一注册表。项目工作区隔离尚待接入 |
-| `session` | [SessionManager.open](../../agent-harness/src/agent_harness/session/manager.py) 使用 SDK 的 `session.id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
-| `context_manager` | [ContextManager.open](../../agent-harness/src/agent_harness/context/manager.py) | 每次模型请求前由引擎调用 `build` |
+| `model` | 按统一配置由 [create_model](../../local-harness/src/agent_harness/models/factory.py) 创建 | SDK 优先使用注入的模型，未注入时才按配置选择 |
+| `tools` | [ToolRegistry.tools](../../local-harness/src/agent_harness/tools/registry.py) | 模型声明的工具与可执行工具来自同一注册表。项目工作区隔离尚待接入 |
+| `session` | [SessionManager.open](../../local-harness/src/agent_harness/session/manager.py) 使用 SDK 的 `session.id` | SQLite 且启用自动保存。每次修复打开同一个主会话 |
+| `context_manager` | [ContextManager.open](../../local-harness/src/agent_harness/context/manager.py) | 每次模型请求前由引擎调用 `build` |
 | `max_steps / timeout` | `settings.agent` | 分别限制单轮模型决策次数和同步调用边界的时间预算 |
 | `answer` | `EngineResult.answer`，经 SDK 转为 `RunResult.final_response` | 只说明本轮对话已经结束 |
 | `turn_id` | 从 `EngineResult` 取得，使用 `snapshot(start)` 核对 | 新增的首条 user 消息和本轮其余消息应共用真实轮次号 |
 | `candidate` | `CandidateReader.find` 核对工作区产物 | 检查任务、步骤和完整 SHA。候选缺失时不能宣称可以验收 |
 
-**当前项目最容易踩的坑**　[默认工具注册表](../../agent-harness/src/agent_harness/tools/bootstrap.py) 目前只有磁盘容量查询工具。它不会生成 Git 提交。即使模型给出漂亮的修复建议，这套代码交付流程也应由 `EXECUTION_BLOCKED` 进入 `BLOCKED`。先验证这一条真实路径，就能练习从 PENDING 到一次完整的引擎调用。之后再提供受控候选读取器，验证进入 `VERIFYING` 的路径。
+**当前项目最容易踩的坑**　[默认工具注册表](../../local-harness/src/agent_harness/tools/bootstrap.py) 目前只有磁盘容量查询工具。它不会生成 Git 提交。即使模型给出漂亮的修复建议，这套代码交付流程也应由 `EXECUTION_BLOCKED` 进入 `BLOCKED`。先验证这一条真实路径，就能练习从 PENDING 到一次完整的引擎调用。之后再提供受控候选读取器，验证进入 `VERIFYING` 的路径。
 
 ### 事务 B · 完成
 
@@ -538,7 +543,7 @@ sequenceDiagram
 ```
 
 - **到期边界**　`now < lease_until` 才有效。到期点相等时旧票据已经失效。不同步骤各自计数，进程重启恰好同名也要核对代次。
-- **为什么心跳要独立**　当前 [Harness 配置](../../agent-harness/config/application.toml) 的 `agent.timeout` 是 300 秒，模型单次请求超时是 60 秒。引擎在同步调用前后检查时间，不能强行中断阻塞的网络调用。30 秒租约可能在首轮请求中途到期。建议每 10 秒用独立连接续约。若 t=10 续租成功，截止点延至 t=40，epoch 和任务版本保持不变。
+- **为什么心跳要独立**　当前 [Harness 配置](../../local-harness/config/application.toml) 的 `agent.timeout` 是 300 秒，模型单次请求超时是 60 秒。引擎在同步调用前后检查时间，不能强行中断阻塞的网络调用。30 秒租约可能在首轮请求中途到期。建议每 10 秒用独立连接续约。若 t=10 续租成功，截止点延至 t=40，epoch 和任务版本保持不变。
 - **何时清理**　无论执行成功或异常，都要让心跳退出，取最后的有效票据，完成提交前重新读时钟。心跳失败时放弃结果提交，不能用新票据包装旧结果。
 - **保证的范围**　租约能挡住过期的工作流写入。它不能撤销已经发送的模型请求、已经写入的工作区文件或已经自动保存的 Session。对于有外部副作用的工具，仍需操作去重、执行权校验和结果核对。
 
@@ -577,7 +582,7 @@ sequenceDiagram
 | 1 | `main → run_once → _claim_one` | 无候选时只查一次。未领到时多一次 `claim`。两种情况都不执行、不提交 |
 | 2 | [SQLiteWorkerStore.__init__、next_step](../src/agent_workflow/workflow/persistence/sqlite_worker.py) | 空库返回 `None`。提交后连续查两次都读到 `execute-1`，任务版本仍为 1 |
 | 3 | `claim → transition`，回到 `_claim_one → get` | 两个连接只有一人领到。赢家看到 `EXECUTING`、`RUNNING` 和版本 2。若新快照已失效，放弃执行 |
-| 4 | `_process → _execute` 和 [EngineAgentExecutor](../src/agent_workflow/workflow/execution/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
+| 4 | `_process → _execute` 和 [HarnessExecutor](../src/agent_workflow/workflow/execution/executor.py) | 用临时会话和固定模型返回 `Call`、`Answer`，核对四条消息同属一轮。能区分有无候选 |
 | 5 | `finish` 返回到 `run_once` | `finish` 成功提交受阻事件后，`run_once` 返回 `BLOCKED`。提交被拒绝则返回 `LEASE_LOST`。有候选时只产生一个 `verify-1` |
 | 6 | [renew](workflow-recovery.md#renew) | 到期前 1 毫秒可延长，恰好到期时拒绝续租。B 接管后 A 不能覆盖 |
 | 7 | [LeaseHeartbeat](workflow-recovery.md#heartbeat) | 慢调用期间按时续租，提交前等待心跳停止，检查最新票据 |

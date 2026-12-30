@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 from agent_workflow.adapters.workspace import WorkspaceManager, git
 from agent_workflow.api.main import app, database_path
-from agent_workflow.metering import VersionedPriceCatalog
+from agent_harness_sdk.metering import VersionedPriceCatalog
 from agent_workflow.config import PermissionMode, load_settings
 from agent_workflow.workflow.worker import main
 from tests.sqlite_fixture import prepare_database

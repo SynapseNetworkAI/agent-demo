@@ -2,7 +2,8 @@
 
 import re
 import sqlite3
-import traceback
+
+from agent_harness_sdk.diagnostics import exception_trace as format_trace
 
 from .domain.errors import ExecutorUnavailableError, WorkflowError
 
@@ -29,26 +30,7 @@ def exception_trace(error: BaseException, *, stop_at: BaseException | None = Non
     保留标准 File / line / in 格式，方便在 PyCharm 控制台跳到源码。只读取栈帧的
     文件、行号和函数名，不读取源码行、局部变量、异常附注或第三方响应。
     """
-    parts: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and current is not stop_at and id(current) not in seen:
-        seen.add(id(current))
-        lines = ["Traceback (most recent call last):"]
-        for frame, line in traceback.walk_tb(current.__traceback__):
-            code = frame.f_code
-            lines.append(f'  File "{code.co_filename}", line {line}, in {code.co_name}')
-        lines.append(_description(current))
-        parts.append("\n".join(lines))
-
-        # 就绪检查会缓存一个结果。只缓存探测时生成的文本，避免长期持有请求和原始栈帧。
-        if isinstance(current, ExecutorUnavailableError) and current.probe_trace:
-            parts.append(current.probe_trace)
-        # 优先尊重 raise ... from exc，普通嵌套异常再查 __context__。
-        # 显式 from None 表示调用方有意隐藏隐式上下文。
-        cause = current.__cause__
-        if cause is None and not current.__suppress_context__:
-            cause = current.__context__
-        current = cause
-
-    return "\n\n上层异常或处理位置\n\n".join(reversed(parts))
+    return format_trace(
+        error, stop_at=stop_at, describe=_description,
+        extra=lambda exc: exc.probe_trace if isinstance(exc, ExecutorUnavailableError) else "",
+    )

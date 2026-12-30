@@ -2,7 +2,7 @@
 
 [四天计划](../python-agent-plan.md) · [上一天，任务恢复](02-workflow.md) · [下一天，验收与评测](04-evaluation.md)
 
-**进度**　10、11 已接通，08、09 待补。已有[手动重试](../../tests/api/test_manual_retry.py)与[时间线分页](../../../agent-web/src/data.ts)，下一次练习重点是工作区归属冲突、乱序和重复事件。
+**进度**　10、11 已接通，08、09 待补。已有[手动重试](../../tests/api/test_manual_retry.py)与[时间线分页](../../../agent-workflow-web/src/data.ts)，下一次练习重点是工作区归属冲突、乱序和重复事件。
 
 **现场题**　DISK-17 的候选 v1 已通过独立验收并获得自动授权。程序创建草稿时断开连接，下一轮 Worker 恢复任务。哪些检查必须先完成？如何证明恢复没有重复写入？下文的“点击继续”作为恢复入口的扩展练习。
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 ## 10 · 模型可以查看什么，哪些动作必须由程序控制
 
-从 [ToolRegistry.register](../../../agent-harness/src/agent_harness/tools/registry.py) 跟到 [engine.run](../../../agent-harness/src/agent_harness/engine.py)。把[回放](replay.md)里的两个本地函数换成你写的 `tools/workspace.py`。先支持一个虚拟文件，随后在 `TemporaryDirectory` 中建立只含练习文件的工作区。
+从 [ToolRegistry.register](../../../local-harness/src/agent_harness/tools/registry.py) 跟到 [engine.run](../../../local-harness/src/agent_harness/engine.py)。把[回放](replay.md)里的两个本地函数换成你写的 `tools/workspace.py`。先支持一个虚拟文件，随后在 `TemporaryDirectory` 中建立只含练习文件的工作区。
 
 | 阶段 | 允许的操作 | 明确拒绝 |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ sequenceDiagram
 | 验收 | 由独立验收函数读取指定的候选 | 把模型回答或工具输出当作通过证明 |
 | 交付 | 由交付服务在批准后请求草稿 | 由模型直接提交、推送、合并或发布 |
 
-**练习方法**　每次任务创建独立的注册表，给适配器传递它的描述，给 `run` 传递同一张表的函数。默认 [bootstrap](../../../agent-harness/src/agent_harness/tools/bootstrap.py) 只注册磁盘查询，不要为了练习把草稿写入能力注册成全局工具。权限检查还要在实际执行入口进行。
+**练习方法**　每次任务创建独立的注册表，给适配器传递它的描述，给 `run` 传递同一张表的函数。默认 [bootstrap](../../../local-harness/src/agent_harness/tools/bootstrap.py) 只注册磁盘查询，不要为了练习把草稿写入能力注册成全局工具。权限检查还要在实际执行入口进行。
 
 **写测试时观察副作用**　提供伪造的文件名、额外参数、指向目录外的符号链接和越权的 `merge_pr`。验证拒绝发生在文件写入之前，并核对原文件与目录外文件都未变化。路径解析本身无法隔离任意生成代码。当前练习只操作固定数据，真实构建和测试需要独立受限的执行环境。
 

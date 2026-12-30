@@ -4,8 +4,9 @@ import unittest
 from dataclasses import replace
 from unittest.mock import create_autospec
 
+from agent_harness_sdk.metering import Money, UsageConflict
 from agent_workflow.metering import (
-    AttemptUsage, CostSummary, Coverage, Money, PricingStatus, TaskCostReporter, UsageConflict, UsageStatus, UsageStore,
+    AttemptUsage, CostSummary, Coverage, PricingStatus, TaskCostReporter, TaskUsageReader, UsageStatus,
 )
 from agent_workflow.workflow.domain.entities import AttemptStatus, StepPurpose
 from tests.metering.fixtures import BATCH, CALL, PRICE
@@ -17,7 +18,7 @@ FIRST = AttemptUsage(step_id="execute-1", purpose=StepPurpose.DEVELOP, invocatio
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
-        self.store = create_autospec(UsageStore, instance=True)
+        self.store = create_autospec(TaskUsageReader, instance=True)
         self.reporter = TaskCostReporter(store=self.store)
 
     def test_no_evidence_and_confirmed_zero_differ(self):

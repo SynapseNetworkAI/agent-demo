@@ -6,9 +6,10 @@ from contextlib import closing
 from dataclasses import fields
 from pathlib import Path
 
+from agent_harness_sdk.metering import ModelUsage
+
 from ...database import open_database
 from ...db_time import TIME_COLUMNS
-from ...metering.models import ModelUsage
 from ..domain.entities import (
     AgentAttempt,
     Approval,

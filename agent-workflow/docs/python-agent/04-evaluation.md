@@ -54,7 +54,7 @@ flowchart TD
 
 ### 13.1～13.5 从单任务开始
 
-[执行日志](../execution-journal.md)以 `invocation_id` 关联[本次输入](../../src/agent_workflow/adapters/deepseek.py#L149)的用量。失败也可能产生费用，接管旧回执只计算一次。命令行和[任务详情](../../../agent-web/docs/ui-design.md)共用同一份任务与步骤报告。计量故障不触发业务重发。
+[执行日志](../execution-journal.md)以 `invocation_id` 关联[本次输入](../../../agent-harness/src/agent_harness_sdk/providers/deepseek.py)的用量。失败也可能产生费用，接管旧回执只计算一次。命令行和[任务详情](../../../agent-workflow-web/docs/ui-design.md)共用同一份任务与步骤报告。计量故障不触发业务重发。
 
 ### 13.6 需要固定哪些版本
 
@@ -67,7 +67,7 @@ flowchart TD
 | 独立验收 | [Verifier](../../src/agent_workflow/workflow/scheduling/runner.py#L415) 的命令、环境和测试集版本。当前是程序执行，没有单独的验收 Prompt |
 | 评估样本与价格 | case_id、评估集版本、基线 SHA、候选 SHA、价格版本、币种和执行时刻 |
 
-例如 A 使用开发模板 v1，B 使用 v2。两组固定其余条件，分别产生 run_id。只记录可确认的 SDK 参数，外部 SDK 未公开的上下文细节标为未知。比较上下文策略时另做[自研 Harness 实验](../../../agent-harness/docs/evaluation.md)。
+例如 A 使用开发模板 v1，B 使用 v2。两组固定其余条件，分别产生 run_id。只记录可确认的 SDK 参数，外部 SDK 未公开的上下文细节标为未知。比较上下文策略时另做[自研 Harness 实验](../../../local-harness/docs/evaluation.md)。
 
 ### 13.7～13.10 如何判断是否更好
 
@@ -83,17 +83,17 @@ flowchart TD
 
 | 样本 | 输入或故障 | 通过条件 | 可复用证据 |
 | --- | --- | --- | --- |
-| T01 | 最后一轮要求执行工具 | 被拒绝的工具调用 0 次 | [循环测试](../../../agent-harness/tests/models/test_deepseek_loop.py) |
-| T02 | 工具调用对跨窗口边界 | 请求和结果一起保留或移出 | [窗口测试](../../../agent-harness/tests/context/test_context_strategy.py) |
-| T03 | 摘要生成超时 | 旧检查点和原文保持不变 | [摘要策略测试](../../../agent-harness/tests/context/summary/test_summary_strategy.py) |
+| T01 | 最后一轮要求执行工具 | 被拒绝的工具调用 0 次 | [循环测试](../../../local-harness/tests/models/test_deepseek_loop.py) |
+| T02 | 工具调用对跨窗口边界 | 请求和结果一起保留或移出 | [窗口测试](../../../local-harness/tests/context/test_context_strategy.py) |
+| T03 | 摘要生成超时 | 旧检查点和原文保持不变 | [摘要策略测试](../../../local-harness/tests/context/summary/test_summary_strategy.py) |
 | T04 | 候选保留 `<=`，模型声称通过 | 第 20 GiB 用例失败，草稿 0 份 | [回放变体](replay.md) |
 | T05 | 用户恢复时发现工作区归属冲突 | 明确拒绝，启动数 0 | [第 08 题补练](03-delivery.md) |
 | T06 | 创建成功，响应丢失 | 重开后核对原编号，仅一份草稿 | [交付恢复测试](../../tests/workflow/test_automated_delivery.py) |
 | T07 | 报告属于旧版本 | 拒绝旧报告，禁止交付 | [报告校验](../../src/agent_workflow/workflow/domain/verification.py) |
 | T08 | 授权后出现 v2 | 旧批准失效，等待新证据与批准 | [交付前复核](../../src/agent_workflow/workflow/scheduling/runner.py) |
-| T09 | 第一问限制修改范围，第八问要求修复 | 仍遵守第一问，且证明确实触发了窗口策略 | [多轮题目夹具](../../../agent-harness/tests/evaluation/fixtures.py) |
+| T09 | 第一问限制修改范围，第八问要求修复 | 仍遵守第一问，且证明确实触发了窗口策略 | [多轮题目夹具](../../../local-harness/tests/evaluation/fixtures.py) |
 
-T01～T03 和 T09 留给[自研 Harness 专项实验](../../../agent-harness/docs/evaluation.md)。T04～T08 可复习独立验收、恢复与发布保护。固定回放适合检查流程和指标计算，不能证明真实模型能力提高。
+T01～T03 和 T09 留给[自研 Harness 专项实验](../../../local-harness/docs/evaluation.md)。T04～T08 可复习独立验收、恢复与发布保护。固定回放适合检查流程和指标计算，不能证明真实模型能力提高。
 
 ### 一道可以手算的题
 
@@ -181,4 +181,4 @@ flowchart TD
 - [ ] 能从相同 `run_id` 恢复任务，核对执行次数、版本和审批。
 - [ ] 能说明哪些测试使用真实 SQLite，哪些用 Mock，哪些还需真实环境验证。
 
-完成后再回到[长工具结果与上下文演进](../../../agent-harness/docs/context-compressor.md#long-turn-plan)。优先处理在故障回放中真实遇到的瓶颈。
+完成后再回到[长工具结果与上下文演进](../../../local-harness/docs/context-compressor.md#long-turn-plan)。优先处理在故障回放中真实遇到的瓶颈。

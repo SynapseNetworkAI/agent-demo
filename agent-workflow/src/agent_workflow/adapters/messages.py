@@ -4,13 +4,15 @@ import json
 import re
 import sqlite3
 import subprocess
-from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
 
-from ..config import DeepSeekProfile, LocalProfile, WorkflowSettings
+from agent_harness_sdk.archive import TurnMessage, local_messages
+
+from ..config import CodexProfile, DeepSeekProfile, LocalProfile, WorkflowSettings
 from ..workflow.domain.entities import TurnReference
-from .deepseek_archive import turn_events
+from .deepseek_archive import read_turn
+from .ownership import matches_workspace
 
 
 class TranscriptUnavailable(Exception):
@@ -75,13 +77,6 @@ def _arguments(raw: object) -> str:
     return json.dumps(_safe_argument(raw), ensure_ascii=False, indent=2)
 
 
-def _text_blocks(content: str | list[dict]) -> str:
-    """只读取可见文本，不展开图片、推理块、工具调用副本或 SDK 元数据。"""
-    if isinstance(content, str):
-        return content
-    return "\n".join(block["text"] for block in content if block["type"] == "text")
-
-
 def _tool(position: int, call_id: str, name: str, content: object, *, result: bool) -> VisibleMessage:
     """把工具请求映射为 assistant，把对应输出映射为 tool，保留共同的调用编号。"""
     # 两种 Harness 统一在这里生成展示文本，原始 SDK 消息始终留在服务端。
@@ -97,46 +92,14 @@ def _tool(position: int, call_id: str, name: str, content: object, *, result: bo
     return VisibleMessage(position, "assistant", _arguments(content), call_id, name)
 
 
-def _deepseek(profile: DeepSeekProfile, ref: TurnReference) -> Iterator[VisibleMessage]:
-    """按归档顺序生成指定轮次的可见对话，只展示实际发生的工具事件。"""
-    # 一条 assistant/message 里可能有多个工具请求。以真正的 tool/call 事件为准，
-    # 通过 callId 配对并行返回的结果，不重复显示模型内容块里的 tool-call。
-    calls: dict[str, str] = {}
-    for position, event in turn_events(profile, ref):
-        kind, data = event["type"], event["data"]
-        if kind == "tool/call":
-            call_id = data["callId"]
-            if call_id in calls:
-                raise ValueError("同一轮工具调用编号重复")
-            calls[call_id] = data["name"]
-            yield _tool(position, call_id, calls[call_id], data["arguments"], result=False)
-        elif kind == "tool/result":
-            call_id = data["message"]["toolCallId"]
-            output = _text_blocks(data["message"]["content"])
-            # 返回顺序可能与调用顺序相反。按编号取出并移除，孤立或重复的返回会触发读取错误。
-            yield _tool(position, call_id, calls.pop(call_id), output, result=True)
-        else:
-            user = kind == "user/message"
-            message = data if user else data["message"]
-            # SDK 会把系统提醒也包装成 user/message，只展示真正的用户输入。
-            if user and message.get("source", {}).get("kind") != "user":
-                continue
-            body = _text_blocks(message["content"])
-            if body.strip():
-                yield VisibleMessage(position, "user" if user else "assistant", _preview(body))
-
-
-def _local(ref: TurnReference) -> Iterator[VisibleMessage]:
-    """用外部会话编号和本地轮次 ID 精确读取一轮，工具文本统一在展示前脱敏。"""
-    # 自研 SDK 是可选依赖，DeepSeek 部署不需要安装，也不需要连接自研会话库。
-    from agent_harness import AgentHarness
-
-    for position, message in AgentHarness().read_turn(ref.sdk_session_id, ref.turn_id, include_tool_text=True):
-        if message.call_id or message.tool_name or message.role == "tool":
-            yield _tool(position, message.call_id or "", message.tool_name or "tool", message.text,
-                        result=message.role == "tool")
-        elif message.role in ("user", "assistant"):
-            yield VisibleMessage(position, message.role, _preview(message.text))
+def _visible(message: TurnMessage) -> VisibleMessage:
+    """工作流保留页面展示政策，SDK 负责读取与调用配对。"""
+    if message.call_id is not None or message.tool_name is not None or message.role == "tool":
+        return _tool(message.position, message.call_id or "", message.tool_name or "tool",
+                     message.content, result=message.role == "tool")
+    if not isinstance(message.content, str):
+        raise ValueError("普通消息缺少文本")
+    return VisibleMessage(message.position, message.role, _preview(message.content))
 
 
 def read_messages(settings: WorkflowSettings, ref: TurnReference) -> list[VisibleMessage]:
@@ -146,9 +109,19 @@ def read_messages(settings: WorkflowSettings, ref: TurnReference) -> list[Visibl
         # 在 try 内用 list 消费生成器，确保最后一条损坏时也能统一报错，避免展示半截对话。
         profile = settings.profile(ref.harness_profile)
         if isinstance(profile, DeepSeekProfile):
-            return list(_deepseek(profile, ref))
+            return [_visible(row) for row in read_turn(profile, ref)]
+        if isinstance(profile, CodexProfile):
+            # API 仅在查询 Codex 历史时加载可选 SDK，不恢复线程，也不执行用户输入。
+            from agent_harness_sdk.providers.codex import codex_messages
+
+            rows = codex_messages(
+                home=profile.home_root, session_id=ref.sdk_session_id, turn_id=ref.turn_id,
+                authorize=lambda cwd: matches_workspace(cwd, profile.workspace_root, ref),
+            )
+            return [_visible(row) for row in rows]
         if isinstance(profile, LocalProfile):
-            return list(_local(ref))
+            rows = local_messages(session_id=ref.sdk_session_id, turn_id=ref.turn_id)
+            return [_visible(row) for row in rows]
         raise ValueError("未知会话来源")
     except (OSError, ImportError, sqlite3.Error, subprocess.SubprocessError, RuntimeError,
             ValueError, KeyError, TypeError, AttributeError) as exc:

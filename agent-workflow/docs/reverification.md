@@ -1,6 +1,6 @@
 # 修好验收环境后，怎样只重验原提交
 
-[自动交付](automated-development.md) · [FastAPI 契约](fastapi-workflow.md) · [看板交互](../../agent-web/docs/features.md)
+[自动交付](automated-development.md) · [FastAPI 契约](fastapi-workflow.md) · [看板交互](../../agent-workflow-web/docs/features.md)
 
 开发 Agent 提交代码，测试 Agent 提交用例，独立验收器在隔离目录运行用例。**判断修复对象之前，先确认用例有没有真正运行。** 如果 Python 连测试模块都没加载，修复对象可能是验收器的导入路径。让开发 Agent 再改一次加法逻辑，无法证明加法是否正确。
 
@@ -95,5 +95,5 @@ AG-3 本次从版本 9 的 `BLOCKED` 进入 `VERIFYING`。`verify-2` 在原提�
 
 ```sh
 (cd agent-workflow && ../.venv/bin/python -B -m unittest tests.workflow.test_verification tests.api.test_reverify tests.workflow.test_automated_delivery -v)
-(cd agent-web && npm run test:e2e -- --grep 重验)
+(cd agent-workflow-web && npm run test:e2e -- --grep 重验)
 ```

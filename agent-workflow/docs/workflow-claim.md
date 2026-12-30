@@ -204,7 +204,7 @@ sequenceDiagram
 
 ### 让并发测试真的发生竞争
 
-1. 主线程先提交一张卡。准备两个线程，各用自己的仓储实例，路径相同，连接独立。参考[会话并发测试](../../agent-harness/tests/session/sqllite/test_turn_store.py)。
+1. 主线程先提交一张卡。准备两个线程，各用自己的仓储实例，路径相同，连接独立。参考[会话并发测试](../../local-harness/tests/session/sqllite/test_turn_store.py)。
 2. 两个线程分别调用 `next_step`，记录读到的复合主键，退出各自读事务。让两个线程在 `threading.Barrier(2)` 会合，设置超时防止测试卡住。**会合点放在查询之后、申请写事务之前**。若 A 持有写锁后再等 B 也取得写锁，双方会一直互等。
 3. 同时放行，两个线程使用不同的持有人、相同的测试时刻和正数租期调用 `claim`。先启动两个任务，再等待两份结果。测试不指定 A 必须获胜。正常短事务竞争应得到一张 `Lease` 和一个 `None`，锁超时要单独暴露，不能当作竞争失败让测试通过。
 4. 再用独立连接调用 `get(run_id)` 和 `events(run_id, after_seq=0, limit=20)`。票据的 `owner / epoch / run_version` 应和库里一致。时间线应只有提交与领取两条事件。此时引擎调用次数仍是零。

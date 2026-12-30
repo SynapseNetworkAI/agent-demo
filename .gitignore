@@ -9,8 +9,9 @@ dist/
 .DS_Store
 /data/
 /.local/
-/agent-harness/data/*
-!/agent-harness/data/.gitkeep
+/local-harness/data/*
+!/local-harness/data/.gitkeep
 /agent-workflow/data/*
 !/agent-workflow/data/.gitkeep
 .pytest_cache/
+/agent-rag/data/

@@ -1,14 +1,14 @@
-"""应用服务的接口定义。HTTP 路由以后只调用此层，后台 Worker 单独领取步骤。
+"""看板应用服务的接口定义。HTTP 路由通过 TaskBoard 访问任务，后台 Worker 单独领取步骤。
 
 actor 代表经过认证的身份，由服务端依赖提供。先检查这个身份是否能访问任务，
-再查询关联的报告或消息。具体类可以在构造时注入 WorkflowStore 与会话读取器。
+再查询关联的报告或消息。LocalTaskBoard 在构造时接收任务仓储与会话读取器。
 """
 
 from typing import Protocol
 
 from ..workflow.domain.state import WorkflowState
 from .schemas import (
-    CreateTask, DecideTask, EventView, MessageView, ReconcileTask, RetryTask, ReverifyTask, TaskCostView,
+    CreateTask, EventView, MessageView, RetryTask, ReverifyTask, TaskCostView,
     TaskDetail, TaskPage, TaskReceipt,
 )
 
@@ -47,16 +47,4 @@ class TaskBoard(Protocol):
 
     def messages(self, run_id: int, turn_id: str, *, actor: str) -> list[MessageView]:
         """先核实轮次属于当前用户的任务，再读该次 SDK 调用的脱敏消息。"""
-        ...
-
-
-class TaskService(TaskBoard, Protocol):
-    """审批与手动核对接口仍待接入。"""
-
-    def decide(self, run_id: int, command: DecideTask, *, actor: str) -> TaskReceipt:
-        """从 actor 确定审批人。交给仓储做原子核对，旧版本或旧候选应返回冲突。"""
-        ...
-
-    def reconcile(self, run_id: int, command: ReconcileTask, *, actor: str) -> TaskReceipt:
-        """登记一次对原交付的只读核对请求，远端查询交给后台步骤。"""
         ...

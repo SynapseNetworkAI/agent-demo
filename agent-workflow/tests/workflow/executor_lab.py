@@ -12,8 +12,9 @@ from agent_harness import AgentHarness, FinishReason, Harness, HarnessSession, R
 from agent_harness.config import load_settings
 from agent_harness.contracts import Answer, Call, Model
 from agent_harness.session.sqllite import SQLiteSessionStore
-from agent_workflow.metering import Granularity, UsageRecorder
-from agent_workflow.workflow.execution.executor import CandidateReader, EngineAgentExecutor
+from agent_harness_sdk.metering import Granularity, UsageRecorder
+from agent_harness_sdk.providers.local import LocalAgentClient
+from agent_workflow.workflow.execution.executor import CandidateReader, HarnessExecutor
 from agent_workflow.workflow.domain.errors import ExecutionInterrupted
 from agent_workflow.workflow.execution.contracts import AgentResult, WorkerOutcome
 from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
@@ -31,6 +32,11 @@ class AdapterTests(unittest.TestCase):
 
     def setUp(self):
         self.harness = create_autospec(Harness, instance=True, spec_set=True)
+        # 注入与真实配置同形的模型元数据，公共客户端据此识别整轮用量和时间预算。
+        self.harness = SimpleNamespace(start_session=self.harness.start_session,
+                                       resume_session=self.harness.resume_session,
+                                       settings=SimpleNamespace(agent=SimpleNamespace(timeout=30),
+                                                                model=SimpleNamespace(provider="demo", model="flash")))
         self.result = RunResult(session_id="sdk-17", turn_id="t2", final_response="检查完毕",
                                 finish_reason=FinishReason.COMPLETED)
         self.handle = create_autospec(HarnessSession, instance=True)
@@ -42,8 +48,9 @@ class AdapterTests(unittest.TestCase):
         self.reader.find.return_value = CANDIDATE
         self.workspace = Path("/workspaces/s17")
         self.journal = create_autospec(ExecutionJournal, instance=True)
+        self.journal.begin.return_value = "attempt"
         self.journal.complete.return_value = self.result.turn_id
-        self.executor = EngineAgentExecutor(harness=self.harness, workspace=self.workspace,
+        self.executor = HarnessExecutor(client=LocalAgentClient(profile="local_v1", harness=self.harness), workspace=self.workspace,
                                             candidates=self.reader, journal=self.journal, now_ms=lambda: 50)
 
     def test_forwards_prompt_and_session_then_attaches_verified_candidate(self):
@@ -72,9 +79,9 @@ class AdapterTests(unittest.TestCase):
             self.result, model_calls=4, usage=TokenUsage(input_tokens=13, output_tokens=2, total_tokens=15))
         recorder = create_autospec(UsageRecorder, instance=True)
         harness = SimpleNamespace(start_session=self.harness.start_session,
-                                  settings=SimpleNamespace(model=SimpleNamespace(provider="demo", model="flash")))
+                                  settings=self.harness.settings)
         self.journal.begin.return_value = "attempt"
-        executor = replace(self.executor, recorder=recorder, harness=harness, candidates=None)
+        executor = replace(self.executor, recorder=recorder, client=replace(self.executor.client, harness=harness), candidates=None)
         executor.execute(RUN, EXECUTE, prompt="测试整轮计量")
         recorder.record.assert_called_once()
         batch, = recorder.record.call_args.args
@@ -128,7 +135,7 @@ class ExecutorCase(ConfigTestCase):
         prepare_database(path)
         self.db_work = self.enterContext(closing(sqlite3.connect(path)))
         self.store = SQLiteWorkerStore(path)
-        self.executor = EngineAgentExecutor(harness=harness, workspace=self.root, candidates=self.reader,
+        self.executor = HarnessExecutor(client=LocalAgentClient(profile="local_v1", harness=harness), workspace=self.root, candidates=self.reader,
                                             journal=ExecutionJournal(path), now_ms=lambda: 50)
         self.runner = DefaultWorkflowRunner(store=self.store, executor=self.executor, now_ms=lambda: 50)
         self.run_id = submit_task(self.store, "sdk", now=1)
@@ -169,7 +176,7 @@ class EngineExecutorTests(ExecutorCase):
 
         self.reader.find.side_effect = read_candidate
         # 重建 SDK，证明历史由持久会话恢复，不依赖旧 Python 对象。
-        other = replace(self.executor, harness=replace(self.executor.harness))
+        other = replace(self.executor, client=replace(self.executor.client, harness=replace(self.executor.client.harness)))
         result = other.execute(repair.snapshot.run, repair.step, prompt="检查边界")
         self.reader.find.assert_called_once_with(repair.snapshot.run, repair.step)
         self.tool.assert_called_once_with()

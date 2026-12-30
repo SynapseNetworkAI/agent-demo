@@ -18,7 +18,8 @@ from agent_workflow.adapters.workspace import WorkspaceManager, git
 from agent_workflow.config import get_settings
 from agent_workflow.workflow.domain import state
 from agent_workflow.workflow.domain.entities import StepStatus, WorkflowStep
-from agent_workflow.workflow.execution.executor import EngineAgentExecutor
+from agent_harness_sdk.providers.local import LocalAgentClient
+from agent_workflow.workflow.execution.executor import HarnessExecutor
 from agent_workflow.workflow.execution.contracts import AgentExecutor, HealthCheckResult, WorkerOutcome
 from agent_workflow.workflow.persistence.turn_store import ExecutionJournal
 from agent_workflow.workflow.persistence.sqlite_worker import SQLiteWorkerStore
@@ -118,8 +119,8 @@ class WorkerEntryTests(unittest.TestCase):
             main(["--profile", "local_v1", "--database", str(self.path)])
         once.assert_called_once()
         runner = once.call_args.args[0]
-        self.assertIsInstance(runner.executor, EngineAgentExecutor)
-        harness = runner.executor.harness
+        self.assertIsInstance(runner.executor, HarnessExecutor)
+        harness = runner.executor.client.harness
         self.assertIsInstance(harness, AgentHarness)
         self.assertEqual(runner.store.path, self.path.resolve())
         self.assertEqual(harness.settings.session.database, harness_settings().session.database)
@@ -172,7 +173,7 @@ class WorkerEntryTests(unittest.TestCase):
         self.assertTrue(snapshot.run.external_session_id)
         self.assertTrue(snapshot.steps[0].turn_id)
         self.assertEqual(self.store.get(newer), queued)
-        self.assertEqual(self.store.list_runs(submitted_by="local", status=None, q=None, limit=10, offset=0), ())
+        self.assertEqual(self.store.list_cards(submitted_by="local", status=None, q=None, limit=10, offset=0), ())
 
     def test_empty_queue_stays_empty_on_script_and_module_start(self):
         """空库通过脚本或模块启动时都不能自动创建调试任务。"""
@@ -250,7 +251,7 @@ class WorkerEntryTests(unittest.TestCase):
         tool = Mock(return_value="20 GiB")
         harness = AgentHarness(settings=settings, model=model)
         harness.registry.register("read_limit", tool, description="读取边界", parameters={"type": "object"})
-        executor = EngineAgentExecutor(harness=harness, journal=ExecutionJournal(self.path), now_ms=lambda: 100)
+        executor = HarnessExecutor(client=LocalAgentClient(profile="local_v1", harness=harness), journal=ExecutionJournal(self.path), now_ms=lambda: 100)
         result = executor.execute(run, work.step, prompt="告警边界是多少？")
         updated = self.store.get(self.old)
         external = updated.run.external_session_id

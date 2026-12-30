@@ -16,7 +16,7 @@
 
 ## 05 · 用状态机包住已有的 run
 
-在 [engine.py](../../../agent-harness/src/agent_harness/engine.py) 外层加一个工作流。`run()` 在 `EXECUTING` 里生成候选。`Answer` 是本轮可展示的文本。工作流依据工具保存的候选、验收器报告和外部交付记录决定是否前进。
+在 [engine.py](../../../local-harness/src/agent_harness/engine.py) 外层加一个工作流。`run()` 在 `EXECUTING` 里生成候选。`Answer` 是本轮可展示的文本。工作流依据工具保存的候选、验收器报告和外部交付记录决定是否前进。
 
 **读图方法**　方框是 `WorkflowState`，箭头上的英文是 `WorkflowEvent`。每条带事件的箭头对应一次 `transition` 调用。创建任务时由数据库给出初始状态 `PENDING`，首次领取才会触发 `CLAIMED`。
 
@@ -143,7 +143,7 @@ with TemporaryDirectory() as root:
 PY
 ```
 
-预期看到 `['user', 'assistant']` 和 `模拟远端写入 1 恢复消息 0`。异常从 `with` 传出，[SessionManager.open](../../../agent-harness/src/agent_harness/session/manager.py) 跳过正常保存逻辑。即使改为每条消息都保存，也只能证明工具请求曾被提议。要判断写入结果，需要外层预先记录操作标识，并能查询远端。
+预期看到 `['user', 'assistant']` 和 `模拟远端写入 1 恢复消息 0`。异常从 `with` 传出，[SessionManager.open](../../../local-harness/src/agent_harness/session/manager.py) 跳过正常保存逻辑。即使改为每条消息都保存，也只能证明工具请求曾被提议。要判断写入结果，需要外层预先记录操作标识，并能查询远端。
 
 <a id="task06"></a>
 

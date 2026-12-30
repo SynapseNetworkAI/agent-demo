@@ -2,9 +2,9 @@
 
 > 完整自动流程见[从开发到草稿 PR](automated-development.md)。下文的单步与只读示例用于调试。当前 `ds_v1` 使用隔离副本，跨开发、写测试和修复步骤传递提交，不共享 SDK 对话。
 
-[项目首页](../../README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../agent-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
+[项目首页](../../README.md) · [Worker 分派与执行](workflow-process.md#execute) · [当前引擎循环](../../local-harness/docs/agent-loop.md) · [并发领取](workflow-claim.md)
 
-**已经拆成两个 Python 子项目。** [agent-harness](../../agent-harness/README.md) 提供自研接口，[agent-workflow](../README.md) 负责看板和调度。先读[拆分后的调试与手写路线](next-steps.md)。下图展示完整目标，其中 Codex、自动准备代码副本、独立验收和交付仍是后续规划。
+[agent-workflow](../README.md) 负责看板、执行凭据和交付。[公共 agent-harness](../../agent-harness/docs/architecture.md) 提供文本与会话接口，[local-harness](../../local-harness/README.md) 是其中一个可选后端。开发、写测试和修复使用同一个应用执行器。下图展示正常执行分支，租约接管和失败重试见[执行日志](execution-journal.md)。
 
 ## 1. 先确定你要替换的是哪一层
 
@@ -15,11 +15,11 @@
 | 把本次执行委托给 DeepSeek Harness | 选择 DeepSeek Harness SDK 适配器 | DeepSeek Harness 运行时 |
 | 把本次执行委托给 Codex | 选择 Codex SDK 适配器 | Codex 运行时 |
 
-[Model.decide](../../agent-harness/src/agent_harness/contracts.py) 只做一次模型决策，交回 `Call` 或 `Answer`。[AgentExecutor.execute](../src/agent_workflow/workflow/execution/contracts.py) 负责一次完整的执行步骤。第三方 Agent SDK 应接在后者。把它包进 `model.decide` 会让两个循环同时管理工具和历史，难以判断是哪一层发起了操作。
+[Model.decide](../../local-harness/src/agent_harness/contracts.py) 只做一次模型决策，交回 `Call` 或 `Answer`。[AgentExecutor.execute](../src/agent_workflow/workflow/execution/contracts.py) 负责一次完整的执行步骤。第三方 Agent SDK 应接在后者。把它包进 `model.decide` 会让两个循环同时管理工具和历史，难以判断是哪一层发起了操作。
 
 ```mermaid
 flowchart TD
-    UI["agent-web 提交任务"] --> API["agent-workflow · FastAPI"]
+    UI["agent-workflow-web 提交任务"] --> API["agent-workflow · FastAPI"]
     API --> DB["任务入队，保存执行配置"]
     Boot["Worker 按配置装配执行器并 initialize"] --> Q["next_step 只读查找匹配的步骤"]
     DB --> Q
@@ -31,11 +31,11 @@ flowchart TD
     W -->|是| Snap{"检查快照与票据"}
     Snap -->|身份矛盾| Bad["抛出 WorkflowDataError"]
     Snap -->|已失效| Lost["LEASE_LOST"]
-    Snap -->|有效| R["首次 EXECUTE 使用已装配的 AgentExecutor"]
+    Snap -->|有效| R["HarnessExecutor 打开公共 AgentClient"]
     R -->|local| L["本地适配器"]
     R -->|deepseek_harness| D["DeepSeek 适配器"]
     R -->|codex| C["Codex 适配器"]
-    L --> H["agent-harness SDK"]
+    L --> H["local-harness SDK"]
     H --> M["engine.run 与 Model.decide"]
     D --> DS["DeepSeek Harness 运行时"]
     C --> CS["Codex 运行时"]
@@ -43,46 +43,29 @@ flowchart TD
     DS --> E
     CS --> E
     E --> F["Worker 提交 StepResult"]
-    F -->|有有效候选| V["另领 VERIFY · 独立验收"]
+    F -->|开发提交| Test["新建测试 EXECUTE 步骤"]
+    Test --> Q
+    F -->|候选已登记| V["另领 VERIFY · 独立验收"]
     F -->|无有效候选| B["记录受阻原因"]
-    V -->|通过| A["人工审批"]
-    A -->|批准| P["交付器创建并核对草稿 PR"]
+    V -->|通过| P["自动创建并核对草稿 PR"]
+    V -->|可修复| Fix["新建修复 EXECUTE 步骤"]
+    Fix --> Q
+    P --> Done["完成"]
 ```
 
-图中三个分支每次只走一个。验收失败且还有修复机会时，工作流创建新的 `EXECUTE` 步骤。续租、审批、交付和过期恢复不因更换 SDK 而改变。
+图中三个供应商分支每次只走一个。租约续期、独立验收、恢复和 GitHub 交付由 Workflow 负责。自研后端目前没有编辑代码的工具，开发任务默认使用 `ds_v1`。
 
-## 2. 两个子项目如何划分
+## 2. 公共库与应用如何划分
 
-```text
-agent-demo/
-├── pyproject.toml、uv.lock            uv workspace 和共享锁文件
-├── agent-web/                         前端只访问 /api/tasks
-├── agent-workflow/
-│   ├── config/、sql/、data/、infra/    任务库、外部 SDK 目录与启动脚本
-│   ├── pyproject.toml                 选装 local 或 deepseek
-│   ├── tests/                         HTTP、事务、适配器与官方运行时联调
-│   └── src/agent_workflow/
-│       ├── api/                       FastAPI 与任务看板
-│       ├── workflow/                  Worker、租约、候选与执行记录
-│       ├── adapters/deepseek.py       官方 SDK 和持久会话
-│       ├── workflow/execution/executor.py       自研 SDK 的适配器
-│       ├── bootstrap.py               仅导入选中的 SDK
-│       └── config.py、database.py      工作流配置解析与 SQLite 连接管理
-└── agent-harness/
-    ├── config/、sql/、data/、infra/    自研模型、分词器、会话库与命令行
-    ├── pyproject.toml
-    ├── tests/                         SDK、引擎、会话、上下文和模型适配器
-    └── src/agent_harness/
-        ├── harness/sdk.py             start_session 和 resume_session
-        ├── harness/session.py         HarnessSession.run 与轮次校验
-        ├── harness/result.py          EngineResult 和 RunResult
-        ├── engine.py、contracts.py     Agent Loop 和模型协议
-        └── models/、context/、session/、tools/
-```
+| 代码位置 | 负责什么 |
+| --- | --- |
+| [工作流装配](../src/agent_workflow/bootstrap.py) | 读取部署配置并选择工厂，注入执行日志和 SQLite 计量存储 |
+| [HarnessExecutor](../src/agent_workflow/workflow/execution/executor.py) | 将一次步骤执行串成打开会话、登记、复核、调用、记录用量与确认结果 |
+| [公共 SDK](../../agent-harness/src/agent_harness_sdk/) | 供应商依赖、会话和事件、健康探测、脱敏诊断、价格计算 |
+| [自研引擎](../../local-harness/src/agent_harness/) | 本地模型适配、上下文、工具循环和会话存储 |
+| [RAG](../../agent-rag/src/agent_rag/runtime.py) | 使用无工具文本客户端，自行限制可见证据和预算，独立保存实验记录 |
 
-**依赖只朝一个方向。** Workflow 的本地适配器导入 `agent_harness` 的公开 SDK。Harness 可以在无 FastAPI、无任务表、无 Worker 的环境里运行。仅使用 Codex 的 Worker 也应能在未安装本地分词器的环境里启动。任务实体、`Candidate`、`StepResult` 和 PR 操作都留在 Workflow。
-
-两边都有“工具”，可以按权限来划分。Harness 可以获得任务工作区内的读写或测试能力。仓库选择、写入范围、可信候选核验、审批决定和 PR 凭据由工作流掌管。用户传入的仓库别名先经白名单解析，避免直接用作路径或命令。
+`agent_workflow` 只依赖 `agent_harness_sdk` 的公共接口。选择供应商需要修改配置和安装可选依赖，调度器与状态机无需判断供应商。实际导入方向由[边界测试](../tests/workflow/test_sdk_boundary.py)检查。
 
 ## 3. 两个 ID 的归属与绑定时机
 
@@ -93,49 +76,45 @@ agent-demo/
 | `workflow_runs.run_id` | 17 | 看板查任务、Worker 领步骤 |
 | `workflow_runs.session_id` | wf-17 | Workflow 分配的追踪号，DeepSeek 用它定位本机目录 |
 | `workflow_runs.harness_profile` | local_v1 | 入队时固定，之后按原配置恢复 |
-| `workflow_runs.external_session_id` | sdk-90 | 首次业务执行成功后绑定。自研对应 `sessions.session_id`，DeepSeek 对应 `session.id` |
+| `workflow_runs.external_session_id` | sdk-90 | 首次业务执行成功后绑定。自研对应 `sessions.session_id`，DeepSeek 对应 `session.id`，Codex 对应 `thread.id` |
 | `workflow_agent_turns.sdk_session_id` | sdk-90 | 请求前暂记的句柄 ID，供中断核对。不能凭 STARTED 宣称绑定成功 |
 | `workflow_steps.turn_id` | t1 | 完成步骤时引用本次已确认的执行记录，与会话编号独立 |
 
 编号为简写。同一任务第二次提问沿用 wf-17 和 sdk-90，轮次变成 t2。唯一索引保护 `(harness_profile, external_session_id)`，同一配置下两张卡不能持有同一 SDK 会话。恢复失败时保留原绑定，不会另开空白会话。
 
-### 两个适配器共用的流程
+### 三种会话后端共用的流程
 
 ```mermaid
 sequenceDiagram
     participant W as Worker
-    participant A as AgentExecutor 适配器
+    participant A as HarnessExecutor
     participant J as ExecutionJournal
-    participant S as SDK
+    participant S as AgentClient
     W->>A: execute(run, step, prompt)
-    Note over A,S: DeepSeek 启动子进程时注入 DSH_PERMISSION_MODE
-    alt external_session_id 为空
-        A->>S: start_session()，不提供会话号
-    else 已绑定 sdk-90
-        A->>S: resume_session(sdk-90)
-    end
-    S-->>A: session.id = sdk-90
-    A->>J: begin，校验配置和租约，登记 STARTED
-    Note over J: 首轮的 external_session_id 仍为空
+    A->>S: open(scope, external_session_id)
+    S-->>A: 返回新建或恢复的 AgentSession
+    A->>J: begin 校验绑定、登记 STARTED
+    J-->>A: invocation_id
     A->>J: check_before_input 再次复核租约
-    A->>S: session.run(prompt)
-    alt 得到匹配的完整回答
-        S-->>A: RunResult
-        A->>A: 在写事务外核验本步候选提交
-        A->>J: complete，重新检查执行权和句柄编号
-        Note over J: 同一事务写 COMPLETED 和可用引用，首次绑定 sdk-90
-        A-->>W: AgentResult
-        W->>W: 核对候选并提交步骤结果
-    else 已登记，输入后未取得可信回执
-        A-->>W: AttemptInterrupted
-        W->>J: 用最终有效票据提交失败证据
-    else 登记冲突或失租
-        A-->>W: ExecutionInterrupted
-        Note over W,J: 不覆盖正式绑定，不自动重放
+    alt 失去租约
+        A-->>W: 中断，零次业务输入
+    else 持有租约
+        A->>S: session.run(call, prompt)
+        alt 得到匹配的完整回答
+            S-->>A: 公共回执
+            A->>A: 记录用量，核实本步的候选提交
+            A->>J: complete 复核并确认本轮
+            A-->>W: 工作流 AgentResult
+        else 调用失败或结果不明
+            S-->>A: CallError 与已归属的用量
+            A->>A: 保留可验证的费用
+            A-->>W: AttemptInterrupted
+            W->>J: 持有效票据提交失败证据
+        end
     end
 ```
 
-[自研适配器](../src/agent_workflow/workflow/execution/executor.py) 与 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 只向 Worker 返回 `AgentResult`。两者都保留调用时的 `invocation_id`。成功后，自研把真实轮次写入 `turn_id`，DeepSeek 把追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。权限在 SDK 创建或恢复会话时确定。只有业务回答通过校验后才确认绑定。
+成功后，自研后端和 Codex 把真实轮次编号写入 `turn_id`。DeepSeek 把调用追踪号作为 `turn_id`，并将仅在会话内有效的数字轮次存为 `external_turn`。历史查询按执行时的配置和会话定位，公开消息之前校验工作区归属并脱敏。Codex 仅回放用户和助手的文本。
 
 [执行日志](../src/agent_workflow/workflow/persistence/turn_store.py)负责两段短事务。模型和工具运行时不占用工作流写锁。`complete` 不推进状态机版本，`finish` 仍要核对租约、任务版本、步骤、epoch、轮次和 SDK 会话。后续验收只认可独立核实的 Git 候选。SDK 完成一次问答与验收通过是两个事实。
 
@@ -156,7 +135,7 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 
 ### Codex SDK
 
-[Codex SDK 的 Python 文档](https://learn.chatgpt.com/zh-Hans/docs/codex-sdk#python-%E5%BA%93) 描述了对本地 Codex app-server 的控制。Python 包是 [openai-codex](https://pypi.org/project/openai-codex/)，导入名 `openai_codex`。当前 Worker 是同步的，可以从 `Codex` 开始。
+[Codex SDK 的 Python 文档](https://learn.chatgpt.com/zh-Hans/docs/codex-sdk#python-%E5%BA%93) 描述了对本地 Codex app-server 的控制。Python 包是 [openai-codex](https://pypi.org/project/openai-codex/)，导入名 `openai_codex`。同步 Worker 通过 `asyncio.Runner` 管理 `AsyncCodex`。退出会话时关闭运行时，超时后不自动重发。
 
 | 场景 | 适配器需要知道的接口 |
 | --- | --- |
@@ -165,17 +144,19 @@ DeepSeek 支持在创建时指定 ID。本项目统一由 SDK 分配新 ID，后
 | 重启后修复 | 在能读取同一份 Codex 本地状态的环境中调用 `codex.thread_resume(thread_id)` |
 | 读取结果 | 读取 `result.final_response`，另行核对本步骤实际产生的代码变更 |
 
-按任务选择合适的沙箱，先用只读任务验证集成，再给代码修改任务授权隔离的工作区。参考 [线程恢复](https://learn.chatgpt.com/docs/codex-sdk#continue-and-resume-a-thread) 和 [沙箱选项](https://learn.chatgpt.com/docs/codex-sdk#sandbox-presets)。SDK 请求的工具执行授权和看板里的 PR 审批分属两个环节，不能互相替代。
+按任务选择合适的沙箱，先用只读任务验证集成，再给代码修改任务授权隔离的工作区。参考 [线程恢复](https://learn.chatgpt.com/docs/codex-sdk#continue-and-resume-a-thread) 和 [沙箱选项](https://learn.chatgpt.com/docs/codex-sdk#sandbox-presets)。SDK 使用 `deny_all` 拒绝额外授权请求。Git 操作和 PR 交付由工作流独立完成。
 
 ## 5. 一个配置入口，两个选择维度
 
-[工作流配置](../config/application.toml) 的 `harness.default_profile` 选择新任务的执行器。默认 `ds_v1`。[Harness 配置](../../agent-harness/config/application.toml) 的 `model.provider` 只选择自研 SDK 使用的模型。两者都可以使用 DeepSeek，但执行工具和管理历史的代码完全不同。
+[工作流配置](../config/application.toml) 的 `harness.default_profile` 选择新任务的执行器。默认 `ds_v1`。[Harness 配置](../../local-harness/config/application.toml) 的 `model.provider` 只选择自研 SDK 使用的模型。两者都可以使用 DeepSeek，但执行工具和管理历史的代码完全不同。
 
 | 配置名 | Worker 事先装配的对象 | 依赖 |
 | --- | --- | --- |
-| `ds_v1` | [DeepSeekHarnessExecutor](../src/agent_workflow/adapters/deepseek.py) | 官方 `deepseek-harness-sdk==0.3.0rc2` 及其同版本运行时 |
-| `local_v1` | [EngineAgentExecutor](../src/agent_workflow/workflow/execution/executor.py) | 工作区 `agent-harness`，已接入自研 SDK |
-| Codex | 设计预留 | 当前未注册，未知后端启动时报错 |
+| `ds_v1` | [DeepSeekAgentClient](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py) | `deepseek-harness-sdk==0.3.0rc2` |
+| `local_v1` | [LocalAgentClient](../../agent-harness/src/agent_harness_sdk/providers/local.py) | 工作区 `local-harness` |
+| `codex_v1` | [CodexAgentClient](../../agent-harness/src/agent_harness_sdk/providers/codex.py) | `openai-codex==0.180.0`，按配置示例启用 |
+
+**启用 Codex**　从仓库根目录执行 `uv sync --locked --package agent-workflow --extra codex --inexact --python 3.12`。为与 Worker 相同的系统用户在独立 `CODEX_HOME=<data_root>/codex` 下完成登录。取消配置示例的注释，填入该账号模型列表中可用的名称。选择 `codex_v1` 后重启 API 和 Worker。预检只读登录状态和模型目录。测试前确认沙箱权限，代码编辑需要 `workspace-write`。公共层不会使用用户默认的 Codex 工作目录。
 
 [配置加载器](../src/agent_workflow/config.py) 读取部署设置。[工厂](../src/agent_workflow/bootstrap.py) 在领取前实例化一种适配器。不同执行配置可分别启动一个 Worker。创建事务将配置名保存到工单，重发请求复用原绑定。`next_step` 与 `claim` 使用相同的配置过滤条件。一个实例只会领自己支持的工单。更改默认值不会迁移旧会话。不兼容的配置请使用新名字，旧任务完成前保留其目录和旧配置。
 
@@ -233,7 +214,7 @@ health_check_interval = 60
 ```
 
 1. [配置加载器](../src/agent_workflow/config.py) 将权限解析成 `PermissionMode`，允许 `read-only` 和 `workspace-write`。省略时默认只读。未知模式在启动时被拒绝。`local_v1` 有独立的检查开关和间隔，自研工具的授权不走官方权限预设。
-2. [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 为每张卡选择专属的 `dsh_home` 和 `cwd`。构造 `DeepSeekHarness` 时传入 `env={"DSH_PERMISSION_MODE": mode}`，只影响本次 SDK 子进程。首次直接 `start_session()`。已有会话可能保存着旧预设，因此恢复使用 `resume_session(external_session_id, {"permission_mode": mode})`。
+2. [DeepSeek 适配器](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py) 为每张卡选择专属的 `dsh_home` 和 `cwd`。构造 `DeepSeekHarness` 时传入 `env={"DSH_PERMISSION_MODE": mode}`，只影响本次 SDK 子进程。首次直接 `start_session()`。已有会话可能保存着旧预设，因此恢复使用 `resume_session(external_session_id, {"permission_mode": mode})`。
 3. 取得句柄后执行 `begin → check_before_input → session.run(prompt) → complete`。发送前失去执行权就停止。每次业务尝试只提交一次任务输入，取消单独的权限命令。SDK 内部可以多次调用模型和工具。会话号、结束原因 `completed` 和非空正文都通过检查后才确认结果。
 
 只读适合分析任务。需要写文件时，先为任务准备隔离的代码副本，再启用 `workspace-write`。目录默认是空的，授权写入不会自动检出仓库、生成提交或批准 PR。任务保存的是配置名，原地提高该配置权限会影响后续恢复的会话。建议给可写任务分配新配置名，保留旧配置供原任务使用。

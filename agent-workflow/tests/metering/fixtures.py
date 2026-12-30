@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from agent_workflow.metering import Charge, Granularity, ModelUsage, Money, PriceRule, UsageBatch
+from agent_harness_sdk.metering import Charge, Granularity, ModelUsage, Money, PriceRule, UsageBatch
 
 RULE = PriceRule(
     version="demo-1", provider="demo", model="flash", currency="CNY",

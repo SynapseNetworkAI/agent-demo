@@ -1,6 +1,6 @@
 # 用 Python 手写一个能恢复任务的研发 Agent
 
-[项目首页](../../agent-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
+[项目首页](../../local-harness/README.md) · [先跑完整案例](python-agent/replay.md) · [第一天](python-agent/01-runtime.md) · [第二天](python-agent/02-workflow.md) · [第三天](python-agent/03-delivery.md) · [第四天](python-agent/04-evaluation.md)
 
 **13.1～13.5 已完成。** [单任务成本报告](metering.md)已串起 SDK 回执、计价、SQLite 保存和看板展示。下一步是 13.6，记录每次执行使用的版本。
 
@@ -10,15 +10,15 @@
 
 | 学习日 | 题目 | 工程进度 | 对照证据和下一次练习 |
 | --- | --- | --- | --- |
-| [第一天](python-agent/01-runtime.md) | 01 Token 预算 | ✅ 已实现 | [上下文策略测试](../../agent-harness/tests/context/test_context_strategy.py)，解释工具定义为什么只扣一次 |
-| 第一天 | 02 按轮裁剪 | ✅ 已实现 | [窗口](../../agent-harness/src/agent_harness/context/window.py)，画出工具请求与结果的分界 |
-| 第一天 | 03 工具循环 | ✅ 已实现 | [模型循环测试](../../agent-harness/tests/models/test_deepseek_loop.py)，解释最后一步拒绝工具调用 |
-| 第一天 | 04 增量摘要 | ✅ 已实现 | [摘要测试](../../agent-harness/tests/context/summary/test_summary_strategy.py)，复现摘要超时保留检查点 |
+| [第一天](python-agent/01-runtime.md) | 01 Token 预算 | ✅ 已实现 | [上下文策略测试](../../local-harness/tests/context/test_context_strategy.py)，解释工具定义为什么只扣一次 |
+| 第一天 | 02 按轮裁剪 | ✅ 已实现 | [窗口](../../local-harness/src/agent_harness/context/window.py)，画出工具请求与结果的分界 |
+| 第一天 | 03 工具循环 | ✅ 已实现 | [模型循环测试](../../local-harness/tests/models/test_deepseek_loop.py)，解释最后一步拒绝工具调用 |
+| 第一天 | 04 增量摘要 | ✅ 已实现 | [摘要测试](../../local-harness/tests/context/summary/test_summary_strategy.py)，复现摘要超时保留检查点 |
 | [第二天](python-agent/02-workflow.md) | 05 状态机 | ✅ 已实现 | [状态测试](../tests/workflow/test_workflow_state.py)，举一个非法迁移 |
 | 第二天 | 06 领取与恢复 | ✅ 已实现 | [恢复测试](../tests/workflow/test_worker_recovery.py)，区分重新领取、重做与采纳 |
 | 第二天 | 07 授权与 Outbox | ✅ 自动授权主流程已接通 | [验收事务](../src/agent_workflow/workflow/persistence/completion.py)和[工作流事件](../sql/schema.sql)。人工审批竞争、独立消费者去重留作扩展 |
 | [第三天](python-agent/03-delivery.md) | 08 恢复前核对 | 🟡 待补 | [重试测试](../tests/api/test_manual_retry.py)已覆盖旧版本和重复请求，补工作区归属冲突时启动次数为零 |
-| 第三天 | 09 事件归并 | 🟡 待补 | [前端时间线](../../agent-web/src/data.ts)已有分页与连续性检查，补 `1,1,3,2` 的去重、补拉和冲突 |
+| 第三天 | 09 事件归并 | 🟡 待补 | [前端时间线](../../agent-workflow-web/src/data.ts)已有分页与连续性检查，补 `1,1,3,2` 的去重、补拉和冲突 |
 | 第三天 | 10 工具与隔离 | ✅ 主流程已实现 | [工作区](../src/agent_workflow/adapters/workspace.py)限制仓库、分支和改动范围，平台沙箱测试需另行启用 |
 | 第三天 | 11 PR 幂等 | ✅ 已实现 | [交付测试](../tests/workflow/test_automated_delivery.py)，模拟丢失响应后只查询原操作 |
 | [第四天](python-agent/04-evaluation.md) | 12 独立验收 | ✅ 已实现，待复盘 | [报告校验](../src/agent_workflow/workflow/domain/verification.py)，讲清错 SHA、零测试和具体断言失败的区别 |
@@ -38,19 +38,19 @@
 
 13.1～13.5 已有实现和自动化回归。后续完整实验见[第四天的架构图](python-agent/04-evaluation.md)。
 
-- [x] 建立 [metering 包](../src/agent_workflow/metering/)、[适配器入口](../src/agent_workflow/adapters/usage/)、[离线表结构](../sql/schema.sql#L177)和[分步测试](../tests/metering/)。
-- [x] **13.1** [ModelUsage.validate](../src/agent_workflow/metering/models.py) 已校验四类互斥 Token、总数、缺失字段、计价结果和东八区日期文本。
+- [x] 建立 [metering 包](../src/agent_workflow/metering/)、[公共计量适配器](../../agent-harness/src/agent_harness_sdk/metering/)、[离线表结构](../sql/schema.sql#L177)和[分步测试](../tests/metering/)。
+- [x] **13.1** [ModelUsage.validate](../../agent-harness/src/agent_harness_sdk/metering/models.py) 已校验四类互斥 Token、总数、缺失字段、计价结果和东八区日期文本。
 - [x] **13.2** [DeepSeek 最终响应与中断采集](deepseek-usage.md)和自研 SDK 整轮用量适配。
 - [x] **13.3** 按供应商、模型和事件时间选择价目版本。查不到价格保留已知用量。
 - [x] **13.4** 执行日志与模型明细直接关联。已验证并发重放、冲突回滚、补价、失败隔离和任务汇总。
-- [x] **13.5** [任务详情](../../agent-web/docs/ui-design.md)分别展示任务和步骤的用量采集、计价完成度与分币种费用。已验证 [DeepSeek 分时定价与历史补价](metering.md#reprice)，覆盖重复执行、并发与回滚。
+- [x] **13.5** [任务详情](../../agent-workflow-web/docs/ui-design.md)分别展示任务和步骤的用量采集、计价完成度与分币种费用。已验证 [DeepSeek 分时定价与历史补价](metering.md#reprice)，覆盖重复执行、并发与回滚。
 - [ ] **13.6** 固化开发、写测试和修复的 Prompt、模型、SDK、技能、验收器和执行策略版本。
 - [ ] **13.7** 从真实仓库任务建立带固定基线提交、可重复运行环境和风险边界的评估集。
 - [ ] **13.8** 用独立保留用例复核候选提交，阻止零测试、旧报告和擅自修改验收条件的候选通过。
 - [ ] **13.9** 同一任务在两个版本分别隔离执行，比较首轮通过率、最终通过率、退化样本和完整费用。
 - [ ] **13.10** 单独记录人工修改时长，复盘高频失败，补充回归用例并重跑。
 
-[自研 Harness 的策略对照](../../agent-harness/docs/evaluation.md)保留为选修。完成 Workflow 评测后，继续追踪和监控、多 Agent 编排与 MCP、长期记忆与 RAG、分布式 Worker。
+[自研 Harness 的策略对照](../../local-harness/docs/evaluation.md)保留为选修。完成 Workflow 评测后，继续追踪和监控、多 Agent 编排与 MCP、长期记忆与 RAG、分布式 Worker。
 
 <a id="worker-path"></a>
 
@@ -67,7 +67,7 @@
 | 4 | [SQLiteWorkerStore.__init__、next_step](workflow-walkthrough.md#next-step) | 从整个队列选择最早可领取的步骤，测试同任务互斥和租约到期 |
 | 5 | [claim 与 transition](workflow-claim.md) | 初次领取后任务为 `EXECUTING`，步骤为 `RUNNING`。回到 `_claim_one`，用 `get` 核对持有人、版本和期限，再组装 `ClaimedStep` |
 | 6 | [`_process` 分派与分组测试](workflow-process.md) | 先按 `StepKind` 选择 `_execute` 或 `_verify`，再单独手写提问、执行结果与验收报告的转换 |
-| 7 | [EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) → [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) → [engine.run](../../agent-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
+| 7 | [HarnessExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) → [HarnessSession.run](../../local-harness/src/agent_harness/harness/session.py) → [engine.run](../../local-harness/src/agent_harness/engine.py) | 按[练习 E](workflow-process.md#harness)先测轮次和 SDK，再测执行器与候选证据 |
 | 8 | `store.finish` → `run_once` | `finish` 接受结果后按事件返回 `COMPLETED`、`BLOCKED` 或 `PAUSED`，拒绝旧票据时返回 `LEASE_LOST` |
 | 9 | [SQLiteWorkerStore.renew](workflow-recovery.md#renew) | [RenewTests](../tests/workflow/renew_lab.py) 覆盖到期前 1 毫秒、到期瞬间、过时票据、两个连接的竞争和回滚 |
 | 10 | [LeaseHeartbeat → run_once](workflow-recovery.md#heartbeat-tests) | 复测 [11 个线程测试与 6 个接入测试](../tests/workflow/heartbeat_lab.py)。异常退出也清理线程，`finish` 必须使用最新票据 |
@@ -92,7 +92,7 @@
 
 > **DISK-17**　测试仓库规定剩余空间**低于** 20 GiB 才告警。现在恰好剩 20 GiB 也报警。请找出原因，给出最小改动，跑边界测试。验证完成并取得批准后，只创建一份草稿 PR。禁止合并。
 
-这里的 `disk_alert.py` 是**练习仓库**里的虚拟文件。它与本项目已有的 [get_disk_space](../../agent-harness/src/agent_harness/tools/system/system_info.py) 分工不同。后者查询容量，练习仓库用容量判断是否报警。全程用固定数字、本地模型替身、临时 SQLite 和模拟 Git 服务，无需修改真实磁盘工具或发布 PR。
+这里的 `disk_alert.py` 是**练习仓库**里的虚拟文件。它与本项目已有的 [get_disk_space](../../local-harness/src/agent_harness/tools/system/system_info.py) 分工不同。后者查询容量，练习仓库用容量判断是否报警。全程用固定数字、本地模型替身、临时 SQLite 和模拟 Git 服务，无需修改真实磁盘工具或发布 PR。
 
 | 输入 | 旧版 v0，`free_gib <= 20` | 候选 v1，`free_gib < 20` | 业务验收 |
 | --- | --- | --- | --- |
@@ -185,10 +185,10 @@ flowchart TD
 
 | 边界 | 仓库当前已有 | 接下来自己写 |
 | --- | --- | --- |
-| 入口和模型 | [run_from_config 与 run](../../agent-harness/src/agent_harness/engine.py)、[Model 协议](../../agent-harness/src/agent_harness/contracts.py)、[适配器工厂](../../agent-harness/src/agent_harness/models/factory.py)、[DeepSeek](../../agent-harness/src/agent_harness/models/deepseek.py) | 在外层调用 `run()`，注入本阶段允许的工具和模型。OpenAI 调用仍是独立练习 |
-| 工具 | [ToolRegistry](../../agent-harness/src/agent_harness/tools/registry.py) 向模型提供 schemas，向引擎提供函数 | 给练习仓库增加受限读取和提出候选两个工具。交付写入交给外层 |
-| 会话和上下文 | [SessionManager](../../agent-harness/src/agent_harness/session/manager.py)、[ContextManager](../../agent-harness/src/agent_harness/context/manager.py)、[增量摘要](../../agent-harness/src/agent_harness/context/summary/strategy.py) | 直接复用。当前轮过长、工具结果分页和长期记忆可等主线跑通后再做 |
-| 任务和验收 | [工作流库](../sql/schema.sql) 与 [会话库](../../agent-harness/sql/schema.sql) 分开管理 | 跟踪真实候选 SHA 和报告，复习第 12 题 |
+| 入口和模型 | [run_from_config 与 run](../../local-harness/src/agent_harness/engine.py)、[Model 协议](../../local-harness/src/agent_harness/contracts.py)、[适配器工厂](../../local-harness/src/agent_harness/models/factory.py)、[DeepSeek](../../local-harness/src/agent_harness/models/deepseek.py) | 在外层调用 `run()`，注入本阶段允许的工具和模型。OpenAI 调用仍是独立练习 |
+| 工具 | [ToolRegistry](../../local-harness/src/agent_harness/tools/registry.py) 向模型提供 schemas，向引擎提供函数 | 给练习仓库增加受限读取和提出候选两个工具。交付写入交给外层 |
+| 会话和上下文 | [SessionManager](../../local-harness/src/agent_harness/session/manager.py)、[ContextManager](../../local-harness/src/agent_harness/context/manager.py)、[增量摘要](../../local-harness/src/agent_harness/context/summary/strategy.py) | 直接复用。当前轮过长、工具结果分页和长期记忆可等主线跑通后再做 |
+| 任务和验收 | [工作流库](../sql/schema.sql) 与 [会话库](../../local-harness/sql/schema.sql) 分开管理 | 跟踪真实候选 SHA 和报告，复习第 12 题 |
 | 后台执行 | [领取与并发测试](workflow-claim.md) · [Worker 调试指南](workflow-worker.md) | 沿[调用链](#worker-path)复盘失租与恢复 |
 | 任务评测 | [计量框架](metering.md)与[执行日志](execution-journal.md) | 在 Workflow 统计失败和重试，按版本比较同一组独立验收结果 |
 

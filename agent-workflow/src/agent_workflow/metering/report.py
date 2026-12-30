@@ -2,10 +2,20 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from typing import Protocol
+
+from agent_harness_sdk.metering import Granularity, Money, UsageConflict
 
 from ..workflow.domain.entities import StepPurpose
-from .models import AttemptUsage, Coverage, Granularity, Money, PricingStatus, UsageConflict, UsageStatus
-from .recorder import UsageStore
+from .models import AttemptUsage, Coverage, PricingStatus, UsageStatus
+
+
+class TaskUsageReader(Protocol):
+    """报告只需读取任务的全部尝试。写入和幂等合并由 SDK 的 UsageWriter 约定。"""
+
+    def load_task(self, run_id: int) -> tuple[AttemptUsage, ...]:
+        """包括未采集用量的尝试。没有尝试时返回空元组，任务不存在时抛 KeyError。"""
+        ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -49,7 +59,7 @@ class TaskCostReport:
 class TaskCostReporter:
     """把纯统计与读取分开，便于用固定输入直接验证金额和覆盖率。"""
 
-    store: UsageStore
+    store: TaskUsageReader
 
     def summarize(self, attempts: tuple[AttemptUsage, ...]) -> CostSummary:
         """每个 invocation_id 计一次，重复编号或批次归属错误抛 UsageConflict。

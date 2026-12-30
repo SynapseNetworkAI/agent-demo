@@ -5,8 +5,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol
 
-from .calculator import CostCalculator
-from .models import ModelUsage, Money
+from agent_harness_sdk.metering import CostCalculator, ModelUsage, Money
 
 
 class PricingGap(StrEnum):

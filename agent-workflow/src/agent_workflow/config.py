@@ -3,14 +3,15 @@
 import os
 import tomllib
 from dataclasses import dataclass, field
-from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from enum import StrEnum
 from functools import cache
 from pathlib import Path
 
-from .db_time import db_time, unix_ms
-from .metering import PriceRule, VersionedPriceCatalog
+from agent_harness_sdk.contracts import PermissionMode
+from agent_harness_sdk.metering import VersionedPriceCatalog
+from agent_harness_sdk.metering.catalog import load_catalog
+
 from .workflow.domain.errors import ConfigurationError
 from .workflow.domain.repository import Repository
 
@@ -18,13 +19,7 @@ from .workflow.domain.repository import Repository
 class Backend(StrEnum):
     LOCAL = "local"
     DEEPSEEK = "deepseek_harness"
-
-
-class PermissionMode(StrEnum):
-    """服务端允许的工作区权限。任务标题、模型回答和前端参数都不能指定权限。"""
-
-    READ_ONLY = "read-only"              # 代码阅读、需求分析，默认使用。
-    WORKSPACE_WRITE = "workspace-write"  # 允许在授权的独立工作区修改代码。
+    CODEX = "codex"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,20 +44,46 @@ class LocalProfile(ExecutorProfile):
 
     backend: Backend = Backend.LOCAL
 
+    @property
+    def allow_workspace(self) -> bool:
+        """保留自研引擎原有的工作区绑定，实际可用工具由本地配置决定。"""
+        return True
+
+    @property
+    def request_budget_ms(self) -> int | None:
+        return None  # 使用工作流默认租期，执行中依靠心跳续期。
+
 
 @dataclass(frozen=True, slots=True)
-class DeepSeekProfile(ExecutorProfile):
+class RemoteProfile(ExecutorProfile):
     """运行时数据与任务文件分开存放。只允许服务端配置，禁止从用户问题拼路径。"""
 
     model: str
     home_root: Path
     workspace_root: Path
     request_timeout_seconds: int
-    backend: Backend = Backend.DEEPSEEK
     permission_mode: PermissionMode = PermissionMode.READ_ONLY
 
+    @property
+    def allow_workspace(self) -> bool:
+        return self.permission_mode == PermissionMode.WORKSPACE_WRITE
 
-Profile = LocalProfile | DeepSeekProfile
+    @property
+    def request_budget_ms(self) -> int:
+        return self.request_timeout_seconds * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class DeepSeekProfile(RemoteProfile):
+    backend: Backend = field(default=Backend.DEEPSEEK, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CodexProfile(RemoteProfile):
+    backend: Backend = field(default=Backend.CODEX, init=False)
+
+
+Profile = LocalProfile | DeepSeekProfile | CodexProfile
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,46 +143,10 @@ def _data_root(workflow: dict, root: Path) -> Path:
     if root.is_relative_to(data_root) or (data_root.exists() and not data_root.is_dir()):
         raise ConfigurationError("请为 workflow.data_root 指定独立目录，不能包含项目自身")
     # 工作树对 Agent 可写，不能经符号链接与会话或任务库重叠。
-    for child in ("workspace", "dsh", "workflow.sqlite3", "archive-origins"):
+    for child in ("workspace", "dsh", "codex", "workflow.sqlite3", "archive-origins"):
         if (data_root / child).is_symlink():
             raise ConfigurationError(f"workflow.data_root 下的 {child} 不能是符号链接")
     return data_root
-
-
-def _price_catalog(section: dict) -> VersionedPriceCatalog:
-    """价格只读 Workflow 配置。未配置规则时保留 Token，不套用测试单价。"""
-    if not isinstance(section, dict) or not isinstance(section.get("prices", []), list):
-        raise ConfigurationError("metering.prices 必须是 TOML 表数组")
-
-    def timestamp(value: str) -> int:
-        if not isinstance(value, str):
-            raise ValueError("价目时间需要东八区整秒文本")
-        result = unix_ms(value)
-        if db_time(result) != value:
-            raise ValueError("价目时间需要东八区整秒文本")
-        return result
-
-    # TOML 中不加引号的日期由 tomllib 解析成 date。拒绝字符串和 datetime，
-    # 否则类型不一致会让假日悄悄落入工作日高峰价。
-    holidays = section.get("off_peak_dates", [])
-    if not isinstance(holidays, list) or any(type(day) is not date for day in holidays):
-        raise ConfigurationError("metering.off_peak_dates 需要不带引号的 TOML 日期数组")
-    rules = []
-    for number, spec in enumerate(section.get("prices", []), start=1):
-        try:
-            rules.append(PriceRule(
-                version=spec["version"], provider=spec["provider"], model=spec["model"],
-                currency=spec["currency"], valid_from_ms=timestamp(spec["valid_from"]),
-                valid_until_ms=timestamp(spec["valid_until"]) if "valid_until" in spec else None,
-                input_per_million=Decimal(str(spec["input_per_million"])),
-                cache_read_per_million=Decimal(str(spec["cache_read_per_million"])),
-                cache_write_per_million=Decimal(str(spec["cache_write_per_million"])),
-                output_per_million=Decimal(str(spec["output_per_million"])),
-                peak_multiplier=Decimal(str(spec.get("peak_multiplier", 1))),
-            ))
-        except (OSError, OverflowError, ValueError, TypeError, KeyError, InvalidOperation) as exc:
-            raise ConfigurationError(f"metering.prices 第 {number} 条的字段、时间或金额格式错误") from exc
-    return VersionedPriceCatalog(rules=tuple(rules), off_peak_dates=frozenset(holidays))
 
 
 def _read_settings(path: Path | None) -> WorkflowSettings:
@@ -202,7 +187,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         }
         if backend is Backend.LOCAL:
             if "permission_mode" in spec:
-                raise ConfigurationError(f"{name}.permission_mode 仅用于 DeepSeek Harness，不能约束自研工具")
+                raise ConfigurationError(f"{name}.permission_mode 仅用于 DeepSeek Harness 或 Codex，不能约束自研工具")
             profiles[name] = LocalProfile(name, **health)
             continue
         timeout = spec["request_timeout_seconds"]
@@ -213,8 +198,13 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
             mode = PermissionMode(spec.get("permission_mode", PermissionMode.READ_ONLY))
         except ValueError as exc:
             raise ConfigurationError(f"{name}.permission_mode 仅支持 read-only 或 workspace-write") from exc
-        profiles[name] = DeepSeekProfile(
-            name=name, model=spec["model"], home_root=data_root / "dsh",
+        # 供应商运行目录不能混用。配置中不接受调用方自定义的凭据目录。
+        profile_type, home = {
+            Backend.DEEPSEEK: (DeepSeekProfile, "dsh"),
+            Backend.CODEX: (CodexProfile, "codex"),
+        }[backend]
+        profiles[name] = profile_type(
+            name=name, model=spec["model"], home_root=data_root / home,
             workspace_root=data_root / "workspace", request_timeout_seconds=timeout,
             permission_mode=mode, **health,
         )
@@ -222,7 +212,7 @@ def _read_settings(path: Path | None) -> WorkflowSettings:
         source=source, data_root=data_root, database=data_root / "workflow.sqlite3",
         default_profile=config["default_profile"], profiles=profiles,
         repositories=repositories, verification_image=image,
-        price_catalog=_price_catalog(data.get("metering", {})),
+        price_catalog=load_catalog(data.get("metering", {})),
     )
     settings.profile()
     return settings

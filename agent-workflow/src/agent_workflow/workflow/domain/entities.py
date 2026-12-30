@@ -3,7 +3,7 @@
 一个冻结对象表示某一时刻的快照。写入成功后重新读取新版本，避免就地修改
 旧对象而误以为数据库已经更新。领域对象中的时间均为 Unix 毫秒。
 SQLite 用东八区文本存到秒，读回后普通时间为整秒，租约通过额外的尾数保留毫秒。
-这个模块只依赖 Python 标准库和现有状态机，不依赖 FastAPI 或 SQLite。
+这个模块依赖标准库、共享计量枚举和现有状态机，不依赖 FastAPI 或 SQLite。
 """
 
 import re
@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from agent_harness_sdk.metering import Granularity
+
 from .state import WorkflowState
 
-# 第一版沿用 agent-web/src/domain.ts 的选项。角色只选择受控配置，不授予权限。
+# 第一版沿用 agent-workflow-web/src/domain.ts 的选项。角色只选择受控配置，不授予权限。
 TaskKind = Literal["新功能", "缺陷修复", "优化", "文档", "测试"]
 Priority = Literal["高", "中", "低"]
 AgentRole = Literal["Code Agent", "Core Agent", "Test Agent", "Docs Agent", "Ops Agent"]
@@ -133,13 +135,6 @@ class WorkflowStep:
     max_attempts: int = 3  # 单步技术尝试上限，含首次。与任务的 retries_left 分开计算。
     purpose: StepPurpose | None = None  # 开发、编写测试、修复属于 Agent 步骤，其他步骤留空。
     next_retry_at: int | None = None  # 最早可再次领取的毫秒时刻。落库前向上取整到秒。
-
-
-class Granularity(StrEnum):
-    """执行一次 session.run 可以产生多次模型请求，也可能只拿到一条合计。"""
-
-    CALL = "CALL"  # 每个独立模型响应一条。工具调用次数不等于模型调用次数。
-    TURN = "TURN"  # 整个 SDK 输入最多一条。不能再把同一输入的逐次明细加进来。
 
 
 class AttemptStatus(StrEnum):

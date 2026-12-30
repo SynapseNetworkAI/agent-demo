@@ -1,4 +1,4 @@
-"""供 agent-web 的浏览器测试启动真实 FastAPI，仅替换数据库路径。"""
+"""供 agent-workflow-web 的浏览器测试启动真实 FastAPI，仅替换数据库路径。"""
 
 import os
 import sys

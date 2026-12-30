@@ -1,12 +1,12 @@
 # Agent Workflow
 
-[仓库首页](../README.md) · [任务看板](../agent-web/README.md) · [自研 SDK](../agent-harness/README.md) · [自动交付](docs/automated-development.md) · [Worker 调试](docs/workflow-worker.md) · [测试索引](tests/README.md) · [English](#english)
+[仓库首页](../README.md) · [任务看板](../agent-workflow-web/README.md) · [公共 SDK](../agent-harness/README.md) · [自研 SDK](../local-harness/README.md) · [自动交付](docs/automated-development.md) · [Worker 调试](docs/workflow-worker.md) · [测试索引](tests/README.md) · [English](#english)
 
 FastAPI 接收任务、查询状态与消息、受理手动重试。Worker 从 SQLite 领取一个步骤，按需调用 Harness，负责 Git 提交、独立验收和 GitHub 交付。**验收通过后自动创建草稿 PR，核对成功即完成。** 维护者决定是否合并。
 
 ## 本地运行
 
-下面的命令在 `agent-workflow/` 下执行。两个 Python 包共用仓库根目录的 `.venv`。第一次先同步依赖，再离线建库。数据位置见[统一数据目录](#data-root)。
+下面的命令在 `agent-workflow/` 下执行。四个 Python 包共用仓库根目录的 `.venv`。第一次先同步依赖，再离线建库。数据位置见[统一数据目录](#data-root)。
 
 ```sh
 uv sync --locked --all-packages --all-extras --python 3.12
@@ -15,7 +15,7 @@ uv sync --locked --all-packages --all-extras --python 3.12
 ./infra/start.sh api
 ```
 
-[启动脚本](infra/start.sh) 不带参数时也只启动 [FastAPI](http://127.0.0.1:8000/docs)。按[前端说明](../agent-web/README.md)启动看板。API 采用固定本地身份，只应在回环地址使用。启动服务和提交表单都不会自行启动 Worker。
+[启动脚本](infra/start.sh) 不带参数时也只启动 [FastAPI](http://127.0.0.1:8000/docs)。按[前端说明](../agent-workflow-web/README.md)启动看板。API 采用固定本地身份，只应在回环地址使用。启动服务和提交表单都不会自行启动 Worker。
 
 ### 先核对配置
 
@@ -27,7 +27,10 @@ uv sync --locked --all-packages --all-extras --python 3.12
 | `workflow.repositories` | 只登记受信任、允许自动交付的完整 GitHub 地址。表单支持 HTTPS、SSH URL 和 `git@github.com:组织/仓库.git`，不接收本机路径 |
 | `harness.default_profile` | 新任务默认绑定 `ds_v1`。改默认值只影响后续提交，旧任务仍要用原配置名领取 |
 | `harness.profiles.ds_v1` | 官方 DeepSeek Harness。当前模型 `deepseek-flash`，权限 `workspace-write`。省略权限配置时使用只读模式 |
-| `harness.profiles.local_v1` | 自研 SDK，使用独立的 [Harness 配置](../agent-harness/config/application.toml)。需先初始化会话库并开启 SQLite 自动保存，当前适合对话、工具和会话调试 |
+| `harness.profiles.local_v1` | 自研 SDK，使用独立的 [Harness 配置](../local-harness/config/application.toml)。需先初始化会话库并开启 SQLite 自动保存，当前适合对话、工具和会话调试 |
+| `harness.profiles.codex_v1` | 可选，配置文件提供注释示例。安装 `--extra codex`，给 `<data_root>/codex` 单独认证，使用账号实际可用的模型名。默认只读，编辑任务需显式指定 `workspace-write` |
+
+[统一执行器](src/agent_workflow/workflow/execution/executor.py)负责调用登记、租约复核和候选核实。[公共 SDK](../agent-harness/docs/architecture.md)负责打开或恢复会话、执行、解析结果、计量与诊断。`[metering]` 通过 `catalog = "deepseek-v1"` 选择[公共价目](../agent-harness/src/agent_harness_sdk/metering/deepseek-v1.toml)，账单继续存入工作流库。
 
 可用 `AGENT_WORKFLOW_CONFIG` 指定外部 TOML，`AGENT_WORKFLOW_PYTHON` 指定解释器绝对路径。更改配置后重启 API 和 Worker。若只运行 `ds_v1`，无需初始化自研 SDK 的会话库，也无需单独启动 DeepSeek 源码工程。
 
@@ -170,7 +173,7 @@ flowchart TD
 | `workflow_runs.session_id` | 工作流为每张卡分配的逻辑会话号 |
 | `workflow_runs.external_session_id` | 当前绑定的 SDK 会话。开发、写测试、修复切换时可解除绑定 |
 | `workflow_agent_turns.sdk_session_id` | 本次实际调用使用的 SDK 会话。查询历史以它为准 |
-| `turn_id` 和 `external_turn` | 自研 SDK 直接按轮次 ID 查询。DeepSeek 使用工作流追踪号定位记录，再按外部会话内的数字轮次读取归档 |
+| `turn_id` 和 `external_turn` | 自研 SDK 和 Codex 按轮次 ID 查询。DeepSeek 使用工作流追踪号定位记录，再按外部会话内的数字轮次读取归档 |
 
 [消息接口](docs/fastapi-workflow.md#turn-messages)只读已确认的执行轮次。工具请求和返回通过 `call_id` 配对，直接显示脱敏后的参数和文本输出。普通对话预览最多 2,000 个字符，工具文本不截断。系统提醒、推理块和 SDK 回放字段不返回。API 需要能读取对应的会话库或 Worker 的 `<data_root>/dsh/`，DeepSeek 归档还需要 `zstd`。没有可展示的原文时返回 `200 []`，轮次不可访问时返回 `404`，归档损坏或存储不可读时返回 `503`。工作流库只保留调用凭据，单靠它无法还原对话。
 

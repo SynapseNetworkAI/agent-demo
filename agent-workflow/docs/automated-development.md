@@ -1,6 +1,6 @@
 # 从一张工单到一条草稿 PR
 
-[项目首页](../README.md) · [单步调试](workflow-worker.md) · [执行日志与重试](execution-journal.md) · [本地 Git 实验](git-workspace-lab.md) · [看板](../../agent-web/docs/features.md)
+[项目首页](../README.md) · [单步调试](workflow-worker.md) · [执行日志与重试](execution-journal.md) · [本地 Git 实验](git-workspace-lab.md) · [看板](../../agent-workflow-web/docs/features.md)
 
 提交一张卡片，Worker 完成开发、补测试、独立验收和交付。**只有 GitHub 确认草稿 PR 的版本与通过验收的提交一致，工单才进入 `READY`。** 流程到此结束。合并与部署留给仓库维护者。
 
@@ -180,7 +180,7 @@ sequenceDiagram
 ./infra/start.sh api --host 127.0.0.1 --port 8000
 ```
 
-[启动前端](../../agent-web/README.md) 后在另一终端准备 Worker。配置 `DEEPSEEK_API_KEY`、Git 认证和 GitHub CLI，确认有读取仓库、推送任务分支与创建 PR 的权限。HTTPS 方式需有 Git 凭据助手，SSH 方式需事先信任 GitHub 主机并完成密钥配置。只有 `ds_v1` 默认配置了可编辑工具，自研 `local_v1` 暂无仓库编辑工具。
+[启动前端](../../agent-workflow-web/README.md) 后在另一终端准备 Worker。配置 `DEEPSEEK_API_KEY`、Git 认证和 GitHub CLI，确认有读取仓库、推送任务分支与创建 PR 的权限。HTTPS 方式需有 Git 凭据助手，SSH 方式需事先信任 GitHub 主机并完成密钥配置。只有 `ds_v1` 默认配置了可编辑工具，自研 `local_v1` 暂无仓库编辑工具。
 
 ```sh
 gh auth status --hostname github.com

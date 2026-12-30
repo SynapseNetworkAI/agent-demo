@@ -5,8 +5,9 @@ import json
 import sys
 from dataclasses import asdict
 
+from agent_harness_sdk.metering import CostCalculator
+
 from ..config import load_settings
-from .calculator import CostCalculator
 from .report import TaskCostReporter
 from .repricing import RepricingService
 from .sqlite_store import SQLiteUsageStore

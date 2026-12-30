@@ -5,7 +5,8 @@ from dataclasses import replace
 from fastapi.testclient import TestClient
 
 from agent_workflow.api.main import app, database_path, local_actor
-from agent_workflow.metering import Granularity, Money, SQLiteUsageStore
+from agent_harness_sdk.metering import Granularity, Money
+from agent_workflow.metering import SQLiteUsageStore
 from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
 from tests.metering.fixtures import BATCH, CALL, PRICE
 from tests.workflow.test_execution_journal import JournalFixture

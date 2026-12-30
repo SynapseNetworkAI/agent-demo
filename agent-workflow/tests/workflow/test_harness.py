@@ -8,10 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import ANY, Mock, patch
 
+from agent_harness_sdk.metering import UsageRecorder
 from deepseek_harness import RunResult
 from deepseek_harness.models import Notification
 
-from agent_workflow.adapters.deepseek import DeepSeekHarnessExecutor, HarnessFailure
+from agent_workflow.workflow.execution.executor import HarnessExecutor
+from agent_workflow.workflow.domain.errors import HarnessFailure
 from agent_workflow.bootstrap import create_executor
 from agent_workflow.config import PermissionMode, load_settings
 from agent_workflow.workflow.execution.contracts import HealthCheckResult, WorkerOutcome
@@ -64,10 +66,10 @@ class ExecutorTests(unittest.TestCase):
         self.clock = Mock(return_value=50)
         self.executor = create_executor(self.settings, self.profile, self.clock)
         # 单元测试只替换探测网络边界，避免读取本机凭据。真实 HTTP 回放在 runtime_lab。
-        self.probe = self.enterContext(patch("agent_workflow.adapters.deepseek.check_model_service",
+        self.probe = self.enterContext(patch("agent_harness_sdk.providers.deepseek.check_model_service",
                                               return_value=HealthCheckResult(True, "离线就绪")))
         self.runner = DefaultWorkflowRunner(store=self.worker, executor=self.executor, now_ms=self.clock)
-        self.factory = self.enterContext(patch("agent_workflow.adapters.deepseek.DeepSeekHarness", autospec=True))
+        self.factory = self.enterContext(patch("agent_harness_sdk.providers.deepseek.DeepSeekHarness", autospec=True))
         self.sdk = self.factory.return_value.__enter__.return_value
         self.session = self.sdk.start_session.return_value
         self.session.id = "remote-17"
@@ -107,7 +109,7 @@ class ExecutorTests(unittest.TestCase):
         self.session.run.side_effect = observe
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.BLOCKED)
         self.assertIs(self.runner.run_once("A"), WorkerOutcome.IDLE)
-        self.assertIsInstance(self.executor, DeepSeekHarnessExecutor)
+        self.assertIsInstance(self.executor, HarnessExecutor)
         snapshot = self.worker.get(run_id)
         self.assertEqual(snapshot.run.external_session_id, self.session.id)
         self.assertIs(snapshot.run.status, WorkflowState.BLOCKED)
@@ -208,7 +210,7 @@ class ExecutorTests(unittest.TestCase):
     def test_workspace_write_applies_to_both_fresh_and_restored_sessions(self):
         """配置工作区可写时，新建和恢复会话都应用相同权限，每次只发送业务提示词。"""
         # 不能只改首次启动的默认值，否则恢复时可能静默沿用旧权限。
-        executor = replace(self.executor, profile=replace(self.profile, permission_mode=PermissionMode.WORKSPACE_WRITE))
+        executor = replace(self.executor, client=replace(self.executor.client, permission_mode=PermissionMode.WORKSPACE_WRITE))
         first = self.claim()
         executor.execute(first.snapshot.run, first.step, prompt="检查")
         self.session.run.assert_called_once_with("检查", on_notification=ANY)
@@ -316,8 +318,8 @@ class ExecutorTests(unittest.TestCase):
     def test_metering_failure_keeps_sdk_result_and_logs_context(self):
         """计量组件出错时保留 SDK 的成功结果，记录调用编号和异常堆栈供排查，不重跑模型。"""
         work = self.claim()
-        with patch("agent_workflow.metering.UsageRecorder.record", side_effect=OSError("写入失败")), \
-                self.assertLogs("agent_workflow.adapters.usage", level="ERROR") as logs:
+        with patch.object(UsageRecorder, "record", side_effect=OSError("写入失败")), \
+                self.assertLogs("agent_workflow.workflow.execution.executor", level="ERROR") as logs:
             result = self.executor.execute(work.snapshot.run, work.step, prompt="检查")
         self.assertEqual(result.answer, "完成")
         attempt = self.executor.journal.latest(work.ticket.run_id, "execute-1")

@@ -135,14 +135,14 @@ def retry_task(run_id: RunId, command: RetryTask, board: Board, actor: Actor) ->
              responses=NOT_FOUND | CONFLICT | PENDING, summary="批准或拒绝当前候选")
 def decide_task(run_id: RunId, command: DecideTask) -> TaskReceipt:
     """仅针对指定提交及报告做决定。成功表示审批已落库，草稿 PR 仍需后台交付。"""
-    raise HTTPException(501, "待接入 TaskService.decide")
+    raise HTTPException(501, "暂未开放人工审批，独立验收通过后由工作流自动交付")
 
 
 @router.post("/{run_id}/reconcile", response_model=TaskReceipt, status_code=202,
              responses=NOT_FOUND | CONFLICT | PENDING, summary="请求核对原交付结果")
 def reconcile_task(run_id: RunId, command: ReconcileTask) -> TaskReceipt:
     """只允许核对 UNKNOWN 状态的已有操作，避免网络超时后重复创建草稿。"""
-    raise HTTPException(501, "待接入 TaskService.reconcile")
+    raise HTTPException(501, "暂未开放手动核对，远端交付结果由后台核对")
 
 
 @router.get("/{run_id}/events", response_model=list[EventView], responses=NOT_FOUND,

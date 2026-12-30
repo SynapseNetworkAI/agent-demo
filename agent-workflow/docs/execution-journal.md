@@ -10,7 +10,7 @@
 | --- | --- |
 | 已可运行 | `begin` 支持首次和[重试登记](#retry-begin)。仓储测试已覆盖 `record_failure`、退避、[到期重领](#retry-queue)、再次登记和次数耗尽 |
 | 已接通 | [run_once](../src/agent_workflow/workflow/scheduling/runner.py) 停止心跳后，用最新票据提交失败、[采纳旧成功](#adoption)或提交普通结果 |
-| 默认保护 | 两个 SDK 适配器在发送后超时、断连或缺少可信回执时记录 `UNKNOWN`。命令行暂未装配真实 Git 读取器，无法核实旧产物时暂停 |
+| 默认保护 | 统一执行器在发送后超时、断连或缺少可信回执时记录 `UNKNOWN`。无法核实旧产物时暂停 |
 
 <a id="manual-retry"></a>
 
@@ -71,7 +71,7 @@ flowchart TD
 
 ### 为什么同一个 HTTP 400 可能有两种结果
 
-[DeepSeek 错误分类器](../src/agent_workflow/adapters/deepseek_failure.py) 从最终 `turn/end` 提取已知错误码、HTTP 状态、模型编号和中文提示。原始错误可能含凭据或业务内容，不能直接写入日志和看板。错误文案只帮助定位，重试资格由结构化事件决定。
+[DeepSeek 错误分类器](../../agent-harness/src/agent_harness_sdk/providers/deepseek_failure.py) 从最终 `turn/end` 提取已知错误码、HTTP 状态、模型编号和中文提示。原始错误可能含凭据或业务内容，不能直接写入日志和看板。错误文案只帮助定位，重试资格由结构化事件决定。
 
 - **能确定失败**。同一轮只有第 1 步，唯一的 `assistant/attempt` 仅包含失败结束帧，和终态错误完全一致。当前识别 `400 INVALID_REQUEST`、`401 AUTH`、`403 PERMISSION_DENIED`。先阻塞，等待提交人修正配置。
 - **无法确定副作用**。例如第 1 步写了文件，第 2 步才收到 400。末次 HTTP 请求被拒绝，前一步的写入仍可能有效。出现工具调用、额外尝试、不完整或未识别的事件都继续暂停。
@@ -302,7 +302,7 @@ flowchart TD
 
 ## 故障回放 · 两次 HTTP 请求为什么只记一条尝试
 
-**实验范围**　使用真实的 `DeepSeekHarnessExecutor`、官方 SDK 和子进程，模型端由本机 HTTP 服务模拟。每组独立创建临时库，用 `SQLiteWorkerStore` 领取 `execute-1`，只调用一次适配器的 `execute`。观察业务输入的 `result.events` 以及 `workflow_agent_turns`。实验在适配器返回或抛错时结束，没有调用 Worker 的 `finish`，也没有提交真实 Git 改动。
+**实验范围**　使用真实的 `HarnessExecutor`、官方 SDK 和子进程，模型端由本机 HTTP 服务模拟。每组独立创建临时库，用 `SQLiteWorkerStore` 领取 `execute-1`，只调用一次适配器的 `execute`。观察业务输入的 `result.events` 以及 `workflow_agent_turns`。实验在适配器返回或抛错时结束，没有调用 Worker 的 `finish`，也没有提交真实 Git 改动。
 
 | 模拟的 `/v1/messages` 响应序列 | 首次错误码 | 业务输入 `finish_reason` | 日志行数 | `attempt_no / epoch` | `status / external_turn` |
 | --- | --- | --- | ---: | --- | --- |
@@ -323,7 +323,7 @@ turn/start → assistant/attempt → turn/end (error, AUTH, 401)
 
 **先区分两个 401。** [领取前健康检查](workflow-harness.md#health)的 `GET /models` 若返回 401，`ensure_ready` 会抛出 `ExecutorUnavailableError`，本轮跳过 `claim`，不新增尝试，步骤状态保持不变。上表统计的是业务推理请求，复盘时直接调用执行器，或让模型列表返回 200 后仅对推理请求注入错误。两种 HTTP 请求分开计数。
 
-[WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../src/agent_workflow/adapters/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，若完整事件证明首步拒绝则返回 `BLOCKED`，缺少证明时返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
+[WorkerOutcome](workflow-worker.md#outcomes) 记录调度结果。领取后已登记的业务请求返回 401 时，[适配器](../../agent-harness/src/agent_harness_sdk/providers/deepseek.py)从最后一次 `turn/end` 中提取允许公开的错误码和状态码，若完整事件证明首步拒绝则返回 `BLOCKED`，缺少证明时返回 `PAUSED`。可运行[终态脱敏测试](../tests/workflow/test_harness.py)复现。探测的 `retryable` 只适用于再次探测服务，不能代替业务尝试的重试判定。
 
 **为什么直接调用适配器和运行完整 Worker 看到的状态不同？** 单独调用适配器时，`begin` 已经提交，抛出 `AttemptInterrupted` 后还没有人提交失败，所以此时仍能读到 `STARTED`。完整 Worker 在停止心跳后用最终票据更新同一行。若只能确认 HTTP 401、无法排除本轮已执行过工具，则尝试为 `UNKNOWN`，步骤为 `FAILED`，工单保持 `EXECUTING`，调度返回 `PAUSED`。失租时不能补写失败。
 
@@ -394,7 +394,7 @@ flowchart TD
 
 ### 适配器负责区分事实
 
-在 [自研适配器](../src/agent_workflow/workflow/execution/executor.py) 和 [DeepSeek 适配器](../src/agent_workflow/adapters/deepseek.py) 的 `begin`、`session.run(prompt)`、`complete` 前后设断点。两条路径都可观察 `check_before_input` 拦截失租的情况。
+在 [统一执行器](../src/agent_workflow/workflow/execution/executor.py) 的 `begin`、`session.run(call, prompt=prompt)`、`complete` 前后设断点。两条路径都可观察 `check_before_input` 拦截失租的情况。
 
 | 故障位置 | 建议状态和原因 | 允许自动重发 |
 | --- | --- | --- |
@@ -586,7 +586,7 @@ sequenceDiagram
 | B 核验后 `adopt` 成功 | 2 | 1 | 1 | 2 | 1 |
 | B 用原 turn_id 补交 `finish` | 2 | 1 | 1 | 2 | 1 |
 
-- 两个适配器共用 [confirm_result](../src/agent_workflow/workflow/execution/executor.py)。业务输入成功后，受控 `CandidateReader.find` 校验工作区。`complete` 将 `finish_reason=completed` 与可信候选的 `git:<完整 SHA>` 一起提交。没有可信候选时引用为空。首次正常返回无候选会受阻，若此时宕机后接管则因缺证暂停。
+- 三个后端共用 [confirm_result](../src/agent_workflow/workflow/execution/executor.py)。业务输入成功后，受控 `CandidateReader.find` 校验工作区。`complete` 将 `finish_reason=completed` 与可信候选的 `git:<完整 SHA>` 一起提交。没有可信候选时引用为空。首次正常返回无候选会受阻，若此时宕机后接管则因缺证暂停。
 - 默认命令行没有绑定真实 Git 读取器。自动恢复使用注入的读取器，要求工单、步骤、配置、已绑定 SDK 会话、轮次和提交号一致，且不能借用上一修复轮的旧提交。`adopt` 自身不访问 Git，也不会执行模型。
 
 - 心跳运行时，在写事务外核验 SDK 会话、调用、结果及同一步骤的真实 Git 提交。已有工单的旧候选不能冒充本次产物。核查只读，不重新运行模型。官方 SDK 或只读环境无法提供证据时走暂停。

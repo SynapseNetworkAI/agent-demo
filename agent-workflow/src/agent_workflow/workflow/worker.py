@@ -19,7 +19,7 @@ from agent_workflow.adapters.github import GitHubDraftGateway
 from agent_workflow.adapters.verification import IsolatedTests, TestVerifier
 from agent_workflow.adapters.workspace import WorkspaceManager
 from agent_workflow.bootstrap import create_executor
-from agent_workflow.config import DeepSeekProfile, get_settings
+from agent_workflow.config import get_settings
 from agent_workflow.workflow.diagnostics import exception_trace
 from agent_workflow.workflow.domain.entities import StepKind
 from agent_workflow.workflow.domain.errors import WorkflowError
@@ -98,11 +98,11 @@ def _run_command(args: argparse.Namespace) -> None:
                                   supported_kinds=tuple(StepKind))
         spaces = WorkspaceManager(settings.workspace_root, settings.slugs, now_ms)
         # 只读配置用于 SDK 诊断，不能在已有项目目录中写文件或发布。
-        editable = not isinstance(profile, DeepSeekProfile) or profile.permission_mode == "workspace-write"
-        # DeepSeek 的初始租期为请求超时加 60 秒，心跳沿用同一策略定期续租。
+        editable = profile.allow_workspace
+        # 配置提供请求时限时，在此基础上预留 60 秒，心跳沿用同一策略定期续租。
         policy = LeasePolicy()
-        if isinstance(profile, DeepSeekProfile):
-            policy = replace(policy, ttl_ms=(profile.request_timeout_seconds + 60) * 1000)
+        if profile.request_budget_ms is not None:
+            policy = replace(policy, ttl_ms=profile.request_budget_ms + 60_000)
         health = HealthMonitor(enabled=profile.health_check_enabled, interval=profile.health_check_interval)
         runner = DefaultWorkflowRunner(store=store, executor=executor, now_ms=now_ms, policy=policy,
                                        health=health, workspaces=spaces if editable else None,

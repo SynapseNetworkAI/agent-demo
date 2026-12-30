@@ -4,9 +4,9 @@ import unittest
 from dataclasses import replace
 
 from agent_harness import FinishReason, RunResult, TokenUsage
-from agent_workflow.adapters.usage.deepseek import DeepSeekTurn, DeepSeekUsageAdapter, TimedEvent
-from agent_workflow.adapters.usage.local import LocalTurn, LocalUsageAdapter
-from agent_workflow.metering import Granularity, UsageConflict
+from agent_harness_sdk.metering.deepseek import DeepSeekTurn, DeepSeekUsageAdapter, TimedEvent
+from agent_harness_sdk.metering.local import LocalTurn, LocalUsageAdapter
+from agent_harness_sdk.metering import Granularity, UsageConflict
 from tests.metering.fixtures import BATCH, CALL, PRICE
 
 TURN = replace(CALL, source_call_id="@turn", input_tokens=None, cache_read_tokens=None,

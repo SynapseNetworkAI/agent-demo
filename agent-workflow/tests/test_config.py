@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent_workflow.config import DeepSeekProfile, PermissionMode, load_settings
-from agent_workflow.metering import CostCalculator
+from agent_harness_sdk.metering import CostCalculator
 from agent_workflow.workflow.domain.errors import ConfigurationError
 from tests.metering.fixtures import CALL, PRICE
 

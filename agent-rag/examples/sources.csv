@@ -1,0 +1,6 @@
+doc_id,version,path,title,tenant,group,updated_at
+worker,v1,corpus/worker.md,Worker 领取任务,lab,public,2026-12-26
+lease,v1,corpus/lease.md,租约与接管,lab,public,2026-12-26
+billing,v1,corpus/billing.md,费用统计,lab,public,2026-12-26
+sessions,v1,corpus/sessions.txt,会话与调用,lab,public,2026-12-26
+ops,v1,corpus/ops.md,演练值班手册,lab,ops,2026-12-26

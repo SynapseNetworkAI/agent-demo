@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_workflow.config import load_settings
-from agent_workflow.metering import CostCalculator, Granularity, RepricingService, SQLiteUsageStore, VersionedPriceCatalog
+from agent_harness_sdk.metering import CostCalculator, Granularity, VersionedPriceCatalog
+from agent_workflow.metering import RepricingService, SQLiteUsageStore
 from agent_workflow.metering.__main__ import main
 from agent_workflow.workflow.domain.entities import AttemptErrorCode, AttemptFailure, AttemptStatus
 from tests.metering.fixtures import BATCH, CALL, RULE

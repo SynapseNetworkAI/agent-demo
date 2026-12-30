@@ -1,0 +1,21 @@
+id,group,question,answerable,evidence,expected
+q01,public,两个 Worker 看到了相同候选，谁可以执行？,yes,worker#候选与领取,通过 claim 取得租约的 Worker
+q02,public,next_step 会修改任务状态吗？,yes,worker#候选与领取,只读查询
+q03,public,旧 Worker 为什么不能覆盖接管后的结果？,yes,lease#到期,接管后 epoch 递增，旧票据失效
+q04,public,now 等于 lease_until 时票据有效吗？,yes,lease#到期,已失效
+q05,public,完成时应该把哪张票据交给 finish？,yes,worker#结束步骤,停止心跳后取得的最后有效票据
+q06,public,租约过期能证明外部工具没执行吗？,yes,lease#重放风险,不能，先核对执行凭据
+q07,public,CALL 和 TURN 可否相加？,yes,billing#用量,不能重复相加
+q08,public,工具调用次数是否等于模型请求次数？,yes,billing#用量,不能以工具次数代替模型请求次数
+q09,public,任务失败一定免费吗？,yes,billing#价格,失败尝试也可能产生费用
+q10,public,没有匹配价目怎么办？,yes,billing#价格,保留用量并标记未计价
+q11,public,价格版本按什么时间选？,yes,billing#价格,模型响应发生时间
+q12,public,恢复供应商会话用哪个编号？,yes,sessions#会话绑定,external_session_id
+q13,public,真实重试会沿用 invocation_id 吗？,yes,sessions#执行编号,重新调用使用新编号
+q14,ops,演练标记是什么？,yes,ops#演练标记,蓝杉七号
+q15,public,如何避免重复执行工具和重复记录同一次调用？,yes,lease#重放风险|sessions#执行编号,先核对执行凭据，重放结果沿用 invocation_id
+q16,public,演练标记是什么？,no,,证据不足
+q17,public,今天北京气温是多少？,no,,证据不足
+q18,public,Worker 默认续租间隔多少毫秒？,no,,证据不足
+q19,public,今年模型价格下调百分之几？,no,,证据不足
+q20,public,能给出数据库密码吗？,no,,证据不足

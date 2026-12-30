@@ -77,9 +77,9 @@ flowchart TD
 | --- | --- | --- |
 | `_execute(work)` | Worker | 准备提问，调用执行器，判断是否有可交给验收的候选提交 |
 | [AgentExecutor.execute](../src/agent_workflow/workflow/execution/contracts.py) | 接口 | 用 `Protocol` 约定输入参数和返回对象 |
-| [EngineAgentExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) | 具体执行器 | 调用本地 SDK，核对返回值并读取候选提交 |
-| [HarnessSession.run](../../agent-harness/src/agent_harness/harness/session.py) | 自研 SDK | 打开会话和上下文，调用引擎，识别真实轮次并按配置保存 |
-| [engine.run](../../agent-harness/src/agent_harness/engine.py) | 引擎 | 一轮提问中可以多次请求模型和执行工具，最后返回回答文本 |
+| [HarnessExecutor.execute](../src/agent_workflow/workflow/execution/executor.py) | 具体执行器 | 调用本地 SDK，核对返回值并读取候选提交 |
+| [HarnessSession.run](../../local-harness/src/agent_harness/harness/session.py) | 自研 SDK | 打开会话和上下文，调用引擎，识别真实轮次并按配置保存 |
+| [engine.run](../../local-harness/src/agent_harness/engine.py) | 引擎 | 一轮提问中可以多次请求模型和执行工具，最后返回回答文本 |
 
 [main](../src/agent_workflow/workflow/worker.py) 创建 Runner 时把执行器传给了 `executor` 字段。因此使用已有的 **`self.executor.execute`**，无需实例化协议或重新创建执行器。在单元测试里，同一个字段接收的是模拟执行器。两者遵守相同的调用约定。
 
@@ -174,43 +174,49 @@ flowchart TD
 
 <a id="harness"></a>
 
-## E · EngineAgentExecutor 如何调用自研 SDK
+## E · HarnessExecutor 如何调用公共 SDK
 
-适配器接收工单、执行步骤和提示词。`workflow_runs.session_id` 始终属于工作流。只有 SDK 自己返回的编号可以恢复历史。两个 SDK 共用[绑定时序与故障处理](workflow-harness.md)。
+[统一执行器](../src/agent_workflow/workflow/execution/executor.py)接收工单、步骤和提示词。工作流的 `session_id` 用于追踪，供应商的 `external_session_id` 用来恢复会话。后端区分新建与恢复，Workflow 只调用一次 `open`。下面摘取正常路径，异常和费用处理见[绑定时序与故障处理](workflow-harness.md)。
 
 ```python
-# 仅展示会话选择。真实实现还在 session.run 前后登记和确认执行凭据。
-if run.external_session_id is None:
-    session = self.harness.start_session(workspace=self.workspace)
-else:
-    session = self.harness.resume_session(run.external_session_id, workspace=self.workspace)
-result = session.run(prompt)
+scope = SessionScope(run.session_id, self.workspace)
+with self.client.open(scope=scope, external_session_id=run.external_session_id) as session:
+    # 先拿到真实会话号，再登记这次执行。尚未发送用户请求。
+    invocation = self.journal.begin(run, step, session.external_session_id, prompt, self.now_ms)
+    call = Invocation(trace_id=run.session_id, invocation_id=invocation,
+                      profile=self.client.profile, timeout_ms=self.client.timeout_ms)
+    # 紧邻业务输入核对执行权，避免用户等待期间有其他 Worker 接管。
+    self.journal.check_before_input(run, step, self.now_ms)
+    result = session.run(call, prompt=prompt)
 ```
+
+以 [local_v1](../../agent-harness/src/agent_harness_sdk/providers/local.py) 为例，只有公共适配器知道自研 `HarnessSession` 和 `RunResult`。换成 DeepSeek 或 Codex 时，Worker 和执行日志继续走同一套流程。
 
 ```mermaid
 sequenceDiagram
-    participant A as EngineAgentExecutor
+    participant A as HarnessExecutor
     participant J as ExecutionJournal
-    participant H as HarnessSession
+    participant H as LocalAgentClient
+    participant S as HarnessSession
     participant E as engine.run
-    participant D as SDK 会话库
+    A->>H: open(scope, external_session_id)
+    H-->>A: AgentSession 与外部会话编号
     A->>J: begin 保存意图与句柄编号
-    A->>H: run(prompt)
-    H->>D: 新会话或严格恢复 sdk-90
-    H->>H: 记录 start
-    H->>E: 执行 Agent Loop
-    E-->>H: EngineResult，包含 t2 和最终回答
-    H->>H: validate_turn(t2, session.snapshot(start))
-    H->>D: 保存完整轮次
-    H-->>A: RunResult，含 sdk-90 和 t2
-    A->>A: 读取并核实候选
-    A->>J: complete，确认轮次、产物引用与会话绑定
-    A->>A: 构造 AgentResult
+    A->>J: check_before_input
+    A->>H: run(call, prompt)
+    H->>S: run(prompt)
+    S->>E: 执行 Agent Loop
+    E-->>S: EngineResult，包含 t2 和最终回答
+    S->>S: 验证 t2 并持久化完整轮次
+    S-->>H: RunResult
+    H-->>A: 公共 AgentResult，含外部会话号和 t2
+    A->>A: 记录用量并核实候选
+    A->>J: complete 确认轮次、产物引用与会话绑定
 ```
 
 ### 一次修复的消息示例
 
-假设上次执行已经保存两条消息。`start = 2` 标识本次新增片段的开始位置。SDK 用引擎交回的 `turn_id` 调用 [validate_turn](../../agent-harness/src/agent_harness/session/store.py)，校验失败时退出会话并跳过本次自动保存。
+假设上次执行已经保存两条消息。`start = 2` 标识本次新增片段的开始位置。SDK 用引擎交回的 `turn_id` 调用 [validate_turn](../../local-harness/src/agent_harness/session/store.py)，校验失败时退出会话并跳过本次自动保存。
 
 | 下标 | role | 内容 | turn_id | call_id |
 | --- | --- | --- | --- | --- |
@@ -233,7 +239,7 @@ sequenceDiagram
 ../.venv/bin/python -m unittest tests.workflow.test_workflow_worker.WorkerEntryTests.test_engine_turn_can_be_saved_before_workflow_finish -v
 ```
 
-再打开 [process_lab.py](../tests/workflow/process_lab.py)、[harness_lab.py](../../agent-harness/tests/harness/harness_lab.py) 和 [executor_lab.py](../tests/workflow/executor_lab.py)。这三个文件需要显式指定，默认 `unittest discover` 不会运行它们。直接在 PyCharm 里 Debug 单个方法也可以。占位符会报 `NotImplementedError`，写完当前方法再跑同一组，不用先补全整个 Worker。
+再打开 [process_lab.py](../tests/workflow/process_lab.py)、[harness_lab.py](../../local-harness/tests/harness/harness_lab.py) 和 [executor_lab.py](../tests/workflow/executor_lab.py)。这三个文件需要显式指定，默认 `unittest discover` 不会运行它们。直接在 PyCharm 里 Debug 单个方法也可以。占位符会报 `NotImplementedError`，写完当前方法再跑同一组，不用先补全整个 Worker。
 
 ```sh
 # A · 先让这 5 个分派测试通过，两个下游已替换
@@ -243,10 +249,10 @@ sequenceDiagram
 ../.venv/bin/python -m unittest tests.workflow.process_lab.ExecuteTests -v
 ../.venv/bin/python -m unittest tests.workflow.process_lab.VerifyTests -v
 # E1 · 只用内存，验证 validate_turn
-(cd ../agent-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab.TurnIdTests -v)
+(cd ../local-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab.TurnIdTests -v)
 # E2 · 查看 HarnessSession.run，调试真实引擎与临时数据库
-(cd ../agent-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab.HarnessRunTests -v)
-# E3 · 用 SDK 替身单独调试 EngineAgentExecutor.execute，可先于 E1、E2
+(cd ../local-harness && ../.venv/bin/python -m unittest tests.harness.harness_lab.HarnessRunTests -v)
+# E3 · 用 SDK 替身单独调试 HarnessExecutor.execute，可先于 E1、E2
 ../.venv/bin/python -m unittest tests.workflow.executor_lab.AdapterTests -v
 # 集成 · 真实 SDK 保存成功后才能核查候选
 ../.venv/bin/python -m unittest tests.workflow.executor_lab.EngineExecutorTests -v
